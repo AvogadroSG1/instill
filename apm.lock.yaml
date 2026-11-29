@@ -1,5 +1,7 @@
-lockfile_version: '1'
-apm_version: 0.35.0
+lockfile_version: '4'
+apm_version: 0.39.0
+manifest_targets:
+- codex
 dependencies:
 - repo_url: _local/herdr
   name: herdr
@@ -12,7 +14,7 @@ dependencies:
     .agents/skills/herdr/SKILL.md: sha256:0786182f02ebf92708e09d82d79e4614d1a9c30bfc337643cc2af1d0fb9db29f
   source: local
   local_path: /Users/poconnor/peter_code/ai_support/skills/ai-workflow/herdr
-  content_hash: sha256:489d2c6ff7e951e47071fbc5446d99d20ea215fcc5e55b9e4ceaa5a578f22d06
+  content_hash: sha256:5d5cb7b982fff0827cb549c6de6b30fe291b107172b532f2935fd9467eb6a70b
 - repo_url: _local/instill
   name: instill
   version: unknown
@@ -21,10 +23,10 @@ dependencies:
   - .agents/skills/instill
   - .agents/skills/instill/SKILL.md
   deployed_file_hashes:
-    .agents/skills/instill/SKILL.md: sha256:03efa6b74a50af07b846b892ef04c367381346d6c0aa66d492e75ccd08e87609
+    .agents/skills/instill/SKILL.md: sha256:61b0290cc12e63fcebb59c2da2198d2501bc6326c08edafa91f4c26be799ed96
   source: local
   local_path: /Users/poconnor/peter_code/ai_support/skills/ai-workflow/instill
-  content_hash: sha256:a76ff66779ecef0a0d23023d5b5418583c16089f84147ffad64b17cbe53e2461
+  content_hash: sha256:ab025f7ff3037ba7622a0c7fc86239519ea5de7ac1dfc254cad2d22fa73ac799
 - repo_url: _local/mattpocock
   name: mattpocock-skills
   version: 1.3.1
@@ -218,7 +220,7 @@ dependencies:
     .agents/skills/writing-for-agents/agents/openai.yaml: sha256:eacb24b2a618cfb81dacb0416f4fdd75ddf3a8060f8ddb99aae1b1e301907e4b
   source: local
   local_path: /Users/poconnor/peter_code/ai_support/plugins/marketplaces/mattpocock
-  content_hash: sha256:7e2db737de1869f67cd33722e5ef144c20d604e1bd4ab9a7a817ba80e57bbebf
+  content_hash: sha256:d2f82d5eb9652636f1e34c2763a0a588524443c1b63fc07bc552f3568ea882e6
   declared_license: MIT
 - repo_url: _local/plannotator-compound
   name: plannotator-compound
@@ -237,7 +239,7 @@ dependencies:
     .agents/skills/plannotator-compound/scripts/extract_exit_plan_mode_outcomes.py: sha256:1fb2a9c12adad959e5e20f31664338ba2ccee14d9ce3bb9b93927849b0dfdf17
   source: local
   local_path: /Users/poconnor/peter_code/ai_support/skills/ai-workflow/plannotator-compound
-  content_hash: sha256:841635d9d8089c7164f2022978fb91b2e0fb11d706a935e8a5b639decfd02f4a
+  content_hash: sha256:018fbc1181239ef87580a758c2d4c60aeed8c2dd76a1cb55238568cb767fd485
 - repo_url: _local/plannotator-setup-goal
   name: plannotator-setup-goal
   version: unknown
@@ -253,7 +255,7 @@ dependencies:
     .agents/skills/plannotator-setup-goal/agents/openai.yaml: sha256:fad37d06299700c431828efe4df009a3487254ac70e412355639ba9b9107551a
   source: local
   local_path: /Users/poconnor/peter_code/ai_support/skills/ai-workflow/plannotator-setup-goal
-  content_hash: sha256:c4d908e001f89e6633dcb01772202a3aa5632f0d4e6dfd4d078237abb9def5e0
+  content_hash: sha256:4365775b2eefacb3b6216ad066f72cbcf3f415d7a4152890a8bd06e1ea083af6
 - repo_url: _local/plannotator-visual-explainer
   name: plannotator-visual-explainer
   version: unknown
@@ -275,7 +277,7 @@ dependencies:
     .agents/skills/plannotator-visual-explainer/references/theme-override.md: sha256:89ac9acfc6bbac599aaef9e5d2fbd8705cdb5692f7aeacb6d411faf6c742fef7
   source: local
   local_path: /Users/poconnor/peter_code/ai_support/skills/ai-workflow/plannotator-visual-explainer
-  content_hash: sha256:5c72a907ae5d3a2f4cd195ca1ded4a641fd63956f4d3cfaebe28e78b49df497b
+  content_hash: sha256:0894b89a4f96c1e4f06bc99cd52c936b213f0f0d1405aced1d550954d2398993
 deployments:
 - kind: project-relative
   target: codex
@@ -699,7 +701,7 @@ deployments:
   owners:
   - /Users/poconnor/peter_code/ai_support/skills/ai-workflow/instill
   active_owner: /Users/poconnor/peter_code/ai_support/skills/ai-workflow/instill
-  content_hash: sha256:03efa6b74a50af07b846b892ef04c367381346d6c0aa66d492e75ccd08e87609
+  content_hash: sha256:61b0290cc12e63fcebb59c2da2198d2501bc6326c08edafa91f4c26be799ed96
 - kind: project-relative
   target: codex
   value: .agents/skills/plannotator-compound

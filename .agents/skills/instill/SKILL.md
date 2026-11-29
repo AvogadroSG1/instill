@@ -23,17 +23,17 @@ This skill covers concepts and workflows. For flags, run `instill <cmd> --help`.
 1. Choose items: `instill pick <name...>` (add `--type <type>` for non-skill types such as `plugin`).
 2. Remove items: `instill pick --remove <name...>`.
 3. Install: `instill sync`.
-4. Check drift: `instill status` lists selected entries missing from the library, library entries not selected, and skill git pins with updates. It also reports skill `hash mismatch` (see Failure checks) and instruction or prompt copies that differ from the library.
+4. Check drift: `instill status` lists selected entries missing from the library, library entries not selected, and skill or plugin git pins with updates. It also reports skill `hash mismatch` (see Failure checks) and instruction or prompt copies that differ from the library.
 5. New project: `instill init` creates the manifest. Use `--force` only with explicit user intent to overwrite.
 6. Session hook (optional): `instill add-hooks` installs `instill sync` as the Claude Code SessionStart hook.
 
 ## Curating (the library)
 
-1. Add content: `instill library add --type <type> --name <name> ...`, or `instill library add plugin-marketplace <owner/repo>` (see Remote sources).
+1. Add content: `instill library add --type <type> --name <name> ...`, `instill library add --type <skill|plugin> --repository <owner/repo>`, or `instill library add plugin-marketplace <owner/repo>` (see Remote sources).
 2. Import existing state: `instill import <subcommand>` (see `instill import --help`).
 3. Inspect: `instill library show [--type <type>] [--filter <text>]`.
 4. Rebuild catalogs after any content change: `instill library scan`.
-5. Refresh a remote pin: `instill library update --type skill --name <name>`, or `instill library update plugin-marketplace <name>`.
+5. Refresh a remote pin: `instill library update --type <skill|plugin> --name <name>`, or `instill library update plugin-marketplace <name>`.
 
 ## Rules
 
@@ -46,24 +46,24 @@ This skill covers concepts and workflows. For flags, run `instill <cmd> --help`.
 
 ## Failure checks
 
-**Legacy `source=git` plugin rows break plugin catalog reads.**
-Symptom: plugin catalog reads fail. Cause: `plugins/catalog.csv` contains rows with `source=git`. Fix: delete those rows, then re-add the plugin through a marketplace with `instill library add plugin-marketplace <owner/repo>`. `library add --type plugin --repository` and `library update --type plugin` were removed; MUST NOT recommend or use them.
+**Non-canonical `source=git` plugin rows break plugin catalog reads.**
+Symptom: plugin catalog reads fail with `remote plugin requires git repository, root path, and full commit SHA`. Cause: `plugins/catalog.csv` contains a legacy marketplace-style `source=git` row (e.g. `<marketplace>/<plugin>` name or non-root path). Fix: delete those rows, then re-add the marketplace with `instill library add plugin-marketplace <owner/repo>`. Standalone single-repo GitHub plugins with root `path=.` and a 40-hex commit SHA are supported via `instill library add --type plugin --repository <owner/repo>`.
 
 **`instill sync` does not advance Git source pins.**
 To pick up a newer commit, in order:
-1. `instill library update --type skill --name <name>` (or `instill library update plugin-marketplace <name>` for a marketplace) to refresh the library pin.
+1. `instill library update --type <skill|plugin> --name <name>` (or `instill library update plugin-marketplace <name>` for a marketplace) to refresh the library pin.
 2. Review the changed library content.
-3. `instill pick <name>` to update the project manifest.
+3. `instill pick [--type plugin] <name>` to update the project manifest.
 4. `instill sync` to install it.
 
 **Nested skill.** Pick it by its full group path (e.g. `cloud/azure/azure-cli`), not the leaf name.
 
 **Drift.** `instill status` prints `hash mismatch: skill <name>` when a skill's library content changed since the last `apm install`. Run `instill sync`, which runs `apm install` again. Do not edit copied `.apm` content by hand.
 
-## Remote sources (plugin marketplaces)
+## Remote sources (standalone GitHub plugins & plugin marketplaces)
 
-`instill library add plugin-marketplace <owner/repo>` downloads that GitHub repository's default-branch commit **into the library, locally**, at `plugins/marketplaces/<marketplace>/`. It catalogs each installable plugin so `instill pick --type plugin <name>` can select it.
-
-- The content is copied into the library once. `instill sync` does NOT fetch it again on each run.
-- To refresh the local copy, run `instill library update plugin-marketplace <name>`, review the changes, then `instill pick` and `instill sync` as needed.
-- Do not treat a marketplace as a live link to GitHub. Its contents are whatever the library last downloaded.
+- **Standalone remote GitHub plugin**: `instill library add --type plugin --repository <owner/repo>` pins the repo's default-branch commit in `plugins/catalog.csv` as `source=git` (`path=.`), accepting `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `plugin.json`, or `apm.yml` at the repo root. Selecting it with `instill pick --type plugin <name>` writes `{git, ref}` (with `path` omitted) to `apm.yml`; refresh the pin with `instill library update --type plugin --name <name>`.
+- **Plugin marketplace**: `instill library add plugin-marketplace <owner/repo>` downloads that GitHub repository's default-branch commit **into the library, locally**, at `plugins/marketplaces/<marketplace>/`. It catalogs each installable plugin so `instill pick --type plugin <name>` can select it.
+  - The content is copied into the library once. `instill sync` does NOT fetch it again on each run.
+  - To refresh the local copy, run `instill library update plugin-marketplace <name>`, review the changes, then `instill pick` and `instill sync` as needed.
+  - Do not treat a marketplace as a live link to GitHub. Its contents are whatever the library last downloaded.
