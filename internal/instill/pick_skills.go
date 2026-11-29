@@ -593,12 +593,15 @@ func resolveSkillDependencies(libraryPath string, names []string) ([]APMDependen
 
 func skillDependencyFromCatalog(libraryPath string, entry CatalogEntry) APMDependency {
 	if entry.Source == "git" {
-		return APMDependency{Git: &GitDependency{Repository: entry.Repository, Path: remoteSkillPath(entry), Ref: entry.Ref}}
+		return APMDependency{Git: &GitDependency{Repository: entry.Repository, Path: remotePackageGitPath(entry.Path), Ref: entry.Ref}}
 	}
 	return APMDependency{Local: skillDependencyPath(libraryPath, entry)}
 }
 
 func pluginDependencyFromCatalog(libraryPath string, entry CatalogEntry) APMDependency {
+	if entry.Source == "git" {
+		return APMDependency{Git: &GitDependency{Repository: entry.Repository, Path: remotePackageGitPath(entry.Path), Ref: entry.Ref}}
+	}
 	return APMDependency{Local: pluginDependencyPath(libraryPath, entry)}
 }
 

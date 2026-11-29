@@ -2,7 +2,6 @@ package instill
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 )
 
@@ -33,6 +32,15 @@ func AddRemoteSkill(ctx context.Context, root, repository string, runner Command
 			}
 			if existing.Source == "git" && stableCatalogGitIdentity(existing) == stableCatalogGitIdentity(entry) {
 				return NewExitError(ExitGeneral, "error: remote package already exists: "+existing.Name)
+			}
+		}
+		pluginEntries, err := LoadCatalog(root, LibraryTypePlugin)
+		if err != nil {
+			return err
+		}
+		for _, existing := range pluginEntries {
+			if existing.Source == "git" && stableCatalogGitIdentity(existing) == stableCatalogGitIdentity(entry) {
+				return NewExitError(ExitGeneral, "error: remote package already exists in plugin catalog: "+existing.Name)
 			}
 		}
 		return writeCatalogLocked(ctx, held, root, LibraryTypeSkill, append(entries, entry))
@@ -125,8 +133,6 @@ func resolveRemoteSkill(ctx context.Context, repository string, runner CommandRu
 	}
 	return CatalogEntry{Type: LibraryTypeSkill, Name: name, Path: path, Source: "git", Repository: url, Ref: snapshot.sha}, nil
 }
-
-func remoteSkillPath(entry CatalogEntry) string { return filepath.ToSlash(entry.Path) }
 
 func isCanonicalRemoteSkill(entry CatalogEntry) bool {
 	repository := strings.TrimSuffix(strings.TrimPrefix(entry.Repository, "https://github.com/"), ".git")

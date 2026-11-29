@@ -167,10 +167,13 @@ func projectAPMDependency(node *yaml.Node) (APMDependency, bool) {
 	git := mappingValue(node, "git")
 	path := mappingValue(node, "path")
 	ref := mappingValue(node, "ref")
-	if !nonEmptyScalar(git) || !nonEmptyScalar(path) || ref != nil && ref.Kind != yaml.ScalarNode {
+	if !nonEmptyScalar(git) || (path != nil && !nonEmptyScalar(path)) || (ref != nil && ref.Kind != yaml.ScalarNode) {
 		return APMDependency{}, false
 	}
-	dependency := GitDependency{Repository: git.Value, Path: path.Value}
+	dependency := GitDependency{Repository: git.Value}
+	if path != nil {
+		dependency.Path = path.Value
+	}
 	if ref != nil {
 		dependency.Ref = ref.Value
 	}
@@ -540,6 +543,15 @@ func classifyAPMNode(node *yaml.Node, ownership apmMutationOwnership, relocation
 }
 
 func (d *manifestDocument) reconcileGitNode(node *yaml.Node, wanted *GitDependency) error {
+	if wanted.Path == "" {
+		if pathNode := mappingValue(node, "path"); pathNode != nil && pathNode.Kind == yaml.ScalarNode && pathNode.Value == "." {
+			if err := d.checkMappingFieldRemoval(node, "path", node, "dependencies.apm.path", "remove root Git path"); err != nil {
+				return err
+			}
+			removeMappingValue(node, "path")
+			d.dirty = true
+		}
+	}
 	ref := mappingValue(node, "ref")
 	if wanted.Ref == "" {
 		if ref == nil {

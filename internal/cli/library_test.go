@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -228,14 +229,93 @@ func TestLibraryPluginMarketplaceCommands(t *testing.T) {
 	stderr.Reset()
 	code = execute(commandConfig{
 		stdout: &stdout, stderr: &stderr,
-		args: []string{"library", "add", "--type", "plugin", "--repository", "owner/repo"},
+		args: []string{"library", "add", "--type", "mcp", "--repository", "owner/repo"},
 		runner: func(name string, args ...string) ([]byte, error) {
 			t.Fatalf("runner called unexpectedly: %s %v", name, args)
 			return nil, nil
 		},
 	})
-	if code == 0 || !strings.Contains(stderr.String(), "library add plugin-marketplace") {
-		t.Fatalf("execute() = %d, stderr = %q, want plugin-marketplace guidance", code, stderr.String())
+	if code == 0 || !strings.Contains(stderr.String(), "--repository is only supported for skills and plugins") {
+		t.Fatalf("execute() = %d, stderr = %q, want --repository error", code, stderr.String())
+	}
+}
+
+func TestLibraryRemotePluginCommands(t *testing.T) {
+	library := t.TempDir()
+	t.Setenv("INSTILL_LIBRARY_PATH", library)
+	const refreshedSHA = "4444444444444444444444444444444444444444"
+
+	runner := cliRemotePluginRunner(t, "owner/standalone", cliRemoteSHA, map[string]string{
+		".claude-plugin/plugin.json": `{"name":"standalone","description":"Standalone remote plugin"}`,
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := execute(commandConfig{stdout: &stdout, stderr: &stderr, args: []string{"library", "add", "--type", "plugin", "--repository", "owner/standalone"}, runner: runner})
+	if code != 0 {
+		t.Fatalf("add execute() = %d, want 0; stderr = %q", code, stderr.String())
+	}
+	entries, err := instill.LoadCatalog(library, instill.LibraryTypePlugin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name != "standalone" || entries[0].Source != "git" || entries[0].Ref != cliRemoteSHA {
+		t.Fatalf("entries = %#v, want one standalone git row at %s", entries, cliRemoteSHA)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	updateRunner := cliRemotePluginRunner(t, "owner/standalone", refreshedSHA, map[string]string{
+		".claude-plugin/plugin.json": `{"name":"standalone","description":"Updated description"}`,
+	})
+	code = execute(commandConfig{stdout: &stdout, stderr: &stderr, args: []string{"library", "update", "--type", "plugin", "--name", "standalone"}, runner: updateRunner})
+	if code != 0 {
+		t.Fatalf("update execute() = %d, want 0; stderr = %q", code, stderr.String())
+	}
+	entries, err = instill.LoadCatalog(library, instill.LibraryTypePlugin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Ref != refreshedSHA {
+		t.Fatalf("entries = %#v, want refreshed SHA %s", entries, refreshedSHA)
+	}
+}
+
+func cliRemotePluginRunner(t *testing.T, repo, sha string, files map[string]string) instill.CommandRunner {
+	t.Helper()
+	url := "https://github.com/" + repo + ".git"
+	return func(name string, args ...string) ([]byte, error) {
+		command := name + " " + strings.Join(args, " ")
+		switch {
+		case command == "git ls-remote --symref "+url+" HEAD":
+			return []byte("ref: refs/heads/main\tHEAD\n" + sha + "\tHEAD\n"), nil
+		case strings.HasPrefix(command, "git init "):
+			return nil, nil
+		case strings.Contains(command, " remote add origin "+url):
+			return nil, nil
+		case strings.Contains(command, " fetch --depth 1 origin "+sha):
+			return nil, nil
+		case strings.Contains(command, " ls-tree "+sha+" -- "):
+			rel := args[len(args)-1]
+			if _, ok := files[rel]; ok {
+				return []byte("100644 blob abc\t" + rel + "\n"), nil
+			}
+			return []byte(""), nil
+		case strings.Contains(command, " cat-file -s "+sha+":"):
+			rel := strings.TrimPrefix(args[len(args)-1], sha+":")
+			if content, ok := files[rel]; ok {
+				return []byte(strconv.Itoa(len(content)) + "\n"), nil
+			}
+			return nil, errors.New("not found")
+		case strings.Contains(command, " show "+sha+":"):
+			rel := strings.TrimPrefix(args[len(args)-1], sha+":")
+			if content, ok := files[rel]; ok {
+				return []byte(content), nil
+			}
+			return nil, errors.New("not found")
+		default:
+			t.Fatalf("unexpected command: %s", command)
+			return nil, nil
+		}
 	}
 }
 

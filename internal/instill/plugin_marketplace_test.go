@@ -490,7 +490,7 @@ func TestPluginCatalogRejectsGitPinnedRows(t *testing.T) {
 	requireNoError(t, os.WriteFile(filepath.Join(root, "plugins", "catalog.csv"), []byte(csv), 0o644))
 
 	_, err := LoadCatalog(root, LibraryTypePlugin)
-	requireMarketplaceError(t, err, "no longer supported")
+	requireMarketplaceError(t, err, "remote plugin requires git repository, root path, and full commit SHA")
 }
 
 func TestPickTypeStatesShowMarketplaceAsPluginCategory(t *testing.T) {

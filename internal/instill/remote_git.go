@@ -300,7 +300,15 @@ func stableGitIdentity(repository, packagePath string) string {
 }
 
 func exactGitIdentity(repository, packagePath, ref string) string {
-	return "git:" + repository + ":" + packagePath + ":" + ref
+	return "git:" + repository + ":" + normalizedGitPath(packagePath) + ":" + ref
+}
+
+func remotePackageGitPath(entryPath string) string {
+	slash := filepath.ToSlash(entryPath)
+	if slash == "" || slash == "." {
+		return ""
+	}
+	return slash
 }
 
 func stableCatalogGitIdentity(entry CatalogEntry) string {

@@ -270,7 +270,7 @@ func TestAddRemoteSkillFallsBackToRootSkillMD(t *testing.T) {
 		Ref:        remoteSkillSHA,
 	}}, entries)
 
-	// Pick writes GitDependency with Path: "."
+	// Pick writes GitDependency with Path omitted for repo root
 	project := createAPMProject(t, APMManifest{})
 	requireNoError(t, Pick(PickOptions{
 		Project:     project,
@@ -284,11 +284,15 @@ func TestAddRemoteSkillFallsBackToRootSkillMD(t *testing.T) {
 	requireEqual(t, []APMDependency{{
 		Git: &GitDependency{
 			Repository: "https://github.com/owner/example.git",
-			Path:       ".",
+			Path:       "",
 			Ref:        remoteSkillSHA,
 		},
 	}}, manifest.Dependencies.APM)
-
+	rawManifest, err := os.ReadFile(project.ManifestPath)
+	requireNoError(t, err)
+	if strings.Contains(string(rawManifest), `path: "."`) || strings.Contains(string(rawManifest), "path: .") {
+		t.Fatalf("expected repo-root apm.yml to omit path, got:\n%s", string(rawManifest))
+	}
 	// UpdateRemoteSkill refreshes SHA while preserving Path: "."
 	requireNoError(t, UpdateRemoteSkill(context.Background(), root, "example", rootRemoteSkillRunner(t, refreshedRemoteSkillSHA, false, true)))
 	entries, err = LoadCatalog(root, LibraryTypeSkill)

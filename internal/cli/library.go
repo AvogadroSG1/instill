@@ -76,11 +76,14 @@ func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 			}
 
 			if repository != "" {
-				if entry.Type != instill.LibraryTypeSkill {
-					return instill.NewExitError(instill.ExitGeneral, "error: --repository is only supported for skills; add plugins with 'instill library add plugin-marketplace <owner/repo>'")
+				if entry.Type != instill.LibraryTypeSkill && entry.Type != instill.LibraryTypePlugin {
+					return instill.NewExitError(instill.ExitGeneral, "error: --repository is only supported for skills and plugins")
 				}
 				if entry.Name != "" {
 					return instill.NewExitError(instill.ExitGeneral, "error: --name is not used with --repository")
+				}
+				if entry.Type == instill.LibraryTypePlugin {
+					return instill.AddRemotePlugin(cmd.Context(), libraryPath, repository, cfg.runner)
 				}
 				return instill.AddRemoteSkill(cmd.Context(), libraryPath, repository, cfg.runner)
 			}
@@ -104,7 +107,7 @@ func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 	command.Flags().BoolVar(&defaultEnabled, "default-enabled", false, "initial MCP enabled state; existing server choices are preserved")
 	command.Flags().StringVar(&entry.ApplyTo, "apply-to", "", "instruction apply_to glob")
 	command.Flags().StringVar(&entry.Description, "description", "", "entry description")
-	command.Flags().StringVar(&repository, "repository", "", "GitHub owner/repo for a remote skill")
+	command.Flags().StringVar(&repository, "repository", "", "GitHub owner/repo for a remote skill or plugin")
 	command.Flags().StringVar(&localPath, "local-path", "", "external local directory path for a skill or plugin")
 	_ = command.MarkFlagRequired("type")
 	command.AddCommand(newLibraryAddPluginMarketplaceCommand(cfg))
@@ -117,7 +120,7 @@ func newLibraryUpdateCommand(cfg commandConfig) *cobra.Command {
 	var name string
 	command := &cobra.Command{
 		Use:   "update",
-		Short: "Refresh a remote skill default-branch commit pin",
+		Short: "Refresh a remote skill or plugin default-branch commit pin",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			libraryPath, err := instill.ResolveLibraryPath(instill.ConfigResolverOptions{Stdin: cfg.stdin, Stderr: cfg.stderr})
@@ -127,13 +130,15 @@ func newLibraryUpdateCommand(cfg commandConfig) *cobra.Command {
 			switch typ {
 			case instill.LibraryTypeSkill:
 				return instill.UpdateRemoteSkill(cmd.Context(), libraryPath, name, cfg.runner)
+			case instill.LibraryTypePlugin:
+				return instill.UpdateRemotePlugin(cmd.Context(), libraryPath, name, cfg.runner)
 			default:
-				return instill.NewExitError(instill.ExitGeneral, "error: update --type is only supported for skills; refresh plugin marketplaces with 'instill library update plugin-marketplace <name>'")
+				return instill.NewExitError(instill.ExitGeneral, "error: update --type is only supported for skills and plugins; refresh plugin marketplaces with 'instill library update plugin-marketplace <name>'")
 			}
 		},
 	}
-	command.Flags().Var(newLibraryTypeValue(&typ), "type", "catalog type: skill")
-	command.Flags().StringVar(&name, "name", "", "remote skill name")
+	command.Flags().Var(newLibraryTypeValue(&typ), "type", "catalog type: skill or plugin")
+	command.Flags().StringVar(&name, "name", "", "remote skill or plugin name")
 	_ = command.MarkFlagRequired("type")
 	_ = command.MarkFlagRequired("name")
 	command.AddCommand(newLibraryUpdatePluginMarketplaceCommand(cfg))

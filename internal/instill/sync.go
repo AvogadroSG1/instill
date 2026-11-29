@@ -544,7 +544,12 @@ func reportPluginStatus(stdout io.Writer, libraryPath string, dependencies []APM
 			}
 		}
 		projectPlugins[name] = struct{}{}
-		_, inCatalog := libraryPlugins[name]
+		entry, inCatalog := libraryPlugins[name]
+		if inCatalog && dependency.Git != nil && dependency.identity() != pluginDependencyFromCatalog(libraryPath, entry).identity() {
+			if err := writeLine(stdout, "update available: plugin "+name); err != nil {
+				return err
+			}
+		}
 		if !inCatalog {
 			if err := writeLine(stdout, "removed from library: plugin "+name); err != nil {
 				return err

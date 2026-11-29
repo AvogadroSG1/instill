@@ -496,7 +496,7 @@ func scanLibraryTypesLocked(ctx context.Context, held *heldLocks, root string, s
 			if _, ok := preservedNames[entry.Name]; ok {
 				continue
 			}
-			if typ == LibraryTypeSkill && entry.Source == "git" {
+			if (typ == LibraryTypeSkill || typ == LibraryTypePlugin) && entry.Source == "git" {
 				merged = append(merged, entry)
 				continue
 			}
@@ -881,7 +881,9 @@ func validateCatalogEntry(entry CatalogEntry) error {
 				return NewExitError(ExitGeneral, "error: malformed catalog: marketplace plugin path must be a normalized path under marketplaces/<marketplace>/")
 			}
 		case "git":
-			return NewExitError(ExitGeneral, "error: malformed catalog: git-pinned plugin "+entry.Name+" is no longer supported; remove it from plugins/catalog.csv and run 'instill library add plugin-marketplace <owner/repo>'")
+			if !isCanonicalRemotePlugin(entry) || !isFullGitSHA(entry.Ref) {
+				return NewExitError(ExitGeneral, "error: malformed catalog: remote plugin requires git repository, root path, and full commit SHA")
+			}
 		default:
 			return NewExitError(ExitGeneral, "error: malformed catalog: invalid plugin source: "+entry.Source)
 		}
@@ -1158,7 +1160,7 @@ func mergeCatalogEntry(existing CatalogEntry, discovered CatalogEntry) CatalogEn
 }
 
 func catalogContentExists(root string, entry CatalogEntry) (bool, error) {
-	if entry.Type == LibraryTypeSkill && entry.Source == "git" {
+	if (entry.Type == LibraryTypeSkill || entry.Type == LibraryTypePlugin) && entry.Source == "git" {
 		return true, nil
 	}
 	path, err := catalogContentPath(root, entry)

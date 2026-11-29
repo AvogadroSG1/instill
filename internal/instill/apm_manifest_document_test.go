@@ -364,7 +364,8 @@ func TestManifestClassifiesSupportedAndOpaqueDependencyShapes(t *testing.T) {
 		{name: "tagged local-looking scalar", yaml: "!custom /library/skills/one"},
 		{name: "Git without ref", yaml: "{git: repo, path: skill}", supported: true},
 		{name: "marketplace mapping", yaml: "{marketplace: store, name: one}"},
-		{name: "malformed Git", yaml: "{git: repo}", malformed: true},
+		{name: "Git without path or ref", yaml: "{git: repo}", supported: true},
+		{name: "malformed Git", yaml: "{git: repo, path: ''}", malformed: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -412,7 +413,7 @@ func TestManifestMutationRejectsAmbiguousSupportedIdentityWithoutWrite(t *testin
 		mcp  bool
 	}{
 		{name: "duplicate Git", yaml: "name: p\nversion: 1.0.0\ndependencies:\n  apm: [{git: repo, path: one}, {git: repo, path: one}]\n"},
-		{name: "malformed Git", yaml: "name: p\nversion: 1.0.0\ndependencies:\n  apm: [{git: repo}]\n"},
+		{name: "malformed Git", yaml: "name: p\nversion: 1.0.0\ndependencies:\n  apm: [{git: repo, path: ''}]\n"},
 		{name: "duplicate MCP", yaml: "name: p\nversion: 1.0.0\ndependencies:\n  mcp: [{name: one}, {name: one}]\n", mcp: true},
 		{name: "malformed MCP", yaml: "name: p\nversion: 1.0.0\ndependencies:\n  mcp: [{name: []}]\n", mcp: true},
 	}

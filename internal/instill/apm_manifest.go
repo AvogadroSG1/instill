@@ -34,7 +34,7 @@ type APMDependency struct {
 
 type GitDependency struct {
 	Repository string         `yaml:"git"`
-	Path       string         `yaml:"path"`
+	Path       string         `yaml:"path,omitempty"`
 	Ref        string         `yaml:"ref"`
 	Extra      map[string]any `yaml:",inline"`
 }
