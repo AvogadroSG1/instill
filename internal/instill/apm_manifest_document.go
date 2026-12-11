@@ -1450,7 +1450,7 @@ func (d *manifestDocument) writeInternal(captureRollback bool) (*manifestRollbac
 		symlinkTarget string
 	)
 	if captureRollback && d.existed {
-		lstatInfo, lstatErr := os.Lstat(d.path)
+		lstatInfo, lstatErr := os.Lstat(d.path) //nolint:gosec // The selected project owns the manifest path.
 		if lstatErr != nil && !os.IsNotExist(lstatErr) {
 			return nil, NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot inspect manifest before writing: %v", lstatErr))
 		}
@@ -1499,7 +1499,7 @@ func (d *manifestDocument) writeInternal(captureRollback bool) (*manifestRollbac
 	if !captureRollback {
 		return nil, nil
 	}
-	publishedInfo, statErr := os.Lstat(d.path)
+	publishedInfo, statErr := os.Lstat(d.path) //nolint:gosec // The selected project owns the manifest path.
 	if statErr != nil {
 		return nil, filesystemError("error: cannot inspect published apm.yml for rollback", statErr)
 	}
