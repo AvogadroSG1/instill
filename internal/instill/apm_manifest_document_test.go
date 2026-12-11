@@ -372,9 +372,9 @@ func TestManifestClassifiesSupportedAndOpaqueDependencyShapes(t *testing.T) {
 			var node yaml.Node
 			requireNoError(t, yaml.Unmarshal([]byte(test.yaml), &node))
 			ownership := ownershipForDependencies(nil, []string{"/library/skills"})
-			_, supported, malformed := classifyAPMNode(node.Content[0], ownership, nil)
+			_, supported, malformedReason := classifyAPMNode(node.Content[0], "", ownership, nil)
 			requireEqual(t, test.supported, supported)
-			requireEqual(t, test.malformed, malformed)
+			requireEqual(t, test.malformed, malformedReason != "")
 		})
 	}
 
@@ -1070,7 +1070,7 @@ func TestReplaceDependenciesReplacesWholeSequencesAndPreservesOtherFields(t *tes
 	path := writeManifestFixture(t, "name: project\nversion: 1.0.0\ncustom: keep\ndependencies:\n  apm: [old, {git: opaque, path: pkg}]\n  mcp: [{name: old, transport: stdio}, shorthand]\n")
 	document, err := loadManifestDocument(path)
 	requireNoError(t, err)
-	requireNoError(t, document.replaceAPM([]APMDependency{{Local: "/library/skills/new"}}))
+	requireNoError(t, document.replaceAPM([]APMDependency{{Local: "/library/skills/new"}}, nil))
 	requireNoError(t, document.replaceMCP([]MCPDependency{{Name: "new", Transport: "stdio", Registry: false, Command: "run"}}))
 	requireNoError(t, document.write())
 	after := mustManifestNode(t, path)
@@ -1089,7 +1089,7 @@ func TestReplaceDependenciesAllowsOldFieldNodeKindsAndWritesEmptySequences(t *te
 	path := writeManifestFixture(t, "dependencies:\n  apm: wrong-kind\n  mcp: null\n")
 	document, err := loadManifestDocument(path)
 	requireNoError(t, err)
-	requireNoError(t, document.replaceAPM(nil))
+	requireNoError(t, document.replaceAPM(nil, nil))
 	requireNoError(t, document.replaceMCP(nil))
 	requireNoError(t, document.write())
 	after := mustManifestNode(t, path)
@@ -1111,7 +1111,7 @@ func TestReplaceDependenciesValueEqualityDoesNotWrite(t *testing.T) {
 		t.Fatal("equal replacement wrote the manifest")
 		return nil
 	}
-	requireNoError(t, document.replaceAPM([]APMDependency{{Local: "/library/skills/new"}}))
+	requireNoError(t, document.replaceAPM([]APMDependency{{Local: "/library/skills/new"}}, nil))
 	requireNoError(t, document.replaceMCP([]MCPDependency{}))
 	requireNoError(t, document.write())
 }
@@ -1120,8 +1120,153 @@ func TestReplaceDependenciesRejectsDuplicateOwnedKeys(t *testing.T) {
 	path := writeManifestFixture(t, "dependencies:\n  apm: []\n  apm: [stale]\n")
 	document, err := loadManifestDocument(path)
 	requireNoError(t, err)
-	err = document.replaceAPM([]APMDependency{})
+	err = document.replaceAPM([]APMDependency{}, nil)
 	if err == nil || !strings.Contains(ErrorMessage(err), "duplicate keys") {
 		t.Fatalf("replaceAPM error = %v, want duplicate-key rejection", err)
 	}
+}
+
+func TestMutateAPMAndReplaceAPMLocalObjectGuards(t *testing.T) {
+	t.Run("typed YAML round-trip for local objects and git options", func(t *testing.T) {
+		input := `dependencies:
+  apm:
+    - /abs/scalar
+    - path: ./rel-only
+    - path: ../with-opts
+      alias: my-alias
+      skills: [alpha]
+      targets: [agent-skills]
+      x-custom: keep
+    - git: https://github.com/example/repo.git
+      path: plugins/p
+      ref: deadbeef
+      alias: git-alias
+      targets: [codex]
+      x-git: keep
+`
+		var manifest APMManifest
+		requireNoError(t, yaml.Unmarshal([]byte(input), &manifest))
+		requireEqual(t, 4, len(manifest.Dependencies.APM))
+		if manifest.Dependencies.APM[0].Local != "/abs/scalar" || manifest.Dependencies.APM[0].LocalOptions != nil {
+			t.Fatalf("scalar decoded = %#v", manifest.Dependencies.APM[0])
+		}
+		if manifest.Dependencies.APM[1].Local != "./rel-only" || manifest.Dependencies.APM[1].LocalOptions == nil {
+			t.Fatalf("path-only object decoded = %#v", manifest.Dependencies.APM[1])
+		}
+		if manifest.Dependencies.APM[2].Local != "../with-opts" || manifest.Dependencies.APM[2].LocalOptions == nil ||
+			manifest.Dependencies.APM[2].LocalOptions.Alias != "my-alias" ||
+			len(manifest.Dependencies.APM[2].LocalOptions.Targets) != 1 ||
+			manifest.Dependencies.APM[2].LocalOptions.Extra["x-custom"] != "keep" {
+			t.Fatalf("local options decoded = %#v", manifest.Dependencies.APM[2])
+		}
+		if manifest.Dependencies.APM[3].Git == nil || manifest.Dependencies.APM[3].Git.Alias != "git-alias" ||
+			len(manifest.Dependencies.APM[3].Git.Targets) != 1 || manifest.Dependencies.APM[3].Git.Extra["x-git"] != "keep" {
+			t.Fatalf("git options decoded = %#v", manifest.Dependencies.APM[3])
+		}
+		if _, hasTargets := manifest.Dependencies.APM[3].Git.Extra["targets"]; hasTargets {
+			t.Fatalf("git Extra should reserve targets: %#v", manifest.Dependencies.APM[3].Git.Extra)
+		}
+		if _, hasAlias := manifest.Dependencies.APM[3].Git.Extra["alias"]; hasAlias {
+			t.Fatalf("git Extra should reserve alias: %#v", manifest.Dependencies.APM[3].Git.Extra)
+		}
+
+		encoded, err := yaml.Marshal(manifest)
+		requireNoError(t, err)
+		var roundTrip APMManifest
+		requireNoError(t, yaml.Unmarshal(encoded, &roundTrip))
+		requireEqual(t, manifest.Dependencies.APM[0].Local, roundTrip.Dependencies.APM[0].Local)
+		if roundTrip.Dependencies.APM[0].LocalOptions != nil {
+			t.Fatalf("scalar became object after round-trip: %#v", roundTrip.Dependencies.APM[0])
+		}
+		if roundTrip.Dependencies.APM[1].LocalOptions == nil || roundTrip.Dependencies.APM[1].Local != "./rel-only" {
+			t.Fatalf("path-only object lost object form: %#v", roundTrip.Dependencies.APM[1])
+		}
+	})
+
+	t.Run("malformed local objects omitted from projection and fail incremental mutation without writing", func(t *testing.T) {
+		cases := []struct {
+			name string
+			yaml string
+		}{
+			{name: "bare relative path", yaml: "dependencies:\n  apm:\n    - path: packages/foo\n"},
+			{name: "unc double slash", yaml: "dependencies:\n  apm:\n    - path: //server/share/pkg\n"},
+			{name: "blank path", yaml: "dependencies:\n  apm:\n    - path: \"   \"\n"},
+			{name: "duplicate path keys", yaml: "dependencies:\n  apm:\n    - path: ./a\n      path: ./b\n"},
+			{name: "aliased path value", yaml: "x-anchor: &p ./a\ndependencies:\n  apm:\n    - path: *p\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := writeManifestFixture(t, tc.yaml)
+				before := readFile(t, path)
+				document, err := loadManifestDocument(path)
+				requireNoError(t, err)
+				requireEqual(t, 0, len(document.projection.Dependencies.APM))
+				requireEqual(t, 0, len(document.rawAPMDependencies()))
+				err = document.mutateAPM(nil, apmMutationOwnership{}, nil)
+				if err == nil {
+					t.Fatal("mutateAPM() succeeded, want malformed local dependency error")
+				}
+				requireContains(t, ErrorMessage(err), "dependencies.apm[0]")
+				requireContains(t, ErrorMessage(err), "contains an invalid local dependency; provide one explicit local path")
+				requireEqual(t, before, readFile(t, path))
+			})
+		}
+	})
+
+	t.Run("opaque mappings with marketplace, registry, or id remain untouched", func(t *testing.T) {
+		content := `dependencies:
+  apm:
+    - marketplace: azure
+      path: /library/plugins/p
+    - registry: https://registry.example
+      path: /library/plugins/p
+    - id: custom-id
+      path: /library/plugins/p
+`
+		path := writeManifestFixture(t, content)
+		document, err := loadManifestDocument(path)
+		requireNoError(t, err)
+		requireEqual(t, 0, len(document.projection.Dependencies.APM))
+		ownership := ownershipForDependencies(localDependencies("/library/plugins/p"), []string{"/library/plugins"})
+		requireNoError(t, document.mutateAPM(nil, ownership, nil))
+		requireNoError(t, document.write())
+		requireEqual(t, content, readFile(t, path))
+	})
+
+	t.Run("alias guard blocks unsafe local object relocation and target edits without writing", func(t *testing.T) {
+		relocateYAML := `dependencies:
+  apm:
+    - path: &old /old/plugins/demo
+      targets: [agent-skills]
+x-ref: *old
+`
+		path := writeManifestFixture(t, relocateYAML)
+		document, err := loadManifestDocument(path)
+		requireNoError(t, err)
+		ownership := ownershipForDependencies(localDependencies("/library/plugins/demo"), []string{"/library/plugins"})
+		err = document.mutateAPM(
+			localDependencies("/library/plugins/demo"),
+			ownership,
+			map[string]string{"/old/plugins/demo": "/library/plugins/demo"},
+		)
+		if err == nil {
+			t.Fatal("mutateAPM() succeeded with aliased path anchor, want alias guard error")
+		}
+		requireEqual(t, relocateYAML, readFile(t, path))
+
+		targetsYAML := `dependencies:
+  apm:
+    - path: /library/plugins/demo
+      targets: &t [codex]
+x-ref: *t
+`
+		path2 := writeManifestFixture(t, targetsYAML)
+		document2, err := loadManifestDocument(path2)
+		requireNoError(t, err)
+		err = document2.setAPMDependencyTargets(map[string]struct{}{"local:/library/plugins/demo": {}}, []string{"agent-skills"})
+		if err == nil {
+			t.Fatal("setAPMDependencyTargets() succeeded with aliased targets anchor, want alias guard error")
+		}
+		requireEqual(t, targetsYAML, readFile(t, path2))
+	})
 }

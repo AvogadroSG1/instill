@@ -2,8 +2,10 @@ package instill
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -690,5 +692,317 @@ func TestPickRemovalDeletesCopiedPromptMissingFromCatalog(t *testing.T) {
 	assertCommands(t, calls, []string{
 		"apm --version",
 		"apm prune",
+	})
+}
+
+func TestPickInstallManifestRollback(t *testing.T) {
+	plugin := CatalogEntry{
+		Type:        LibraryTypePlugin,
+		Name:        "legacy-hooks",
+		Path:        "legacy-hooks/.claude-plugin/plugin.json",
+		Description: "Plugin with legacy hooks",
+	}
+	skill := CatalogEntry{
+		Type:        LibraryTypeSkill,
+		Name:        "docker",
+		Path:        "docker/SKILL.md",
+		Description: "Docker skill",
+	}
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		skills:  []CatalogEntry{skill},
+		plugins: []CatalogEntry{plugin},
+	})
+	sentinelErr := errors.New("exit status 1")
+
+	newFailingInstallRunner := func(calls *[]string, onInstall func()) CommandRunner {
+		return func(name string, args ...string) ([]byte, error) {
+			cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
+			if calls != nil {
+				*calls = append(*calls, cmd)
+			}
+			if cmd == "apm --version" {
+				return []byte("apm 0.40.0\n"), nil
+			}
+			if len(args) > 0 && args[0] == "install" {
+				if onInstall != nil {
+					onInstall()
+				}
+				return []byte("hook filename target routing was removed\n"), sentinelErr
+			}
+			return []byte("ok\n"), nil
+		}
+	}
+
+	t.Run("named plugin add restores exact bytes and permissions and skips prune", func(t *testing.T) {
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		original := "# preserve me\nname: rollback-demo\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm: []\n  mcp: []\n"
+		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o640))
+		if runtime.GOOS != "windows" {
+			requireNoError(t, os.Chmod(manifestPath, 0o640))
+		}
+		beforeInfo, err := os.Stat(manifestPath)
+		requireNoError(t, err)
+
+		project := Project{Root: root, ManifestPath: manifestPath}
+		var calls []string
+		var publishedDuringInstall string
+		err = Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Add:         []string{"legacy-hooks"},
+			Runner: newFailingInstallRunner(&calls, func() {
+				publishedDuringInstall = readFile(t, manifestPath)
+			}),
+			Stdout: ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want install failure with rollback")
+		}
+		requireContains(t, publishedDuringInstall, "legacy-hooks")
+		requireEqual(t, ExitGeneral, ExitCode(err))
+		requireContains(t, ErrorMessage(err), "hook filename target routing was removed")
+		requireContains(t, ErrorMessage(err), "error: restored apm.yml after APM install failed")
+		requireEqual(t, original, readFile(t, manifestPath))
+		if runtime.GOOS != "windows" {
+			afterInfo, statErr := os.Stat(manifestPath)
+			requireNoError(t, statErr)
+			requireEqual(t, beforeInfo.Mode().Perm(), afterInfo.Mode().Perm())
+		}
+		assertCommands(t, calls, []string{
+			"apm --version",
+			"apm install --root " + root,
+		})
+	})
+
+	t.Run("ApplySkillSelection rolls back manifest on install failure", func(t *testing.T) {
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		original := "# legacy caller\nname: skill-rollback\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm: []\n  mcp: []\n"
+		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
+		project := Project{Root: root, ManifestPath: manifestPath}
+		var calls []string
+		err := ApplySkillSelection(SkillSelectionOptions{
+			Project:     project,
+			LibraryPath: library,
+			Skills:      []string{"docker"},
+			Runner:      newFailingInstallRunner(&calls, nil),
+			Stdout:      ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("ApplySkillSelection() error = nil, want rollback error")
+		}
+		requireContains(t, ErrorMessage(err), "error: restored apm.yml after APM install failed")
+		requireEqual(t, original, readFile(t, manifestPath))
+		assertCommands(t, calls, []string{
+			"apm --version",
+			"apm install --root " + root,
+		})
+	})
+
+	t.Run("initially absent manifest is removed on install failure", func(t *testing.T) {
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		project := Project{Root: root, ManifestPath: manifestPath}
+		var calls []string
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Add:         []string{"legacy-hooks"},
+			Runner:      newFailingInstallRunner(&calls, nil),
+			Stdout:      ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want install failure")
+		}
+		requireEqual(t, ExitGeneral, ExitCode(err))
+		requireContains(t, ErrorMessage(err), "error: removed newly created apm.yml after APM install failed")
+		assertPathMissing(t, manifestPath)
+	})
+
+	t.Run("symlink manifest is restored without mutating target", func(t *testing.T) {
+		root := t.TempDir()
+		targetDir := t.TempDir()
+		targetPath := filepath.Join(targetDir, "real-apm.yml")
+		original := "# symlink target\nname: sym-demo\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm: []\n  mcp: []\n"
+		requireNoError(t, os.WriteFile(targetPath, []byte(original), 0o644))
+		manifestPath := filepath.Join(root, "apm.yml")
+		if err := os.Symlink(targetPath, manifestPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		project := Project{Root: root, ManifestPath: manifestPath}
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Add:         []string{"legacy-hooks"},
+			Runner:      newFailingInstallRunner(nil, nil),
+			Stdout:      ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want install failure")
+		}
+		requireContains(t, ErrorMessage(err), "error: restored apm.yml after APM install failed")
+		info, lstatErr := os.Lstat(manifestPath)
+		requireNoError(t, lstatErr)
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("manifest mode = %v, want symlink restored", info.Mode())
+		}
+		gotTarget, readlinkErr := os.Readlink(manifestPath)
+		requireNoError(t, readlinkErr)
+		requireEqual(t, targetPath, gotTarget)
+		requireEqual(t, original, readFile(t, targetPath))
+	})
+
+	t.Run("no-op add fails without rollback claim", func(t *testing.T) {
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		pluginPath := filepath.Join(library, "plugins", "legacy-hooks")
+		original := "name: noop\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm:\n    - " + pluginPath + "\n  mcp: []\n"
+		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
+		project := Project{Root: root, ManifestPath: manifestPath}
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Add:         []string{"legacy-hooks"},
+			Runner:      newFailingInstallRunner(nil, nil),
+			Stdout:      ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want install failure")
+		}
+		requireNotContains(t, ErrorMessage(err), "restored apm.yml")
+		requireNotContains(t, ErrorMessage(err), "removed newly created apm.yml")
+		requireEqual(t, original, readFile(t, manifestPath))
+	})
+
+	t.Run("external replacement during install keeps external bytes and returns ExitFilesystem", func(t *testing.T) {
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		original := "name: conflict\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm: []\n  mcp: []\n"
+		external := "name: conflict\nversion: 0.1.0\n# external edit\n"
+		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
+		project := Project{Root: root, ManifestPath: manifestPath}
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Add:         []string{"legacy-hooks"},
+			Runner: newFailingInstallRunner(nil, func() {
+				requireNoError(t, os.WriteFile(manifestPath, []byte(external), 0o644))
+			}),
+			Stdout: ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want conflict failure")
+		}
+		requireEqual(t, ExitFilesystem, ExitCode(err))
+		requireContains(t, ErrorMessage(err), "cannot restore apm.yml")
+		requireContains(t, ErrorMessage(err), "hook filename target routing was removed")
+		requireEqual(t, external, readFile(t, manifestPath))
+	})
+
+	t.Run("mode-only change during install keeps mode and returns ExitFilesystem", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX permission bits check is Unix-only")
+		}
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		original := "name: mode-conflict\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm: []\n  mcp: []\n"
+		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
+		project := Project{Root: root, ManifestPath: manifestPath}
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Add:         []string{"legacy-hooks"},
+			Runner: newFailingInstallRunner(nil, func() {
+				requireNoError(t, os.Chmod(manifestPath, 0o600))
+			}),
+			Stdout: ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want mode-conflict failure")
+		}
+		requireEqual(t, ExitFilesystem, ExitCode(err))
+		requireContains(t, ErrorMessage(err), "cannot restore apm.yml")
+		requireContains(t, ErrorMessage(err), "hook filename target routing was removed")
+		info, statErr := os.Stat(manifestPath)
+		requireNoError(t, statErr)
+		requireEqual(t, os.FileMode(0o600), info.Mode().Perm())
+	})
+
+	t.Run("post-install MCP reconciliation error keeps published manifest", func(t *testing.T) {
+		isolateMCPEnvironment(t)
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		original := "name: post-install\nversion: 0.1.0\ntargets: [opencode]\ndependencies:\n  apm: []\n  mcp: []\n"
+		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
+		project := Project{Root: root, ManifestPath: manifestPath}
+		runner := func(name string, args ...string) ([]byte, error) {
+			if len(args) == 1 && args[0] == "--version" {
+				return []byte("apm 0.40.0\n"), nil
+			}
+			if len(args) > 0 && args[0] == "install" {
+				// Write invalid OpenCode JSON during successful install so post-install MCP reconciliation fails.
+				requireNoError(t, os.WriteFile(filepath.Join(root, "opencode.json"), []byte("{invalid json"), 0o644))
+				return []byte("ok\n"), nil
+			}
+			return []byte("ok\n"), nil
+		}
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Add:         []string{"legacy-hooks"},
+			Runner:      runner,
+			Stdout:      ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want post-install MCP error")
+		}
+		requireNotContains(t, ErrorMessage(err), "restored apm.yml")
+		requireContains(t, readFile(t, manifestPath), "legacy-hooks")
+	})
+
+	t.Run("removal-only failure retains removal and does not restore", func(t *testing.T) {
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		pluginPath := filepath.Join(library, "plugins", "legacy-hooks")
+		original := "name: remove-fail\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm:\n    - " + pluginPath + "\n  mcp: []\n"
+		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
+		project := Project{Root: root, ManifestPath: manifestPath}
+		var calls []string
+		runner := func(name string, args ...string) ([]byte, error) {
+			cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
+			calls = append(calls, cmd)
+			if cmd == "apm --version" {
+				return []byte("apm 0.40.0\n"), nil
+			}
+			if len(args) > 0 && args[0] == "prune" {
+				return []byte("prune boom\n"), sentinelErr
+			}
+			return []byte("ok\n"), nil
+		}
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Type:        LibraryTypePlugin,
+			Remove:      []string{"legacy-hooks"},
+			Runner:      runner,
+			Stdout:      ioDiscard(),
+		})
+		if err == nil {
+			t.Fatal("Pick() error = nil, want prune failure")
+		}
+		requireNotContains(t, ErrorMessage(err), "restored apm.yml")
+		requireNotContains(t, readFile(t, manifestPath), "legacy-hooks")
+		assertCommands(t, calls, []string{
+			"apm --version",
+			"apm prune",
+		})
 	})
 }

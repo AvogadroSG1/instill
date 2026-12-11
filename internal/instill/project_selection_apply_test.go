@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -288,10 +289,12 @@ dependencies:
 }
 
 type overwriteStatefulRunner struct {
-	t       *testing.T
-	root    string
-	library string
-	failAt  string
+	t                   *testing.T
+	root                string
+	library             string
+	failAt              string
+	lockVersion         string
+	useRelativeLockPath bool
 }
 
 func newOverwriteStatefulRunner(t *testing.T, root, library string) *overwriteStatefulRunner {
@@ -364,6 +367,7 @@ func (r *overwriteStatefulRunner) installFromManifest() error {
 		return err
 	}
 	lockDependencies := make([]map[string]any, 0, len(manifest.Dependencies.APM))
+	lockDeployments := make([]map[string]any, 0)
 	installedRoots := make(map[string]string, len(manifest.Dependencies.APM))
 	for _, dependency := range manifest.Dependencies.APM {
 		if dependency.Local == "" {
@@ -375,17 +379,49 @@ func (r *overwriteStatefulRunner) installFromManifest() error {
 		}
 		base := filepath.Base(filepath.Clean(source))
 		destination := filepath.Join(r.root, "apm_modules", "_local", base)
+		if dependency.LocalOptions != nil && dependency.LocalOptions.Alias != "" {
+			destination = filepath.Join(r.root, "apm_modules", dependency.LocalOptions.Alias)
+		}
 		if err := copyOverwriteTree(source, destination); err != nil {
 			return err
 		}
-		installedRoots[base] = destination
+		installedRoots[dependency.identity()] = destination
 		packageType := "skill"
 		if _, err := os.Stat(filepath.Join(source, ".claude-plugin", "plugin.json")); err == nil {
 			packageType = "plugin"
 		}
+		lockLocalPath := source
+		if r.useRelativeLockPath {
+			rel, relErr := filepath.Rel(r.root, source)
+			if relErr != nil {
+				return relErr
+			}
+			lockLocalPath = filepath.ToSlash(rel)
+			if !strings.HasPrefix(lockLocalPath, "../") && !strings.HasPrefix(lockLocalPath, "./") {
+				lockLocalPath = "./" + lockLocalPath
+			}
+		}
+		deployedFiles := []string{}
+		probeSkillSrc := filepath.Join(source, "skills", "scoped-probe", "SKILL.md")
+		if data, readErr := os.ReadFile(probeSkillSrc); readErr == nil {
+			relDeployed := ".agents/skills/scoped-probe/SKILL.md"
+			dst := filepath.Join(r.root, filepath.FromSlash(relDeployed))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(dst, data, 0o644); err != nil {
+				return err
+			}
+			deployedFiles = append(deployedFiles, relDeployed)
+			lockDeployments = append(lockDeployments, map[string]any{
+				"target": "agent-skills",
+				"scope":  "project",
+				"value":  relDeployed,
+			})
+		}
 		lockDependencies = append(lockDependencies, map[string]any{
-			"name": base, "package_type": packageType, "source": "local", "local_path": source,
-			"deployed_files": []string{},
+			"name": base, "package_type": packageType, "source": "local", "local_path": lockLocalPath,
+			"deployed_files": deployedFiles,
 		})
 	}
 
@@ -394,7 +430,7 @@ func (r *overwriteStatefulRunner) installFromManifest() error {
 		servers[dependency.Name] = dependency
 	}
 	for _, dependency := range manifest.Dependencies.APM {
-		root := installedRoots[filepath.Base(filepath.Clean(dependency.Local))]
+		root := installedRoots[dependency.identity()]
 		manifestPath := ProjectAPMPath(root)
 		if _, err := os.Stat(manifestPath); os.IsNotExist(err) {
 			continue // Plain Skills need not be APM packages.
@@ -417,7 +453,7 @@ func (r *overwriteStatefulRunner) installFromManifest() error {
 	if err := r.writeNativeMCPOutputs(manifest, servers); err != nil {
 		return err
 	}
-	return r.writeFreshLock(manifest, lockDependencies, servers)
+	return r.writeFreshLock(manifest, lockDependencies, lockDeployments, servers)
 }
 
 func (r *overwriteStatefulRunner) writeSelectedSkillOutputs(manifest APMManifest) error {
@@ -506,7 +542,7 @@ func (r *overwriteStatefulRunner) patchJSON(path, key string, value any) error {
 	return os.WriteFile(path, encoded, 0644)
 }
 
-func (r *overwriteStatefulRunner) writeFreshLock(manifest APMManifest, dependencies []map[string]any, servers map[string]MCPDependency) error {
+func (r *overwriteStatefulRunner) writeFreshLock(manifest APMManifest, dependencies []map[string]any, deployments []map[string]any, servers map[string]MCPDependency) error {
 	mcpNames := make([]string, 0, len(servers))
 	configs := make(map[string]any, len(servers))
 	for name, server := range servers {
@@ -518,9 +554,13 @@ func (r *overwriteStatefulRunner) writeFreshLock(manifest APMManifest, dependenc
 	for _, target := range manifest.Targets {
 		targets[target] = append([]string{}, mcpNames...)
 	}
+	version := r.lockVersion
+	if version == "" {
+		version = "3"
+	}
 	lock := map[string]any{
-		"lockfile_version": "3", "dependencies": dependencies, "mcp_servers": mcpNames,
-		"mcp_target_servers": targets, "mcp_configs": configs, "deployments": []any{},
+		"lockfile_version": version, "dependencies": dependencies, "mcp_servers": mcpNames,
+		"mcp_target_servers": targets, "mcp_configs": configs, "deployments": deployments,
 	}
 	data, err := yaml.Marshal(lock)
 	if err != nil {
@@ -1199,5 +1239,278 @@ func TestEqualOverwriteMCPDefinitionKeepsSSETransportAndEnvironmentStrict(t *tes
 			equalOverwriteMCPRuntimeDefinition(expected, omitted, target) {
 			t.Errorf("%s accepted collapsed transport or omitted SSE environment", target)
 		}
+	}
+}
+
+func TestApplyProjectSelectionRetainsScopedLocalPlugin(t *testing.T) {
+	t.Run("v4 lock retains scoped local object options and skips excluded OpenCode plugin", func(t *testing.T) {
+		isolateMCPEnvironment(t)
+		library := overwriteTestLibrary(t, []CatalogEntry{
+			{Type: LibraryTypePlugin, Name: "scoped-plugin", Path: "scoped-plugin/.claude-plugin/plugin.json", Description: "selected scoped"},
+			{Type: LibraryTypePlugin, Name: "drop-plugin", Path: "drop-plugin/.claude-plugin/plugin.json", Description: "unselected"},
+		})
+		selectedPluginDir := filepath.Join(library, "plugins", "scoped-plugin")
+		writeOverwriteFile(t, filepath.Join(selectedPluginDir, "apm.yml"), []byte("name: scoped-plugin\nversion: 1.0.0\n"), 0o644)
+		writeOverwriteFile(t, filepath.Join(selectedPluginDir, "skills", "scoped-probe", "SKILL.md"), []byte("# scoped-probe\n"), 0o644)
+		writeOverwriteFile(t, filepath.Join(selectedPluginDir, "opencode", "plugins", "probe.ts"), []byte("export default {}\n"), 0o644)
+
+		dropPluginDir := filepath.Join(library, "plugins", "drop-plugin")
+		manifestContent := fmt.Sprintf(`name: scoped-overwrite
+version: 0.1.0
+targets: [codex, opencode]
+dependencies:
+  apm:
+    - path: %q # keep scoped comment
+      targets: [agent-skills]
+      skills: ["*"]
+      x-user: keep
+    - path: %q
+      targets: [codex]
+    - ../manual-entry
+  mcp: []
+`, selectedPluginDir, dropPluginDir)
+		project := overwriteTestProject(t, []byte(manifestContent))
+
+		// Seed existing v4 lock with a project-relative deployment and corresponding file, plus stale OpenCode copy.
+		writeOverwriteFile(t, filepath.Join(project.Root, ".agents", "skills", "scoped-probe", "SKILL.md"), []byte("old\n"), 0o644)
+		writeOverwriteFile(t, filepath.Join(project.Root, ".opencode", "plugins", "instill-scoped-plugin-probe.ts"), []byte("stale\n"), 0o644)
+		existingLock := fmt.Sprintf(`lockfile_version: "4"
+dependencies:
+  - name: scoped-plugin
+    package_type: plugin
+    source: local
+    local_path: %q
+    deployed_files:
+      - .agents/skills/scoped-probe/SKILL.md
+deployments:
+  - target: agent-skills
+    scope: project
+    value: .agents/skills/scoped-probe/SKILL.md
+mcp_servers: []
+mcp_target_servers: {}
+mcp_configs: {}
+`, selectedPluginDir)
+		writeOverwriteFile(t, filepath.Join(project.Root, "apm.lock.yaml"), []byte(existingLock), 0o644)
+
+		runner := newOverwriteStatefulRunner(t, project.Root, library)
+		runner.lockVersion = "4"
+		var output bytes.Buffer
+		err := ApplyProjectSelection(ProjectSelectionOptions{
+			Project:     project,
+			LibraryPath: library,
+			Selection:   ProjectSelection{Plugins: []string{"scoped-plugin"}},
+			Runner:      runner.Run,
+			Stdout:      &output,
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectSelection() error = %v", err)
+		}
+
+		doc, err := loadManifestDocument(ProjectAPMPath(project.Root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootNode, _ := apmManifestMapping(doc.document)
+		apmSeq := mappingValue(mappingValue(rootNode, "dependencies"), "apm")
+		if len(apmSeq.Content) != 1 {
+			t.Fatalf("retained apm entries = %d, want 1", len(apmSeq.Content))
+		}
+		entryNode := apmSeq.Content[0]
+		pathNode := mappingValue(entryNode, "path")
+		if pathNode == nil || pathNode.Value != selectedPluginDir || !strings.Contains(pathNode.LineComment, "keep scoped comment") {
+			t.Fatalf("retained path node = %#v, want %q with comment", pathNode, selectedPluginDir)
+		}
+		if got := mappingValue(entryNode, "x-user"); got == nil || got.Value != "keep" {
+			t.Fatalf("x-user = %#v, want keep", got)
+		}
+		if targetsNode := mappingValue(entryNode, "targets"); targetsNode == nil || len(targetsNode.Content) != 1 || targetsNode.Content[0].Value != "agent-skills" {
+			t.Fatalf("targets = %#v, want [agent-skills]", targetsNode)
+		}
+		if skillsNode := mappingValue(entryNode, "skills"); skillsNode == nil || len(skillsNode.Content) != 1 || skillsNode.Content[0].Value != "*" {
+			t.Fatalf("skills = %#v, want [*]", skillsNode)
+		}
+		if _, err := os.Lstat(filepath.Join(project.Root, ".opencode", "plugins", "instill-scoped-plugin-probe.ts")); !os.IsNotExist(err) {
+			t.Fatalf("excluded OpenCode plugin copy exists (Lstat err = %v)", err)
+		}
+		lockData, err := os.ReadFile(filepath.Join(project.Root, "apm.lock.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(lockData), `lockfile_version: "4"`) {
+			t.Fatalf("fresh lock = %s, want lockfile_version 4", lockData)
+		}
+	})
+
+	t.Run("aliased local object with relative path resolves apm_modules/<alias>", func(t *testing.T) {
+		isolateMCPEnvironment(t)
+		library := overwriteTestLibrary(t, []CatalogEntry{
+			{Type: LibraryTypePlugin, Name: "aliased-plugin", Path: "aliased-plugin/.claude-plugin/plugin.json", Description: "aliased"},
+		})
+		pluginDir := filepath.Join(library, "plugins", "aliased-plugin")
+		writeOverwriteFile(t, filepath.Join(pluginDir, "apm.yml"), []byte(`name: aliased-plugin
+version: 1.0.0
+dependencies:
+  mcp:
+    - name: alias-server
+      transport: stdio
+      command: /usr/bin/true
+      args: [alias]
+`), 0o644)
+
+		project := overwriteTestProject(t, []byte("name: placeholder\nversion: 0.1.0\n"))
+		relPath, err := filepath.Rel(project.Root, pluginDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		relPath = filepath.ToSlash(relPath)
+		if !strings.HasPrefix(relPath, "../") && !strings.HasPrefix(relPath, "./") {
+			relPath = "./" + relPath
+		}
+		manifestContent := fmt.Sprintf(`name: alias-overwrite
+version: 0.1.0
+targets: [claude]
+dependencies:
+  apm:
+    - path: %s
+      alias: custom-alias-slot
+      targets: [agent-skills]
+  mcp: []
+`, relPath)
+		writeOverwriteFile(t, ProjectAPMPath(project.Root), []byte(manifestContent), 0o644)
+
+		runner := newOverwriteStatefulRunner(t, project.Root, library)
+		runner.lockVersion = "4"
+		runner.useRelativeLockPath = true
+		var output bytes.Buffer
+		err = ApplyProjectSelection(ProjectSelectionOptions{
+			Project:     project,
+			LibraryPath: library,
+			Selection:   ProjectSelection{Plugins: []string{"aliased-plugin"}},
+			Runner:      runner.Run,
+			Stdout:      &output,
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectSelection() error = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(project.Root, "apm_modules", "custom-alias-slot", "apm.yml")); err != nil {
+			t.Fatalf("expected aliased slot apm_modules/custom-alias-slot: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(project.Root, "apm_modules", "_local", "aliased-plugin")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected unaliased _local slot (Lstat err = %v)", err)
+		}
+	})
+}
+
+func TestAPM040OverwriteRetainsScopedLocalPlugin(t *testing.T) {
+	bin := strings.TrimSpace(os.Getenv("INSTILL_REAL_APM_BIN"))
+	if bin == "" {
+		t.Skip("INSTILL_REAL_APM_BIN is not set")
+	}
+	if !filepath.IsAbs(bin) || filepath.Base(bin) != "apm" {
+		t.Fatalf("INSTILL_REAL_APM_BIN = %q, want absolute path named apm", bin)
+	}
+	versionOut, err := exec.Command(bin, "--version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s --version failed: %v\n%s", bin, err, versionOut)
+	}
+	versionFields := strings.Fields(string(versionOut))
+	matchedVersion := false
+	for _, field := range versionFields {
+		if strings.TrimPrefix(field, "v") == "0.40.0" {
+			matchedVersion = true
+			break
+		}
+	}
+	if !matchedVersion {
+		t.Fatalf("%s --version = %q, want exact version 0.40.0", bin, strings.TrimSpace(string(versionOut)))
+	}
+
+	isolatedRoot := t.TempDir()
+	t.Setenv("HOME", filepath.Join(isolatedRoot, "home"))
+	t.Setenv("APM_HOME", filepath.Join(isolatedRoot, "apm-home"))
+	t.Setenv("APM_CACHE_DIR", filepath.Join(isolatedRoot, "apm-cache"))
+	t.Setenv("CODEX_HOME", filepath.Join(isolatedRoot, "codex-home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(isolatedRoot, "xdg-config"))
+	t.Setenv("APM_PROGRESS", "never")
+	t.Setenv("NO_COLOR", "1")
+
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypePlugin, Name: "legacy-hooks", Path: "legacy-hooks/.claude-plugin/plugin.json", Description: "Legacy hook plugin"},
+	})
+	pluginDir := filepath.Join(library, "plugins", "legacy-hooks")
+	writeOverwriteFile(t, filepath.Join(pluginDir, ".claude-plugin", "plugin.json"), []byte(`{"name":"legacy-hooks","version":"1.0.0"}`+"\n"), 0o644)
+	writeOverwriteFile(t, filepath.Join(pluginDir, "skills", "scoped-probe", "SKILL.md"), []byte("---\nname: scoped-probe\ndescription: Scoped probe skill\n---\n\nScoped probe body.\n"), 0o644)
+	writeOverwriteFile(t, filepath.Join(pluginDir, "hooks", "claude-hooks.json"), []byte(`{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo instill-legacy-hook-probe"}]}]}}`+"\n"), 0o644)
+
+	project := overwriteTestProject(t, []byte("name: real-apm-040\nversion: 0.1.0\ntargets: [codex, agent-skills]\ndependencies:\n  apm: []\n  mcp: []\n"))
+
+	realRunner := func(name string, args ...string) ([]byte, error) {
+		if name != "apm" {
+			return nil, fmt.Errorf("unexpected executable %q", name)
+		}
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = project.Root
+		return cmd.CombinedOutput()
+	}
+
+	if err := Pick(PickOptions{
+		Project:           project,
+		LibraryPath:       library,
+		Type:              LibraryTypePlugin,
+		Add:               []string{"legacy-hooks"},
+		DependencyTargets: []string{"agent-skills"},
+		Runner:            realRunner,
+		Stdout:            &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("Pick(--dep-targets agent-skills) error = %v", err)
+	}
+
+	lockBefore, err := os.ReadFile(filepath.Join(project.Root, "apm.lock.yaml"))
+	if err != nil {
+		t.Fatalf("ReadFile(apm.lock.yaml) after Pick error = %v", err)
+	}
+	var lockDocBefore map[string]any
+	if err := yaml.Unmarshal(lockBefore, &lockDocBefore); err != nil {
+		t.Fatalf("yaml.Unmarshal(apm.lock.yaml) error = %v", err)
+	}
+	if fmt.Sprint(lockDocBefore["lockfile_version"]) != "4" {
+		t.Fatalf("lockfile_version after Pick = %v, want 4", lockDocBefore["lockfile_version"])
+	}
+
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project:     project,
+		LibraryPath: library,
+		Selection:   ProjectSelection{Plugins: []string{"legacy-hooks"}},
+		Runner:      realRunner,
+		Stdout:      &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() with real APM 0.40.0 error = %v", err)
+	}
+
+	doc, err := loadManifestDocument(ProjectAPMPath(project.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDeps := doc.rawAPMDependencies()
+	if len(rawDeps) != 1 || rawDeps[0].LocalOptions == nil || !slices.Equal(rawDeps[0].LocalOptions.Targets, []string{"agent-skills"}) {
+		t.Fatalf("post-overwrite APM deps = %#v, want single object with targets [agent-skills]", rawDeps)
+	}
+	lockAfter, err := os.ReadFile(filepath.Join(project.Root, "apm.lock.yaml"))
+	if err != nil {
+		t.Fatalf("ReadFile(apm.lock.yaml) after overwrite error = %v", err)
+	}
+	var lockDocAfter map[string]any
+	if err := yaml.Unmarshal(lockAfter, &lockDocAfter); err != nil {
+		t.Fatalf("yaml.Unmarshal(apm.lock.yaml) after overwrite error = %v", err)
+	}
+	if fmt.Sprint(lockDocAfter["lockfile_version"]) != "4" {
+		t.Fatalf("fresh lockfile_version = %v, want 4", lockDocAfter["lockfile_version"])
+	}
+	if _, err := os.Stat(filepath.Join(project.Root, ".agents", "skills", "scoped-probe", "SKILL.md")); err != nil {
+		t.Fatalf("expected deployed shared skill after overwrite: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(project.Root, ".codex", "hooks.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected .codex/hooks.json after scoped overwrite (Lstat err = %v)", err)
 	}
 }

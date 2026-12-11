@@ -26,16 +26,34 @@ type APMDependencies struct {
 	MCP []MCPDependency `yaml:"mcp,omitempty"`
 }
 
-// APMDependency preserves either APM's legacy local path string or a Git source object.
+// APMDependency preserves APM's legacy local path string, a local dependency object, or a Git source object.
 type APMDependency struct {
-	Local string
-	Git   *GitDependency
+	Local        string
+	LocalOptions *LocalDependencyOptions
+	Git          *GitDependency
+}
+
+type LocalDependencyOptions struct {
+	Alias   string         `yaml:"alias,omitempty"`
+	Skills  []string       `yaml:"skills,omitempty"`
+	Targets []string       `yaml:"targets,omitempty"`
+	Extra   map[string]any `yaml:",inline"`
+}
+
+type localDependencyYAML struct {
+	Path    string         `yaml:"path"`
+	Alias   string         `yaml:"alias,omitempty"`
+	Skills  []string       `yaml:"skills,omitempty"`
+	Targets []string       `yaml:"targets,omitempty"`
+	Extra   map[string]any `yaml:",inline"`
 }
 
 type GitDependency struct {
 	Repository string         `yaml:"git"`
 	Path       string         `yaml:"path,omitempty"`
 	Ref        string         `yaml:"ref"`
+	Alias      string         `yaml:"alias,omitempty"`
+	Targets    []string       `yaml:"targets,omitempty"`
 	Extra      map[string]any `yaml:",inline"`
 }
 
@@ -60,14 +78,40 @@ func ReadAPMManifest(path string) (APMManifest, error) {
 func (d *APMDependency) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind == yaml.ScalarNode {
 		d.Local = node.Value
+		d.LocalOptions = nil
 		d.Git = nil
 		return nil
+	}
+	if node.Kind == yaml.MappingNode {
+		_, class := inspectAPMNode(node, "")
+		switch class {
+		case apmNodeLocalObject:
+			var raw localDependencyYAML
+			if err := node.Decode(&raw); err != nil {
+				return err
+			}
+			if len(raw.Extra) == 0 {
+				raw.Extra = nil
+			}
+			d.Local = raw.Path
+			d.LocalOptions = &LocalDependencyOptions{
+				Alias:   raw.Alias,
+				Skills:  raw.Skills,
+				Targets: raw.Targets,
+				Extra:   raw.Extra,
+			}
+			d.Git = nil
+			return nil
+		case apmNodeMalformedLocal:
+			return fmt.Errorf("invalid local dependency; provide one explicit local path")
+		}
 	}
 	var git GitDependency
 	if err := node.Decode(&git); err != nil {
 		return err
 	}
 	d.Local = ""
+	d.LocalOptions = nil
 	d.Git = &git
 	return nil
 }
@@ -75,6 +119,15 @@ func (d *APMDependency) UnmarshalYAML(node *yaml.Node) error {
 func (d APMDependency) MarshalYAML() (any, error) {
 	if d.Git != nil {
 		return d.Git, nil
+	}
+	if d.LocalOptions != nil {
+		return localDependencyYAML{
+			Path:    d.Local,
+			Alias:   d.LocalOptions.Alias,
+			Skills:  d.LocalOptions.Skills,
+			Targets: d.LocalOptions.Targets,
+			Extra:   d.LocalOptions.Extra,
+		}, nil
 	}
 	return d.Local, nil
 }

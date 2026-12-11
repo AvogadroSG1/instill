@@ -55,12 +55,16 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err != nil {
 		return err
 	}
+	relocations := apmDependencyRelocations(document.projection.Dependencies.APM, opts.LibraryPath, selection.Skills, selection.Plugins)
 	manifest := document.projection
 	manifest.Targets, err = declaredOverwriteTargets(document)
 	if err != nil {
 		return err
 	}
-	manifest.Dependencies.APM = selection.APM
+	if err := document.replaceAPM(selection.APM, relocations); err != nil {
+		return err
+	}
+	manifest.Dependencies.APM = normalizeAPMDependencies(document.rawAPMDependencies())
 	manifest.Dependencies.MCP = selection.MCP
 
 	reset, err := prepareProjectOverwrite(opts, manifest, selection.MCPCatalog, document)
@@ -72,9 +76,6 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 		return err
 	}
 	if err := removeLegacyOverwriteTarget(document); err != nil {
-		return err
-	}
-	if err := document.replaceAPM(selection.APM); err != nil {
 		return err
 	}
 	if err := document.replaceMCP(selection.MCP); err != nil {
@@ -177,7 +178,7 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	var openCodeSources []openCodePluginSource
 	openCodeActive := slices.Contains(reset.resolvedTargets, "opencode")
 	if openCodeActive {
-		openCodeSources = apmPackageDirs(root, manifest.Dependencies.APM)
+		openCodeSources = apmPackageDirs(root, document.rawAPMDependencies(), "opencode")
 		if _, err := reconcileOpenCodePlugins(root, openCodeSources); err != nil {
 			return err
 		}

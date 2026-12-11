@@ -58,11 +58,11 @@ func RunAPMInstall(runner CommandRunner, root string) error {
 		if err != nil {
 			return err
 		}
-		return runAPMInstallLocked(ctx, held, runner, root, newMCPInstallPolicy(nil, manifest.Dependencies.MCP, false))
+		return runAPMInstallLocked(ctx, held, runner, root, newMCPInstallPolicy(nil, manifest.Dependencies.MCP, false), nil)
 	})
 }
 
-func runAPMInstallLocked(ctx context.Context, held *heldLocks, runner CommandRunner, root string, policy mcpInstallPolicy) error {
+func runAPMInstallLocked(ctx context.Context, held *heldLocks, runner CommandRunner, root string, policy mcpInstallPolicy, rollback *manifestRollback) error {
 	if err := held.requireContext(ctx, root); err != nil {
 		return err
 	}
@@ -89,11 +89,21 @@ func runAPMInstallLocked(ctx context.Context, held *heldLocks, runner CommandRun
 		args = append(args, "--only", "apm")
 	}
 	if err := runCommand(runner, "apm", args...); err != nil {
-		original := wrapCommandError("apm", err)
+		installErr := wrapCommandError("apm", err)
 		if restoration := reconcileMCPEnableState(ctx, held, root, before, policy, false); restoration != nil {
-			return filesystemError("error: APM install failed and MCP enable state restoration failed", original, restoration)
+			installErr = filesystemError("error: APM install failed and MCP enable state restoration failed", installErr, restoration)
 		}
-		return original
+		if rollback == nil {
+			return installErr
+		}
+		if restoreErr := rollback.restore(ctx, held, root); restoreErr != nil {
+			return filesystemError("error: cannot restore apm.yml after APM install failed; review the manifest before retrying", installErr, restoreErr)
+		}
+		notice := "error: restored apm.yml after APM install failed"
+		if !rollback.existed {
+			notice = "error: removed newly created apm.yml after APM install failed"
+		}
+		return newExitErrorWithCause(ExitCode(installErr), ErrorMessage(installErr)+"\n"+notice, installErr)
 	}
 	if err := reconcileMCPEnableState(ctx, held, root, before, policy, true); err != nil {
 		return err

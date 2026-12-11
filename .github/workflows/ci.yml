@@ -55,6 +55,18 @@ jobs:
       - name: Lint
         run: mise run lint
 
+      - name: Fetch pinned APM 0.40.0
+        run: |
+          dir="$RUNNER_TEMP/apm-040"
+          mkdir -p "$dir"
+          curl -fsSL https://github.com/microsoft/apm/releases/download/v0.40.0/apm-linux-x86_64.tar.gz -o "$dir/apm.tar.gz"
+          printf '%s  %s\n' '9472ebbb9a813c7ff365969574d5440d1813c5fe107e25bb41829f60bdf064d6' "$dir/apm.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/apm.tar.gz" -C "$dir"
+          printf 'INSTILL_REAL_APM_BIN=%s\n' "$dir/apm-linux-x86_64/apm" >> "$GITHUB_ENV"
+
+      - name: Real APM 0.40.0 overwrite test
+        run: go test ./internal/instill -run '^TestAPM040OverwriteRetainsScopedLocalPlugin$' -count=1
+
       - name: BATS
         env:
           SKILL_LIBRARY_PATH: /tmp/instill-ci-skills

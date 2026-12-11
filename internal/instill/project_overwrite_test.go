@@ -455,17 +455,19 @@ func TestPrepareLockRejectsEscapingDeploymentPaths(t *testing.T) {
 		{name: "duplicate root key", lock: "dependencies: []\ndependencies: []"},
 		{name: "anchor", lock: "x: &x []\ndependencies: *x"},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			if err := os.WriteFile(filepath.Join(root, "apm.lock.yaml"), []byte("lockfile_version: \"3\"\n"+test.lock), 0600); err != nil {
-				t.Fatal(err)
-			}
-			plan := &projectOverwritePlan{root: root}
-			if err := plan.prepareLock(); err == nil {
-				t.Fatal("prepareLock succeeded for unsafe deployment")
-			}
-		})
+	for _, version := range []string{"3", "4"} {
+		for _, test := range tests {
+			t.Run("v"+version+"/"+test.name, func(t *testing.T) {
+				root := t.TempDir()
+				if err := os.WriteFile(filepath.Join(root, "apm.lock.yaml"), []byte("lockfile_version: \""+version+"\"\n"+test.lock), 0600); err != nil {
+					t.Fatal(err)
+				}
+				plan := &projectOverwritePlan{root: root}
+				if err := plan.prepareLock(); err == nil {
+					t.Fatal("prepareLock succeeded for unsafe deployment")
+				}
+			})
+		}
 	}
 }
 func TestPrepareConfigResetsRejectsMalformedNamespaces(t *testing.T) {
@@ -526,7 +528,7 @@ func TestPrepareLockRejectsUnsupportedSchema(t *testing.T) {
 		name string
 		lock string
 	}{
-		{name: "unknown lockfile version", lock: `lockfile_version: "4"`},
+		{name: "unknown lockfile version", lock: `lockfile_version: "5"`},
 		{name: "invalid MCP config map", lock: "lockfile_version: \"3\"\nmcp_configs: []"},
 	}
 	for _, test := range tests {

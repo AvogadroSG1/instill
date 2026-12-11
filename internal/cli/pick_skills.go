@@ -9,13 +9,24 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 	var libraryType string
 	var removeMode bool
 	var overwriteMode bool
+	var depTargets []string
 
 	command := &cobra.Command{
 		Use:   "pick [name...]",
 		Short: "Add or remove library entries from the project manifest",
 	}
 
-	command.RunE = func(_ *cobra.Command, args []string) error {
+	command.RunE = func(cmd *cobra.Command, args []string) error {
+		typ := instill.LibraryType(libraryType)
+		if typ == "" {
+			typ = instill.LibraryTypeSkill
+		}
+		depTargetsChanged := cmd.Flags().Changed("dep-targets")
+		if depTargetsChanged {
+			if typ != instill.LibraryTypePlugin || len(args) == 0 || removeMode || overwriteMode {
+				return instill.NewExitError(instill.ExitGeneral, "error: --dep-targets requires a named plugin add (use --type plugin)")
+			}
+		}
 		if overwriteMode && len(args) > 0 {
 			return instill.NewExitError(instill.ExitGeneral, "error: --overwrite requires the complete interactive picker; omit entry names")
 		}
@@ -41,10 +52,6 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 			return instill.NewExitError(instill.ExitGeneral, "error: no manifest found — run 'instill init' first")
 		}
 
-		typ := instill.LibraryType(libraryType)
-		if typ == "" {
-			typ = instill.LibraryTypeSkill
-		}
 		if len(args) == 0 && !removeMode {
 			runPicker := cfg.pickTUI
 			if runPicker == nil {
@@ -68,20 +75,30 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 			add = nil
 			remove = args
 		}
+		var dependencyTargets []string
+		if depTargetsChanged {
+			if depTargets == nil {
+				dependencyTargets = []string{}
+			} else {
+				dependencyTargets = depTargets
+			}
+		}
 		return instill.Pick(instill.PickOptions{
-			Project:     project,
-			LibraryPath: libraryPath,
-			Add:         add,
-			Remove:      remove,
-			Type:        typ,
-			Runner:      cfg.runner,
-			Stdout:      cfg.stdout,
+			Project:           project,
+			LibraryPath:       libraryPath,
+			Add:               add,
+			Remove:            remove,
+			Type:              typ,
+			DependencyTargets: dependencyTargets,
+			Runner:            cfg.runner,
+			Stdout:            cfg.stdout,
 		})
 	}
 
 	command.Flags().StringVar(&libraryType, "type", string(instill.LibraryTypeSkill), "library type to modify")
 	command.Flags().BoolVar(&removeMode, "remove", false, "remove the named entries")
 	command.Flags().BoolVar(&overwriteMode, "overwrite", false, "Replace the complete project selection and reset project targets, including manual entries")
+	command.Flags().StringSliceVar(&depTargets, "dep-targets", nil, "Restrict each named plugin to these APM targets (comma-separated or repeatable)")
 	command.MarkFlagsMutuallyExclusive("remove", "overwrite")
 	return command
 }

@@ -174,7 +174,7 @@ func initProjectLocked(
 		}
 		return nil
 	}
-	return runAPMInstallLocked(ctx, held, opts.Runner, project.Root, policy)
+	return runAPMInstallLocked(ctx, held, opts.Runner, project.Root, policy, nil)
 }
 
 func HasAPMManifest(root string) bool {

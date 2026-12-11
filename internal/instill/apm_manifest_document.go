@@ -2,12 +2,14 @@ package instill
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -130,11 +132,18 @@ func loadManifestDocumentObserved(path string, metrics *manifestIOMetrics) (*man
 		metrics:  metrics,
 	}
 	d.reindex()
-	d.projection = projectManifest(document)
+	d.projection = projectManifest(document, d.dir())
 	return d, nil
 }
 
-func projectManifest(document *yaml.Node) APMManifest {
+func (d *manifestDocument) dir() string {
+	if d.path == "" {
+		return ""
+	}
+	return filepath.Dir(d.path)
+}
+
+func projectManifest(document *yaml.Node, manifestDir string) APMManifest {
 	manifest := APMManifest{}
 	root, err := apmManifestMapping(document)
 	if err != nil {
@@ -149,13 +158,7 @@ func projectManifest(document *yaml.Node) APMManifest {
 		normalizeAPMManifest(&manifest)
 		return manifest
 	}
-	if apm := mappingValue(dependencies, "apm"); apm != nil && apm.Kind == yaml.SequenceNode {
-		for _, node := range apm.Content {
-			if dependency, ok := projectAPMDependency(node); ok {
-				manifest.Dependencies.APM = append(manifest.Dependencies.APM, dependency)
-			}
-		}
-	}
+	manifest.Dependencies.APM = projectRawAPMDependencies(document, manifestDir)
 	if mcp := mappingValue(dependencies, "mcp"); mcp != nil && mcp.Kind == yaml.SequenceNode {
 		for _, node := range mcp.Content {
 			if dependency, ok := projectMCPDependency(node); ok {
@@ -167,28 +170,118 @@ func projectManifest(document *yaml.Node) APMManifest {
 	return manifest
 }
 
-func projectAPMDependency(node *yaml.Node) (APMDependency, bool) {
-	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" && isInstillReadableLocalPath(node.Value) {
-		return APMDependency{Local: node.Value}, true
+func projectRawAPMDependencies(document *yaml.Node, manifestDir string) []APMDependency {
+	root, err := apmManifestMapping(document)
+	if err != nil {
+		return nil
 	}
-	if node.Kind != yaml.MappingNode || mappingValue(node, "git") == nil {
+	dependencies := mappingValue(root, "dependencies")
+	if dependencies == nil || dependencies.Kind != yaml.MappingNode {
+		return nil
+	}
+	apm := mappingValue(dependencies, "apm")
+	if apm == nil || apm.Kind != yaml.SequenceNode {
+		return nil
+	}
+	result := make([]APMDependency, 0, len(apm.Content))
+	for _, node := range apm.Content {
+		if dependency, ok := projectAPMDependency(node, manifestDir); ok {
+			result = append(result, dependency)
+		}
+	}
+	return result
+}
+
+func (d *manifestDocument) rawAPMDependencies() []APMDependency {
+	return projectRawAPMDependencies(d.document, d.dir())
+}
+
+type apmNodeClass int
+
+const (
+	apmNodeOpaque apmNodeClass = iota
+	apmNodeLocalScalar
+	apmNodeLocalObject
+	apmNodeMalformedLocal
+	apmNodeGit
+	apmNodeMalformedGit
+)
+
+func inspectAPMNode(node *yaml.Node, manifestDir string) (APMDependency, apmNodeClass) {
+	if node.Kind == yaml.ScalarNode {
+		if node.Tag == "!!str" && isInstillReadableLocalPath(node.Value) {
+			return APMDependency{Local: node.Value}, apmNodeLocalScalar
+		}
+		return APMDependency{}, apmNodeOpaque
+	}
+	if node.Kind != yaml.MappingNode {
+		return APMDependency{}, apmNodeOpaque
+	}
+	if mappingValue(node, "marketplace") != nil || mappingValue(node, "registry") != nil || mappingValue(node, "id") != nil {
+		return APMDependency{}, apmNodeOpaque
+	}
+	if git := mappingValue(node, "git"); git != nil {
+		path := mappingValue(node, "path")
+		ref := mappingValue(node, "ref")
+		if !nonEmptyScalar(git) || (path != nil && !nonEmptyScalar(path)) || (ref != nil && ref.Kind != yaml.ScalarNode) {
+			return APMDependency{}, apmNodeMalformedGit
+		}
+		dependency := GitDependency{Repository: git.Value}
+		if path != nil {
+			dependency.Path = path.Value
+		}
+		if ref != nil {
+			dependency.Ref = ref.Value
+		}
+		decodeScalar(mappingValue(node, "alias"), &dependency.Alias)
+		decodeStringSequence(mappingValue(node, "targets"), &dependency.Targets)
+		dependency.Extra = projectExtraFields(node, map[string]struct{}{
+			"git": {}, "path": {}, "ref": {}, "alias": {}, "targets": {},
+		})
+		return APMDependency{Git: &dependency}, apmNodeGit
+	}
+	if mappingValue(node, "path") != nil {
+		if mappingKeyCount(node, "path") != 1 {
+			return APMDependency{}, apmNodeMalformedLocal
+		}
+		keyNode, pathNode := mappingEntry(node, "path")
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
+			return APMDependency{}, apmNodeMalformedLocal
+		}
+		if pathNode == nil || pathNode.Kind != yaml.ScalarNode || pathNode.Tag != "!!str" || !isExplicitLocalObjectPath(pathNode.Value) {
+			return APMDependency{}, apmNodeMalformedLocal
+		}
+		options := &LocalDependencyOptions{}
+		decodeScalar(mappingValue(node, "alias"), &options.Alias)
+		decodeStringSequence(mappingValue(node, "skills"), &options.Skills)
+		decodeStringSequence(mappingValue(node, "targets"), &options.Targets)
+		options.Extra = projectExtraFields(node, map[string]struct{}{
+			"path": {}, "alias": {}, "skills": {}, "targets": {},
+		})
+		return APMDependency{
+			Local:        resolveLocalObjectComparisonPath(pathNode.Value, manifestDir),
+			LocalOptions: options,
+		}, apmNodeLocalObject
+	}
+	return APMDependency{}, apmNodeOpaque
+}
+
+func projectAPMDependency(node *yaml.Node, manifestDir string) (APMDependency, bool) {
+	dependency, class := inspectAPMNode(node, manifestDir)
+	switch class {
+	case apmNodeLocalScalar, apmNodeLocalObject, apmNodeGit:
+		return dependency, true
+	default:
 		return APMDependency{}, false
 	}
-	git := mappingValue(node, "git")
-	path := mappingValue(node, "path")
-	ref := mappingValue(node, "ref")
-	if !nonEmptyScalar(git) || (path != nil && !nonEmptyScalar(path)) || (ref != nil && ref.Kind != yaml.ScalarNode) {
-		return APMDependency{}, false
+}
+
+func isWindowsDrivePath(value string) bool {
+	if len(value) >= 3 && value[1] == ':' && (value[2] == '/' || value[2] == '\\') {
+		first := value[0]
+		return first >= 'A' && first <= 'Z' || first >= 'a' && first <= 'z'
 	}
-	dependency := GitDependency{Repository: git.Value}
-	if path != nil {
-		dependency.Path = path.Value
-	}
-	if ref != nil {
-		dependency.Ref = ref.Value
-	}
-	dependency.Extra = projectExtraFields(node, map[string]struct{}{"git": {}, "path": {}, "ref": {}})
-	return APMDependency{Git: &dependency}, true
+	return false
 }
 
 func isInstillReadableLocalPath(value string) bool {
@@ -199,13 +292,33 @@ func isInstillReadableLocalPath(value string) bool {
 	if filepath.IsAbs(value) || strings.HasPrefix(value, "./") || strings.HasPrefix(value, "../") || strings.HasPrefix(value, "~/") {
 		return true
 	}
-	if len(value) >= 3 && value[1] == ':' && (value[2] == '/' || value[2] == '\\') {
-		first := value[0]
-		return first >= 'A' && first <= 'Z' || first >= 'a' && first <= 'z'
-	}
-	return false
+	return isWindowsDrivePath(value)
 }
 
+func isExplicitLocalObjectPath(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, `\\`) {
+		return false
+	}
+	if isInstillReadableLocalPath(trimmed) {
+		return true
+	}
+	return strings.HasPrefix(trimmed, `.\`) || strings.HasPrefix(trimmed, `..\`) || strings.HasPrefix(trimmed, `~\`)
+}
+
+func resolveLocalObjectComparisonPath(raw string, manifestDir string) string {
+	if manifestDir == "" {
+		return raw
+	}
+	resolved := expandPathLeadingHome(raw)
+	if !filepath.IsAbs(resolved) && !isWindowsDrivePath(resolved) {
+		resolved = filepath.Join(manifestDir, resolved)
+	}
+	return filepath.Clean(resolved)
+}
 func projectMCPDependency(node *yaml.Node) (MCPDependency, bool) {
 	if node.Kind != yaml.MappingNode {
 		return MCPDependency{}, false
@@ -368,6 +481,7 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 	if err != nil || sequence == nil {
 		return err
 	}
+	manifestDir := d.dir()
 	type currentDependency struct {
 		node       *yaml.Node
 		dependency APMDependency
@@ -376,9 +490,9 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 	current := make([]currentDependency, 0, len(sequence.Content))
 	stable := make(map[string]*yaml.Node)
 	for index, node := range sequence.Content {
-		dependency, supported, malformed := classifyAPMNode(node, ownership, relocations)
-		if malformed {
-			return malformedManifestError(fmt.Sprintf("dependencies.apm[%d]", index), "contains an invalid Git dependency; provide non-empty scalar git and path values and an optional scalar ref")
+		dependency, supported, malformedReason := classifyAPMNode(node, manifestDir, ownership, relocations)
+		if malformedReason != "" {
+			return malformedManifestError(fmt.Sprintf("dependencies.apm[%d]", index), malformedReason)
 		}
 		if supported && dependency.Git != nil {
 			key := dependency.stableIdentity()
@@ -398,6 +512,23 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 			continue
 		}
 		desiredLocals[filepath.Clean(dependency.Local)] = dependency
+	}
+
+	hasObjectForLocal := make(map[string]bool)
+	for _, item := range current {
+		if !item.supported || item.dependency.Git != nil || item.node.Kind != yaml.MappingNode {
+			continue
+		}
+		key := filepath.Clean(item.dependency.Local)
+		wanted, ok := desiredLocals[key]
+		if !ok {
+			if canonicalPath, found := relocations[key]; found {
+				wanted, ok = desiredLocals[filepath.Clean(canonicalPath)]
+			}
+		}
+		if ok {
+			hasObjectForLocal[filepath.Clean(wanted.Local)] = true
+		}
 	}
 
 	nextContent := make([]*yaml.Node, 0, len(sequence.Content)+len(desired))
@@ -438,7 +569,7 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 			if ok {
 				canonicalKey := filepath.Clean(wanted.Local)
 				matchKey := "local:" + canonicalKey
-				if _, duplicate := matched[matchKey]; duplicate {
+				if _, duplicate := matched[matchKey]; duplicate && !hasObjectForLocal[canonicalKey] {
 					if err := d.checkRemoval(item.node, item.node, "dependencies.apm", "remove duplicate local dependency"); err != nil {
 						return err
 					}
@@ -449,11 +580,9 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 					continue
 				}
 				if relocated {
-					if err := d.checkMutation(item.node, item.node, "dependencies.apm", "relocate local dependency"); err != nil {
+					if err := d.reconcileLocalNode(item.node, wanted.Local); err != nil {
 						return err
 					}
-					item.node.Value = wanted.Local
-					d.dirty = true
 				}
 				matched[matchKey] = struct{}{}
 				nextContent = append(nextContent, item.node)
@@ -520,6 +649,36 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 	return nil
 }
 
+func (d *manifestDocument) reconcileLocalNode(node *yaml.Node, wantedPath string) error {
+	if node.Kind == yaml.MappingNode {
+		pathNode := mappingValue(node, "path")
+		if pathNode == nil {
+			return malformedManifestError("dependencies.apm.path", "contains an invalid local dependency; provide one explicit local path")
+		}
+		if pathNode.Value == wantedPath && pathNode.Kind == yaml.ScalarNode {
+			return nil
+		}
+		if err := d.checkMappingKeyMutation(node, "path", node, "dependencies.apm.path", "relocate local dependency"); err != nil {
+			return err
+		}
+		if err := d.checkMutation(pathNode, node, "dependencies.apm.path", "relocate local dependency"); err != nil {
+			return err
+		}
+		pathNode.Value = wantedPath
+		d.dirty = true
+		return nil
+	}
+	if node.Value == wantedPath && node.Kind == yaml.ScalarNode {
+		return nil
+	}
+	if err := d.checkMutation(node, node, "dependencies.apm", "relocate local dependency"); err != nil {
+		return err
+	}
+	node.Value = wantedPath
+	d.dirty = true
+	return nil
+}
+
 func (o apmMutationOwnership) ownsLocal(path string) bool {
 	if _, ok := o.localIdentities[filepath.Clean(path)]; ok {
 		return true
@@ -532,26 +691,236 @@ func (o apmMutationOwnership) ownsLocal(path string) bool {
 	return false
 }
 
-func classifyAPMNode(node *yaml.Node, ownership apmMutationOwnership, relocations map[string]string) (APMDependency, bool, bool) {
+func classifyAPMNode(node *yaml.Node, manifestDir string, ownership apmMutationOwnership, relocations map[string]string) (APMDependency, bool, string) {
 	if node.Kind == yaml.ScalarNode {
 		if node.Tag != "!!str" || strings.TrimSpace(node.Value) == "" {
-			return APMDependency{}, false, false
+			return APMDependency{}, false, ""
 		}
 		cleanVal := filepath.Clean(node.Value)
 		if !ownership.ownsLocal(cleanVal) {
 			if _, relocated := relocations[cleanVal]; !relocated {
-				return APMDependency{}, false, false
+				return APMDependency{}, false, ""
 			}
 		}
-		return APMDependency{Local: node.Value}, true, false
+		return APMDependency{Local: node.Value}, true, ""
 	}
-	if node.Kind != yaml.MappingNode || mappingValue(node, "git") == nil {
-		return APMDependency{}, false, false
+	dependency, class := inspectAPMNode(node, manifestDir)
+	switch class {
+	case apmNodeMalformedGit:
+		return APMDependency{}, false, "contains an invalid Git dependency; provide non-empty scalar git and path values and an optional scalar ref"
+	case apmNodeMalformedLocal:
+		return APMDependency{}, false, "contains an invalid local dependency; provide one explicit local path"
+	case apmNodeGit:
+		return dependency, true, ""
+	case apmNodeLocalObject:
+		cleanVal := filepath.Clean(dependency.Local)
+		if !ownership.ownsLocal(cleanVal) {
+			if _, relocated := relocations[cleanVal]; !relocated {
+				return APMDependency{}, false, ""
+			}
+		}
+		return dependency, true, ""
+	default:
+		return APMDependency{}, false, ""
 	}
-	dependency, ok := projectAPMDependency(node)
-	return dependency, ok, !ok
 }
 
+func (d *manifestDocument) setAPMDependencyTargets(identities map[string]struct{}, targets []string) error {
+	if len(identities) == 0 {
+		return nil
+	}
+	sequence, err := d.dependencySequence("apm", false)
+	if err != nil {
+		return err
+	}
+	manifestDir := d.dir()
+	type matchedNode struct {
+		index int
+		node  *yaml.Node
+	}
+	matchedIdentities := make(map[string]struct{}, len(identities))
+	matches := make([]matchedNode, 0, len(identities))
+	if sequence != nil {
+		for index, node := range sequence.Content {
+			dep, ok := projectAPMDependency(node, manifestDir)
+			if !ok {
+				continue
+			}
+			id := dep.stableIdentity()
+			if _, want := identities[id]; !want {
+				continue
+			}
+			matchedIdentities[id] = struct{}{}
+			matches = append(matches, matchedNode{index: index, node: node})
+		}
+	}
+	orderedIdentities := make([]string, 0, len(identities))
+	for id := range identities {
+		orderedIdentities = append(orderedIdentities, id)
+	}
+	sort.Strings(orderedIdentities)
+	for _, id := range orderedIdentities {
+		if _, ok := matchedIdentities[id]; !ok {
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: cannot set dependency targets; no manifest declaration matched %s", id))
+		}
+	}
+
+	sequenceChecked := false
+	checkSequenceMutation := func(change string) error {
+		if sequenceChecked {
+			return nil
+		}
+		d.reindex()
+		parent := d.parents[sequence]
+		if err := d.checkMappingKeyMutation(parent, "apm", sequence, "dependencies.apm", change); err != nil {
+			return err
+		}
+		if err := d.checkMutation(sequence, sequence, "dependencies.apm", change); err != nil {
+			return err
+		}
+		sequenceChecked = true
+		return nil
+	}
+
+	for _, match := range matches {
+		node := match.node
+		itemPath := fmt.Sprintf("dependencies.apm[%d]", match.index)
+		if node.Kind == yaml.ScalarNode {
+			if err := d.checkMutation(node, node, itemPath, "set dependency targets"); err != nil {
+				return err
+			}
+			if err := checkSequenceMutation("set dependency targets"); err != nil {
+				return err
+			}
+			targetsNode, encodeErr := yamlNode(targets)
+			if encodeErr != nil {
+				return NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode dependency targets: %v", encodeErr))
+			}
+			pathValue := &yaml.Node{
+				Kind:        yaml.ScalarNode,
+				Tag:         "!!str",
+				Value:       node.Value,
+				Style:       node.Style,
+				LineComment: node.LineComment,
+			}
+			mapping := &yaml.Node{
+				Kind:        yaml.MappingNode,
+				Tag:         "!!map",
+				HeadComment: node.HeadComment,
+				FootComment: node.FootComment,
+				Anchor:      node.Anchor,
+				Content: []*yaml.Node{
+					scalarNode("path"), pathValue,
+					scalarNode("targets"), targetsNode,
+				},
+			}
+			sequence.Content[match.index] = mapping
+			d.dirty = true
+			continue
+		}
+
+		if node.Kind != yaml.MappingNode {
+			continue
+		}
+		targetsPath := itemPath + ".targets"
+		if mappingKeyCount(node, "targets") > 1 {
+			return malformedManifestError(targetsPath, "contains duplicate keys; correct the manifest and retry")
+		}
+		current := mappingValue(node, "targets")
+		if current == nil {
+			if err := d.checkMutation(node, node, targetsPath, "add dependency targets"); err != nil {
+				return err
+			}
+			targetsNode, encodeErr := yamlNode(targets)
+			if encodeErr != nil {
+				return NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode dependency targets: %v", encodeErr))
+			}
+			setMappingValue(node, "targets", targetsNode)
+			d.dirty = true
+			continue
+		}
+		if targetsSequenceSemanticallyEqual(current, targets) {
+			continue
+		}
+		if err := d.checkMappingKeyMutation(node, "targets", node, targetsPath, "set dependency targets"); err != nil {
+			return err
+		}
+		if err := d.checkMutation(current, node, targetsPath, "set dependency targets"); err != nil {
+			return err
+		}
+		if current.Kind != yaml.SequenceNode {
+			if err := d.checkRemoval(current, node, targetsPath, "set dependency targets"); err != nil {
+				return err
+			}
+			targetsNode, encodeErr := yamlNode(targets)
+			if encodeErr != nil {
+				return NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode dependency targets: %v", encodeErr))
+			}
+			copyNodeValue(current, targetsNode)
+			d.dirty = true
+			continue
+		}
+		wantedSet := make(map[string]struct{}, len(targets))
+		for _, target := range targets {
+			wantedSet[target] = struct{}{}
+		}
+		retainedByNorm := make(map[string]*yaml.Node, len(targets))
+		for _, item := range current.Content {
+			if item.Kind == yaml.ScalarNode && item.Tag == "!!str" {
+				norm := strings.ToLower(strings.TrimSpace(item.Value))
+				if _, want := wantedSet[norm]; want {
+					if _, already := retainedByNorm[norm]; !already {
+						retainedByNorm[norm] = item
+						continue
+					}
+				}
+			}
+			if err := d.checkRemoval(item, node, targetsPath, "remove dependency target"); err != nil {
+				return err
+			}
+		}
+		nextContent := make([]*yaml.Node, 0, len(targets))
+		for _, target := range targets {
+			if retained, ok := retainedByNorm[target]; ok {
+				nextContent = append(nextContent, retained)
+			} else {
+				nextContent = append(nextContent, scalarNode(target))
+			}
+		}
+		current.Content = nextContent
+		d.dirty = true
+	}
+	return nil
+}
+
+func targetsSequenceSemanticallyEqual(node *yaml.Node, wanted []string) bool {
+	if node == nil || node.Kind != yaml.SequenceNode || len(node.Content) != len(wanted) {
+		return false
+	}
+	seen := make(map[string]struct{}, len(node.Content))
+	normalized := make([]string, 0, len(node.Content))
+	for _, item := range node.Content {
+		if item.Kind != yaml.ScalarNode || item.Tag != "!!str" {
+			return false
+		}
+		value := strings.ToLower(strings.TrimSpace(item.Value))
+		if value == "" {
+			return false
+		}
+		if _, dup := seen[value]; dup {
+			return false
+		}
+		seen[value] = struct{}{}
+		normalized = append(normalized, value)
+	}
+	sort.Strings(normalized)
+	for i := range wanted {
+		if normalized[i] != wanted[i] {
+			return false
+		}
+	}
+	return true
+}
 func (d *manifestDocument) reconcileGitNode(node *yaml.Node, wanted *GitDependency) error {
 	if wanted.Path == "" {
 		if pathNode := mappingValue(node, "path"); pathNode != nil && pathNode.Kind == yaml.ScalarNode && pathNode.Value == "." {
@@ -696,13 +1065,194 @@ func (d *manifestDocument) mutateMCP(desired []MCPDependency, ownedNames map[str
 	return nil
 }
 
-// replaceAPM replaces the complete APM dependency sequence without preserving
-// declarations that are not represented by the requested selection.
-func (d *manifestDocument) replaceAPM(desired []APMDependency) error {
+// replaceAPM reconciles the complete APM dependency sequence against the requested
+// selection, retaining existing nodes (and their options/comments) for selected
+// dependencies while removing all unselected or opaque entries.
+func (d *manifestDocument) replaceAPM(desired []APMDependency, relocations map[string]string) error {
 	if desired == nil {
 		desired = []APMDependency{}
 	}
-	return d.replaceDependencySequence("apm", desired)
+	root, err := apmManifestMapping(d.document)
+	if err != nil {
+		return err
+	}
+	if mappingKeyCount(root, "dependencies") > 1 {
+		return malformedManifestError("dependencies", "contains duplicate keys; correct the manifest and retry")
+	}
+	dependencies := mappingValue(root, "dependencies")
+	if dependencies == nil {
+		return d.replaceDependencySequence("apm", desired)
+	}
+	if dependencies.Kind != yaml.MappingNode {
+		return malformedManifestError("dependencies", "must be a mapping; correct it and retry")
+	}
+	if mappingKeyCount(dependencies, "apm") > 1 {
+		return malformedManifestError("dependencies.apm", "contains duplicate keys; correct the manifest and retry")
+	}
+	sequence := mappingValue(dependencies, "apm")
+	if sequence == nil || sequence.Kind != yaml.SequenceNode {
+		return d.replaceDependencySequence("apm", desired)
+	}
+
+	manifestDir := d.dir()
+	desiredByStable := make(map[string]APMDependency, len(desired))
+	desiredLocals := make(map[string]APMDependency, len(desired))
+	for _, dependency := range desired {
+		if dependency.Git != nil {
+			desiredByStable[dependency.stableIdentity()] = dependency
+			continue
+		}
+		desiredLocals[filepath.Clean(dependency.Local)] = dependency
+	}
+
+	type rawEntry struct {
+		node       *yaml.Node
+		dependency APMDependency
+		supported  bool
+	}
+	raw := make([]rawEntry, 0, len(sequence.Content))
+	retainedGit := make(map[string]struct{})
+	hasObjectForLocal := make(map[string]bool)
+	for _, node := range sequence.Content {
+		dependency, supported := projectAPMDependency(node, manifestDir)
+		if supported {
+			if dependency.Git != nil {
+				key := dependency.stableIdentity()
+				if _, want := desiredByStable[key]; want {
+					if _, dup := retainedGit[key]; dup {
+						return malformedManifestError("dependencies.apm", "contains duplicate Git identities; remove the duplicate and retry")
+					}
+					retainedGit[key] = struct{}{}
+				}
+			} else if node.Kind == yaml.MappingNode {
+				key := filepath.Clean(dependency.Local)
+				wanted, ok := desiredLocals[key]
+				if !ok {
+					if canonicalPath, found := relocations[key]; found {
+						wanted, ok = desiredLocals[filepath.Clean(canonicalPath)]
+					}
+				}
+				if ok {
+					hasObjectForLocal[filepath.Clean(wanted.Local)] = true
+				}
+			}
+		}
+		raw = append(raw, rawEntry{node: node, dependency: dependency, supported: supported})
+	}
+
+	nextContent := make([]*yaml.Node, 0, len(sequence.Content)+len(desired))
+	matched := make(map[string]struct{}, len(desired))
+	sequenceChecked := false
+	checkSequenceMutation := func(change string) error {
+		if sequenceChecked {
+			return nil
+		}
+		if err := d.checkMappingKeyMutation(dependencies, "apm", sequence, "dependencies.apm", change); err != nil {
+			return err
+		}
+		if err := d.checkMutation(sequence, sequence, "dependencies.apm", change); err != nil {
+			return err
+		}
+		sequenceChecked = true
+		return nil
+	}
+
+	for _, item := range raw {
+		if !item.supported {
+			if err := d.checkRemoval(item.node, item.node, "dependencies.apm", "remove unselected dependency"); err != nil {
+				return err
+			}
+			if err := checkSequenceMutation("remove unselected dependency"); err != nil {
+				return err
+			}
+			d.dirty = true
+			continue
+		}
+		if item.dependency.Git == nil {
+			key := filepath.Clean(item.dependency.Local)
+			wanted, ok := desiredLocals[key]
+			relocated := false
+			if !ok {
+				if canonicalPath, found := relocations[key]; found {
+					wanted, ok = desiredLocals[filepath.Clean(canonicalPath)]
+					relocated = ok
+				}
+			}
+			if !ok {
+				if err := d.checkRemoval(item.node, item.node, "dependencies.apm", "remove unselected local dependency"); err != nil {
+					return err
+				}
+				if err := checkSequenceMutation("remove unselected local dependency"); err != nil {
+					return err
+				}
+				d.dirty = true
+				continue
+			}
+			canonicalKey := filepath.Clean(wanted.Local)
+			matchKey := "local:" + canonicalKey
+			if _, duplicate := matched[matchKey]; duplicate && !hasObjectForLocal[canonicalKey] {
+				if err := d.checkRemoval(item.node, item.node, "dependencies.apm", "remove duplicate local dependency"); err != nil {
+					return err
+				}
+				if err := checkSequenceMutation("remove duplicate local dependency"); err != nil {
+					return err
+				}
+				d.dirty = true
+				continue
+			}
+			if relocated {
+				if err := d.reconcileLocalNode(item.node, wanted.Local); err != nil {
+					return err
+				}
+			}
+			matched[matchKey] = struct{}{}
+			nextContent = append(nextContent, item.node)
+			continue
+		}
+
+		key := item.dependency.stableIdentity()
+		wanted, ok := desiredByStable[key]
+		if !ok {
+			if err := d.checkRemoval(item.node, item.node, "dependencies.apm", "remove unselected Git dependency"); err != nil {
+				return err
+			}
+			if err := checkSequenceMutation("remove unselected Git dependency"); err != nil {
+				return err
+			}
+			d.dirty = true
+			continue
+		}
+		matched[key] = struct{}{}
+		if err := d.reconcileGitNode(item.node, wanted.Git); err != nil {
+			return err
+		}
+		nextContent = append(nextContent, item.node)
+	}
+
+	for _, dependency := range desired {
+		key := "local:" + filepath.Clean(dependency.Local)
+		if dependency.Git != nil {
+			key = dependency.stableIdentity()
+		}
+		if _, ok := matched[key]; ok {
+			continue
+		}
+		node, encodeErr := yamlNode(dependency)
+		if encodeErr != nil {
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode manifest dependency: %v", encodeErr))
+		}
+		if err := checkSequenceMutation("add dependency"); err != nil {
+			return err
+		}
+		nextContent = append(nextContent, node)
+		d.dirty = true
+	}
+
+	if len(nextContent) == 0 && len(sequence.Content) > 0 {
+		sequence.Style = yaml.FlowStyle
+	}
+	sequence.Content = nextContent
+	return nil
 }
 
 // replaceMCP replaces the complete MCP dependency sequence without preserving
@@ -861,18 +1411,57 @@ func (d *manifestDocument) dependencySequence(key string, create bool) (*yaml.No
 	return sequence, nil
 }
 
+type manifestRollback struct {
+	path            string
+	existed         bool
+	originalBytes   []byte
+	originalMode    os.FileMode
+	wasSymlink      bool
+	symlinkTarget   string
+	publishedDigest [sha256.Size]byte
+	publishedInfo   os.FileInfo
+}
+
 func (d *manifestDocument) write() error {
+	_, err := d.writeInternal(false)
+	return err
+}
+
+func (d *manifestDocument) writeWithRollback() (*manifestRollback, error) {
+	return d.writeInternal(true)
+}
+
+func (d *manifestDocument) writeInternal(captureRollback bool) (*manifestRollback, error) {
 	if !d.dirty {
-		return nil
+		return nil, nil
 	}
 	var encoded bytes.Buffer
 	encoder := yaml.NewEncoder(&encoded)
 	encoder.SetIndent(2)
 	if err := encoder.Encode(d.document); err != nil {
-		return NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode manifest: %v", err))
+		return nil, NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode manifest: %v", err))
 	}
 	if err := encoder.Close(); err != nil {
-		return NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode manifest: %v", err))
+		return nil, NewExitError(ExitGeneral, fmt.Sprintf("error: cannot encode manifest: %v", err))
+	}
+
+	var (
+		wasSymlink    bool
+		symlinkTarget string
+	)
+	if captureRollback && d.existed {
+		lstatInfo, lstatErr := os.Lstat(d.path)
+		if lstatErr != nil && !os.IsNotExist(lstatErr) {
+			return nil, NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot inspect manifest before writing: %v", lstatErr))
+		}
+		if lstatErr == nil && lstatInfo.Mode()&os.ModeSymlink != 0 {
+			wasSymlink = true
+			var readlinkErr error
+			symlinkTarget, readlinkErr = os.Readlink(d.path)
+			if readlinkErr != nil {
+				return nil, NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read manifest symlink before writing: %v", readlinkErr))
+			}
+		}
 	}
 
 	current, err := os.ReadFile(d.path) //nolint:gosec // Raw reread checks the selected manifest before replacement.
@@ -882,13 +1471,13 @@ func (d *manifestDocument) write() error {
 	}
 	conflict := d.existed && err != nil || !d.existed && err == nil
 	if err != nil && !os.IsNotExist(err) {
-		return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot re-read manifest before writing: %v", err))
+		return nil, NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot re-read manifest before writing: %v", err))
 	}
 	if !conflict && d.existed {
 		conflict = sha256.Sum256(current) != d.digest
 	}
 	if conflict {
-		return NewExitError(ExitFilesystem, "error: apm.yml changed after Instill read it; review the concurrent edit and retry")
+		return nil, NewExitError(ExitFilesystem, "error: apm.yml changed after Instill read it; review the concurrent edit and retry")
 	}
 	writer := d.atomicWrite
 	if writer == nil {
@@ -897,16 +1486,84 @@ func (d *manifestDocument) write() error {
 			writer = writeNewFileAtomic
 		}
 	}
+	publishedBytes := encoded.Bytes()
 	emitMutationTestEvent("first-write:" + d.path)
-	if err := writer(d.path, encoded.Bytes(), d.mode); err != nil {
-		return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot write manifest: %v", err))
+	if err := writer(d.path, publishedBytes, d.mode); err != nil {
+		return nil, NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot write manifest: %v", err))
 	}
 	if d.metrics != nil {
 		d.metrics.atomicReplacements++
 		d.metrics.events = append(d.metrics.events, "atomic-replacement")
 	}
 	d.dirty = false
-	return nil
+	if !captureRollback {
+		return nil, nil
+	}
+	publishedInfo, statErr := os.Lstat(d.path)
+	if statErr != nil {
+		return nil, filesystemError("error: cannot inspect published apm.yml for rollback", statErr)
+	}
+	if publishedInfo.Mode()&os.ModeSymlink != 0 || !publishedInfo.Mode().IsRegular() {
+		return nil, filesystemError("error: published apm.yml is not a regular file; cannot snapshot for rollback")
+	}
+	if publishedInfo.Size() != int64(len(publishedBytes)) {
+		return nil, filesystemError("error: published apm.yml changed before rollback snapshot")
+	}
+	return &manifestRollback{
+		path:            d.path,
+		existed:         d.existed,
+		originalBytes:   current,
+		originalMode:    d.mode,
+		wasSymlink:      wasSymlink,
+		symlinkTarget:   symlinkTarget,
+		publishedDigest: sha256.Sum256(publishedBytes),
+		publishedInfo:   publishedInfo,
+	}, nil
+}
+
+func (r *manifestRollback) restore(ctx context.Context, held *heldLocks, projectRoot string) error {
+	if held == nil {
+		return errors.New("project lock is not held")
+	}
+	if err := held.requireContext(ctx, projectRoot); err != nil {
+		return err
+	}
+	info, err := os.Lstat(r.path)
+	if err != nil {
+		return fmt.Errorf("cannot inspect apm.yml: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("apm.yml is no longer the regular file Instill published")
+	}
+	if !os.SameFile(info, r.publishedInfo) {
+		return errors.New("apm.yml was replaced externally")
+	}
+	if info.Mode().Perm() != r.publishedInfo.Mode().Perm() {
+		return errors.New("apm.yml permissions changed externally")
+	}
+	current, err := os.ReadFile(r.path) //nolint:gosec // Verifies published manifest digest before restoring.
+	if err != nil {
+		return fmt.Errorf("cannot read apm.yml: %w", err)
+	}
+	if sha256.Sum256(current) != r.publishedDigest {
+		return errors.New("apm.yml contents changed externally")
+	}
+	if !r.existed {
+		return os.Remove(r.path)
+	}
+	if r.wasSymlink {
+		tmpDir, err := os.MkdirTemp(filepath.Dir(r.path), ".apm.yml.restore.*")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		tmpLink := filepath.Join(tmpDir, filepath.Base(r.path))
+		if err := os.Symlink(r.symlinkTarget, tmpLink); err != nil {
+			return err
+		}
+		return os.Rename(tmpLink, r.path)
+	}
+	return writeFileAtomic(r.path, r.originalBytes, r.originalMode)
 }
 
 func (d *manifestDocument) reindex() {

@@ -3,9 +3,11 @@ package instill
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -22,40 +24,97 @@ type openCodePluginSource struct {
 	dir  string // package root on disk
 }
 
+var validAPMAliasPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func resolveAPMAliasSlot(projectRoot, alias string) (string, error) {
+	if alias == "." || alias == ".." || !validAPMAliasPattern.MatchString(alias) {
+		return "", fmt.Errorf("invalid APM dependency alias %q", alias)
+	}
+	rel := filepath.ToSlash(filepath.Join("apm_modules", alias))
+	if !projectLockPathInside(projectRoot, rel) {
+		return "", fmt.Errorf("APM dependency alias %q escapes project", alias)
+	}
+	modulesRoot := filepath.Join(projectRoot, "apm_modules")
+	canonicalModules, err := canonicalOverwritePath(modulesRoot)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve apm_modules for alias %q: %w", alias, err)
+	}
+	slot := filepath.Join(modulesRoot, alias)
+	canonicalSlot, err := canonicalOverwritePath(slot)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve alias slot %q: %w", alias, err)
+	}
+	if canonicalSlot == canonicalModules || !strings.HasPrefix(canonicalSlot, canonicalModules+string(filepath.Separator)) {
+		return "", fmt.Errorf("APM dependency alias %q escapes apm_modules", alias)
+	}
+	return slot, nil
+}
+
+func dependencyTargetsInclude(targets []string, target string) bool {
+	if target == "" || len(targets) == 0 {
+		return true
+	}
+	want := strings.ToLower(strings.TrimSpace(target))
+	for _, candidate := range targets {
+		if strings.ToLower(strings.TrimSpace(candidate)) == want {
+			return true
+		}
+	}
+	return false
+}
+
 // apmPackageDirs resolves each dependency to its on-disk package root:
 //   - Local: "~/" expands to $HOME, a relative path joins projectRoot, and the
 //     name is the directory base name.
-//   - Git: only canonical GitHub repositories, materialized by APM at
+//   - Git: aliased slots at projectRoot/apm_modules/<alias>, or canonical
+//     GitHub repositories materialized by APM at
 //     projectRoot/apm_modules/<owner>/<repo>/<path>; the name is the directory
 //     base name.
 //
-// Anything else is skipped.
-func apmPackageDirs(projectRoot string, deps []APMDependency) []openCodePluginSource {
+// When target is non-empty, dependencies declaring a non-empty target list that
+// excludes target are skipped. Identical resolved directories are deduplicated.
+func apmPackageDirs(projectRoot string, deps []APMDependency, target string) []openCodePluginSource {
 	sources := make([]openCodePluginSource, 0, len(deps))
+	seenDirs := make(map[string]struct{}, len(deps))
 	for _, dep := range deps {
 		var dir string
 		switch {
 		case dep.Git != nil:
-			if !canonicalGitHubRepository(dep.Git.Repository) {
+			if !dependencyTargetsInclude(dep.Git.Targets, target) {
 				continue
 			}
-			ownerRepo := strings.TrimSuffix(strings.TrimPrefix(dep.Git.Repository, "https://github.com/"), ".git")
-			dir = filepath.Join(projectRoot, "apm_modules", filepath.FromSlash(ownerRepo), filepath.FromSlash(normalizedGitPath(dep.Git.Path)))
-		case dep.Local != "":
-			dir = dep.Local
-			if rest, ok := strings.CutPrefix(dir, "~/"); ok {
-				home, err := os.UserHomeDir()
+			if dep.Git.Alias != "" {
+				slot, err := resolveAPMAliasSlot(projectRoot, dep.Git.Alias)
 				if err != nil {
 					continue
 				}
-				dir = filepath.Join(home, rest)
-			} else if !filepath.IsAbs(dir) {
-				dir = filepath.Join(projectRoot, dir)
+				dir = filepath.Clean(slot)
+			} else {
+				if !canonicalGitHubRepository(dep.Git.Repository) {
+					continue
+				}
+				ownerRepo := strings.TrimSuffix(strings.TrimPrefix(dep.Git.Repository, "https://github.com/"), ".git")
+				dir = filepath.Clean(filepath.Join(projectRoot, "apm_modules", filepath.FromSlash(ownerRepo), filepath.FromSlash(normalizedGitPath(dep.Git.Path))))
 			}
-			dir = filepath.Clean(dir)
+		case dep.Local != "":
+			var depTargets []string
+			if dep.LocalOptions != nil {
+				depTargets = dep.LocalOptions.Targets
+			}
+			if !dependencyTargetsInclude(depTargets, target) {
+				continue
+			}
+			dir = resolveLocalSourcePath(projectRoot, dep.Local)
+			if dir == "" {
+				continue
+			}
 		default:
 			continue
 		}
+		if _, seen := seenDirs[dir]; seen {
+			continue
+		}
+		seenDirs[dir] = struct{}{}
 		sources = append(sources, openCodePluginSource{name: filepath.Base(dir), dir: dir})
 	}
 	return sources

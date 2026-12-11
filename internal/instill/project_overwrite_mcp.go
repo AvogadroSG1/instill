@@ -62,7 +62,7 @@ func collectOverwriteMCPEntries(projectRoot, libraryPath string, manifest APMMan
 		var dep APMDependency
 		matched := false
 		for _, candidate := range manifest.Dependencies.APM {
-			if candidate.Local != "" && lockDep.Source == "local" && sameLocalSource(candidate.Local, lockDep.LocalPath) {
+			if candidate.Local != "" && lockDep.Source == "local" && sameLocalSource(projectRoot, candidate.Local, lockDep.LocalPath) {
 				dep, matched = candidate, true
 				break
 			}
@@ -278,32 +278,40 @@ func dependencyMatchesSelectedPackage(libraryPath string, dep APMDependency, ent
 	return false
 }
 
-func sameLocalSource(left, right string) bool {
-	if strings.HasPrefix(left, "~/") {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			left = filepath.Join(home, left[2:])
-		}
+func resolveLocalSourcePath(projectRoot, value string) string {
+	resolved := expandPathLeadingHome(value)
+	if resolved == "" {
+		return ""
 	}
-	if strings.HasPrefix(right, "~/") {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			right = filepath.Join(home, right[2:])
-		}
+	if projectRoot != "" && !filepath.IsAbs(resolved) && !isWindowsDrivePath(resolved) {
+		resolved = filepath.Join(projectRoot, resolved)
 	}
-	return filepath.Clean(left) == filepath.Clean(right)
+	return filepath.Clean(resolved)
+}
+
+func sameLocalSource(projectRoot, left, right string) bool {
+	return resolveLocalSourcePath(projectRoot, left) == resolveLocalSourcePath(projectRoot, right)
 }
 
 func overwriteInstalledPackageRoot(projectRoot string, dep APMDependency, lockDep apmLockDependency) (string, error) {
 	if dep.Local != "" {
-		if lockDep.Source != "local" || !sameLocalSource(dep.Local, lockDep.LocalPath) {
+		if lockDep.Source != "local" || !sameLocalSource(projectRoot, dep.Local, lockDep.LocalPath) {
 			return "", fmt.Errorf("fresh lock does not match selected local source %q", dep.Local)
 		}
-		base := filepath.Base(filepath.Clean(dep.Local))
-		if base == "." || base == string(filepath.Separator) || base == "" {
-			return "", fmt.Errorf("invalid selected local source %q", dep.Local)
+		var root string
+		if dep.LocalOptions != nil && dep.LocalOptions.Alias != "" {
+			slot, err := resolveAPMAliasSlot(projectRoot, dep.LocalOptions.Alias)
+			if err != nil {
+				return "", err
+			}
+			root = slot
+		} else {
+			base := filepath.Base(filepath.Clean(dep.Local))
+			if base == "." || base == string(filepath.Separator) || base == "" {
+				return "", fmt.Errorf("invalid selected local source %q", dep.Local)
+			}
+			root = filepath.Join(projectRoot, "apm_modules", "_local", base)
 		}
-		root := filepath.Join(projectRoot, "apm_modules", "_local", base)
 		info, err := os.Stat(root)
 		if err != nil {
 			return "", fmt.Errorf("installed local slot %s: %w", root, err)
@@ -316,18 +324,28 @@ func overwriteInstalledPackageRoot(projectRoot string, dep APMDependency, lockDe
 	if dep.Git == nil || !gitLockMatches(dep, lockDep) {
 		return "", fmt.Errorf("fresh lock has no matching selected package source")
 	}
-	paths := apmPackageDirs(projectRoot, []APMDependency{dep})
-	if len(paths) != 1 {
-		return "", fmt.Errorf("git source %q is not a canonical materialization", dep.Git.Repository)
+	var root string
+	if dep.Git.Alias != "" {
+		slot, err := resolveAPMAliasSlot(projectRoot, dep.Git.Alias)
+		if err != nil {
+			return "", err
+		}
+		root = slot
+	} else {
+		paths := apmPackageDirs(projectRoot, []APMDependency{dep}, "")
+		if len(paths) != 1 {
+			return "", fmt.Errorf("git source %q is not a canonical materialization", dep.Git.Repository)
+		}
+		root = paths[0].dir
 	}
-	info, err := os.Stat(paths[0].dir)
+	info, err := os.Stat(root)
 	if err != nil {
-		return "", fmt.Errorf("installed Git package %s: %w", paths[0].dir, err)
+		return "", fmt.Errorf("installed Git package %s: %w", root, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("installed Git package %s is not a directory", paths[0].dir)
+		return "", fmt.Errorf("installed Git package %s is not a directory", root)
 	}
-	return paths[0].dir, nil
+	return root, nil
 }
 
 func overwritePackageMCPEntry(dependency MCPDependency, installedRoot string) (CatalogEntry, error) {

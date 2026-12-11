@@ -1206,3 +1206,208 @@ func catalogContent(entry CatalogEntry) string {
 		return ""
 	}
 }
+
+func TestLocalObjectPluginSelectionLifecycle(t *testing.T) {
+	t.Parallel()
+
+	plugin := CatalogEntry{
+		Type:        LibraryTypePlugin,
+		Name:        "category/legacy-plugin",
+		Path:        "category/legacy-plugin/.claude-plugin/plugin.json",
+		Description: "Scoped local plugin",
+	}
+	otherPlugin := CatalogEntry{
+		Type:        LibraryTypePlugin,
+		Name:        "category/other-plugin",
+		Path:        "category/other-plugin/.claude-plugin/plugin.json",
+		Description: "Other plugin",
+	}
+	library := createCatalogLibrary(t, catalogLibrarySeed{plugins: []CatalogEntry{plugin, otherPlugin}})
+	canonicalPluginPath := filepath.Join(library, "plugins", "category", "legacy-plugin")
+	otherPluginPath := filepath.Join(library, "plugins", "category", "other-plugin")
+	requireNoError(t, os.MkdirAll(filepath.Join(canonicalPluginPath, "opencode", "plugins"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(canonicalPluginPath, "opencode", "plugins", "probe.ts"), []byte("export default {}\n"), 0o644))
+
+	root := t.TempDir()
+	project := Project{
+		Root:             root,
+		ManifestPath:     filepath.Join(root, "apm.yml"),
+		SymlinkDir:       filepath.Join(root, ".claude", "skills"),
+		AgentsSymlinkDir: filepath.Join(root, ".agents", "skills"),
+	}
+	oldPluginPath := filepath.Join(library, "plugins", "legacy-plugin")
+	initialYAML := fmt.Sprintf(`name: lifecycle-test
+version: 0.1.0
+targets: [codex, opencode]
+dependencies:
+  apm:
+    - path: %q # keep plugin comment
+      targets: [agent-skills]
+      skills: ["*"]
+      x-user: keep
+    - path: /external/unrelated-pkg
+      targets: [claude]
+    - owner/remote-shorthand
+    - id: registry-entry
+      path: %q
+  mcp: []
+`, oldPluginPath, otherPluginPath)
+	requireNoError(t, os.WriteFile(project.ManifestPath, []byte(initialYAML), 0o644))
+
+	openCodeDir := filepath.Join(root, ".opencode", "plugins")
+	requireNoError(t, os.MkdirAll(openCodeDir, 0o755))
+	staleManaged := filepath.Join(openCodeDir, "instill-legacy-plugin-probe.ts")
+	manualFile := filepath.Join(openCodeDir, "manual.ts")
+	requireNoError(t, os.WriteFile(staleManaged, []byte("stale\n"), 0o644))
+	requireNoError(t, os.WriteFile(manualFile, []byte("manual\n"), 0o644))
+
+	// Before sync: status recognizes relocated object, does not report available for legacy-plugin,
+	// reports available for other-plugin (id+path is opaque), and picker marks legacy-plugin selected.
+	var statusOut bytes.Buffer
+	requireNoError(t, ProjectStatus(StatusOptions{
+		Project:     project,
+		LibraryPath: library,
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      &statusOut,
+	}))
+	requireNotContains(t, statusOut.String(), "available in library: plugin category/legacy-plugin")
+	requireContains(t, statusOut.String(), "available in library: plugin category/other-plugin")
+
+	manifestBefore, err := ReadAPMManifest(project.ManifestPath)
+	requireNoError(t, err)
+	selectedBefore, err := currentProjectTypeSelection(project, library, LibraryTypePlugin, manifestBefore, []CatalogEntry{plugin, otherPlugin})
+	requireNoError(t, err)
+	requireEqual(t, []string{"category/legacy-plugin"}, selectedBefore)
+
+	// Sync: relocates only path, preserves quote/comment/options, counts 1 plugins, removes stale managed OpenCode copy, keeps manual.
+	var syncOut bytes.Buffer
+	requireNoError(t, SyncProject(SyncOptions{
+		Project:     project,
+		LibraryPath: library,
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      &syncOut,
+	}))
+	requireContains(t, syncOut.String(), "ok: synced 0 skills, 1 plugins, 0 mcp servers, 0 instructions, 0 prompts, 0 opencode plugins")
+	assertPathMissing(t, staleManaged)
+	requireEqual(t, "manual\n", readFile(t, manualFile))
+
+	syncedDoc, err := loadManifestDocument(project.ManifestPath)
+	requireNoError(t, err)
+	rootNode, err := apmManifestMapping(syncedDoc.document)
+	requireNoError(t, err)
+	apmSeq := mappingValue(mappingValue(rootNode, "dependencies"), "apm")
+	requireEqual(t, 4, len(apmSeq.Content))
+	firstPathNode := mappingValue(apmSeq.Content[0], "path")
+	requireEqual(t, canonicalPluginPath, firstPathNode.Value)
+	requireEqual(t, yaml.DoubleQuotedStyle, firstPathNode.Style)
+	requireContains(t, firstPathNode.LineComment, "keep plugin comment")
+	requireEqual(t, "keep", mappingValue(apmSeq.Content[0], "x-user").Value)
+	requireEqual(t, "agent-skills", mappingValue(apmSeq.Content[0], "targets").Content[0].Value)
+	requireEqual(t, "*", mappingValue(apmSeq.Content[0], "skills").Content[0].Value)
+
+	// Add a second object for the same plugin targeting opencode; both survive and exactly one OpenCode copy appears.
+	secondObjYAML := fmt.Sprintf(`name: lifecycle-test
+version: 0.1.0
+targets: [codex, opencode]
+dependencies:
+  apm:
+    - path: %q # keep plugin comment
+      targets: [agent-skills]
+      skills: ["*"]
+      x-user: keep
+    - path: %q
+      targets: [opencode]
+      skills: [second]
+    - path: /external/unrelated-pkg
+      targets: [claude]
+    - owner/remote-shorthand
+    - id: registry-entry
+      path: %q
+  mcp: []
+`, canonicalPluginPath, canonicalPluginPath, otherPluginPath)
+	requireNoError(t, os.WriteFile(project.ManifestPath, []byte(secondObjYAML), 0o644))
+
+	syncOut.Reset()
+	requireNoError(t, SyncProject(SyncOptions{
+		Project:     project,
+		LibraryPath: library,
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      &syncOut,
+	}))
+	requireContains(t, syncOut.String(), "ok: synced 0 skills, 1 plugins, 0 mcp servers, 0 instructions, 0 prompts, 1 opencode plugins")
+	requireEqual(t, "export default {}\n", readFile(t, staleManaged))
+	requireEqual(t, "manual\n", readFile(t, manualFile))
+	afterDualBytes := readFile(t, project.ManifestPath)
+
+	dualDoc, err := loadManifestDocument(project.ManifestPath)
+	requireNoError(t, err)
+	dualRoot, _ := apmManifestMapping(dualDoc.document)
+	dualSeq := mappingValue(mappingValue(dualRoot, "dependencies"), "apm")
+	requireEqual(t, 5, len(dualSeq.Content))
+	requireEqual(t, "agent-skills", mappingValue(dualSeq.Content[0], "targets").Content[0].Value)
+	requireEqual(t, "opencode", mappingValue(dualSeq.Content[1], "targets").Content[0].Value)
+
+	// Re-pick without flags does not add a scalar or change YAML bytes.
+	requireNoError(t, Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Type:        LibraryTypePlugin,
+		Add:         []string{"category/legacy-plugin"},
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      ioDiscard(),
+	}))
+	requireEqual(t, afterDualBytes, readFile(t, project.ManifestPath))
+
+	// Remove removes every declaration of the plugin while preserving unrelated object and opaque shorthand.
+	requireNoError(t, Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Type:        LibraryTypePlugin,
+		Remove:      []string{"category/legacy-plugin"},
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      ioDiscard(),
+	}))
+	afterRemoveDoc, err := loadManifestDocument(project.ManifestPath)
+	requireNoError(t, err)
+	afterRemoveRoot, _ := apmManifestMapping(afterRemoveDoc.document)
+	afterRemoveSeq := mappingValue(mappingValue(afterRemoveRoot, "dependencies"), "apm")
+	requireEqual(t, 3, len(afterRemoveSeq.Content))
+	requireEqual(t, "/external/unrelated-pkg", mappingValue(afterRemoveSeq.Content[0], "path").Value)
+	requireEqual(t, "owner/remote-shorthand", afterRemoveSeq.Content[1].Value)
+	requireEqual(t, "registry-entry", mappingValue(afterRemoveSeq.Content[2], "id").Value)
+
+	// Relative ../ canonical path matches catalog without changing path spelling.
+	relProjectRoot := filepath.Join(t.TempDir(), "nested-project")
+	requireNoError(t, os.MkdirAll(relProjectRoot, 0o755))
+	relPath, err := filepath.Rel(relProjectRoot, canonicalPluginPath)
+	requireNoError(t, err)
+	relPath = filepath.ToSlash(relPath)
+	if !strings.HasPrefix(relPath, "../") && !strings.HasPrefix(relPath, "./") {
+		relPath = "./" + relPath
+	}
+	relProject := Project{
+		Root:             relProjectRoot,
+		ManifestPath:     filepath.Join(relProjectRoot, "apm.yml"),
+		SymlinkDir:       filepath.Join(relProjectRoot, ".claude", "skills"),
+		AgentsSymlinkDir: filepath.Join(relProjectRoot, ".agents", "skills"),
+	}
+	relYAML := fmt.Sprintf("name: rel-project\nversion: 0.1.0\ntargets: [codex]\ndependencies:\n  apm:\n    - path: %s\n      targets: [agent-skills]\n  mcp: []\n", relPath)
+	requireNoError(t, os.WriteFile(relProject.ManifestPath, []byte(relYAML), 0o644))
+
+	var relStatus bytes.Buffer
+	requireNoError(t, ProjectStatus(StatusOptions{
+		Project:     relProject,
+		LibraryPath: library,
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      &relStatus,
+	}))
+	requireNotContains(t, relStatus.String(), "available in library: plugin category/legacy-plugin")
+
+	requireNoError(t, SyncProject(SyncOptions{
+		Project:     relProject,
+		LibraryPath: library,
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      ioDiscard(),
+	}))
+	requireEqual(t, relYAML, readFile(t, relProject.ManifestPath))
+}

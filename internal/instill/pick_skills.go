@@ -9,16 +9,19 @@ import (
 	"strings"
 )
 
+const dependencyTargetsAPMVersion = "0.35.0"
+
 // PickOptions configures additive and removal changes for one library type.
 type PickOptions struct {
-	Project         Project
-	LibraryPath     string
-	Add             []string
-	Remove          []string
-	Type            LibraryType
-	Runner          CommandRunner
-	Stdout          io.Writer
-	manifestMetrics *manifestIOMetrics
+	Project           Project
+	LibraryPath       string
+	Add               []string
+	Remove            []string
+	Type              LibraryType
+	DependencyTargets []string
+	Runner            CommandRunner
+	Stdout            io.Writer
+	manifestMetrics   *manifestIOMetrics
 }
 
 // PickSkillsOptions configures manifest skill selection changes.
@@ -41,15 +44,58 @@ type SkillSelectionOptions struct {
 
 // Pick applies additive and removal changes for a single library type.
 func Pick(opts PickOptions) error {
+	if opts.DependencyTargets != nil {
+		if opts.Type != LibraryTypePlugin || len(normalizeSkills(opts.Add)) == 0 || len(normalizeSkills(opts.Remove)) > 0 {
+			return NewExitError(ExitGeneral, "error: --dep-targets requires a named plugin add (use --type plugin)")
+		}
+		normalized, err := normalizeDependencyTargets(opts.DependencyTargets)
+		if err != nil {
+			return err
+		}
+		opts.DependencyTargets = normalized
+	}
 	if len(opts.Add) == 0 && len(opts.Remove) == 0 {
 		return NewExitError(ExitGeneral, "error: no items specified")
 	}
-	if err := EnsureAPM(opts.Runner); err != nil {
+	if opts.DependencyTargets != nil {
+		versionRunner := opts.Runner
+		if versionRunner == nil {
+			versionRunner = defaultCommandRunner
+		}
+		version, err := apmVersion(versionRunner)
+		if err != nil {
+			return wrapAPMEnvironmentError(err)
+		}
+		if !versionAtLeast(version, dependencyTargetsAPMVersion) {
+			return NewExitError(ExitEnvironment, "error: --dep-targets requires apm 0.35.0 or newer")
+		}
+	} else if err := EnsureAPM(opts.Runner); err != nil {
 		return err
 	}
 	return withMCPMutationLocks(context.Background(), opts.LibraryPath, opts.Project.Root, func(ctx context.Context, held *heldLocks, mcpCatalog []CatalogEntry) error {
 		return pickLocked(ctx, held, opts, mcpCatalog)
 	})
+}
+
+func normalizeDependencyTargets(values []string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, NewExitError(ExitGeneral, "error: --dep-targets requires at least one non-empty target name")
+	}
+	seen := make(map[string]struct{}, len(values))
+	normalized := make([]string, 0, len(values))
+	for _, raw := range values {
+		target := strings.ToLower(strings.TrimSpace(raw))
+		if target == "" {
+			return nil, NewExitError(ExitGeneral, "error: --dep-targets requires at least one non-empty target name")
+		}
+		if _, ok := seen[target]; ok {
+			continue
+		}
+		seen[target] = struct{}{}
+		normalized = append(normalized, target)
+	}
+	sort.Strings(normalized)
+	return normalized, nil
 }
 
 func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatalog []CatalogEntry) error {
@@ -95,14 +141,21 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 		if err := applyContentPick(opts.Project.Root, opts.LibraryPath, entriesByName, opts.Add, opts.Remove, opts.Type); err != nil {
 			return err
 		}
-		if err := document.write(); err != nil {
+		added := len(normalizeSkills(opts.Add)) > 0
+		var rollback *manifestRollback
+		if added {
+			rollback, err = document.writeWithRollback()
+		} else {
+			err = document.write()
+		}
+		if err != nil {
 			return err
 		}
 		if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
 			return err
 		}
-		if len(normalizeSkills(opts.Add)) > 0 {
-			if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy); err != nil {
+		if added {
+			if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, rollback); err != nil {
 				return err
 			}
 		}
@@ -135,6 +188,20 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 			ownership := ownershipForDependencies(catalogDependencies, []string{filepath.Join(opts.LibraryPath, "plugins")})
 			err = document.mutateAPM(manifest.Dependencies.APM, ownership, apmDependencyRelocations(previousAPMDependencies, opts.LibraryPath, skills, plugins))
 		}
+		if err == nil && len(opts.DependencyTargets) > 0 {
+			targetIdentities := make(map[string]struct{}, len(opts.Add))
+			for _, name := range normalizeSkills(opts.Add) {
+				entry, ok := resolveCatalogEntryName(entriesByName, name, false)
+				if !ok {
+					err = unknownLibraryEntryError(string(LibraryTypePlugin), name)
+					break
+				}
+				targetIdentities[pluginDependencyFromCatalog(opts.LibraryPath, entry).stableIdentity()] = struct{}{}
+			}
+			if err == nil {
+				err = document.setAPMDependencyTargets(targetIdentities, opts.DependencyTargets)
+			}
+		}
 	case LibraryTypeMCP:
 		manifest.Dependencies.MCP, err = applyMCPPick(manifest.Dependencies.MCP, entriesByName, opts.Add, opts.Remove)
 		if err == nil {
@@ -149,7 +216,15 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 	if err := document.repairIdentity(opts.Project.Root, false); err != nil {
 		return err
 	}
-	if err := document.write(); err != nil {
+	added := len(normalizeSkills(opts.Add)) > 0
+	removed := len(normalizeSkills(opts.Remove)) > 0
+	var rollback *manifestRollback
+	if added {
+		rollback, err = document.writeWithRollback()
+	} else {
+		err = document.write()
+	}
+	if err != nil {
 		return err
 	}
 	policy.Dependencies = manifest.Dependencies.MCP
@@ -157,10 +232,8 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 		return err
 	}
 
-	added := len(normalizeSkills(opts.Add)) > 0
-	removed := len(normalizeSkills(opts.Remove)) > 0
 	if added {
-		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy); err != nil {
+		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, rollback); err != nil {
 			return err
 		}
 	}
@@ -246,14 +319,21 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 	if err := document.repairIdentity(opts.Project.Root, false); err != nil {
 		return err
 	}
-	if err := document.write(); err != nil {
+	added := hasAddedDependencies(previous, dependencies)
+	var rollback *manifestRollback
+	if added {
+		rollback, err = document.writeWithRollback()
+	} else {
+		err = document.write()
+	}
+	if err != nil {
 		return err
 	}
 	if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
 		return err
 	}
-	if hasAddedDependencies(previous, dependencies) {
-		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy); err != nil {
+	if added {
+		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, rollback); err != nil {
 			return err
 		}
 	}

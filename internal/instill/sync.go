@@ -109,7 +109,7 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions, m
 	}
 	policy := newMCPInstallPolicy(mcpCatalog, dependencies, true)
 	policy.Targets = targets
-	if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy); err != nil {
+	if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, nil); err != nil {
 		return err
 	}
 	if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
@@ -117,7 +117,7 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions, m
 	}
 	var openCodeSources []openCodePluginSource
 	if openCodeTargetEnabled(opts.Project.Root, targets) {
-		openCodeSources = apmPackageDirs(opts.Project.Root, manifest.Dependencies.APM)
+		openCodeSources = apmPackageDirs(opts.Project.Root, document.rawAPMDependencies(), "opencode")
 	}
 	openCodePlugins, err := reconcileOpenCodePlugins(opts.Project.Root, openCodeSources)
 	if err != nil {

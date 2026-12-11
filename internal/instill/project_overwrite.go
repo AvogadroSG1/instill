@@ -915,7 +915,7 @@ func (p *projectOverwritePlan) prepareLock() error {
 func validateOverwriteLockSchema(root *yaml.Node) error {
 	version := mappingValue(root, "lockfile_version")
 	if version == nil || version.Kind != yaml.ScalarNode || version.Tag != "!!str" ||
-		version.Value != "1" && version.Value != "2" && version.Value != "3" {
+		version.Value != "1" && version.Value != "2" && version.Value != "3" && version.Value != "4" {
 		return fmt.Errorf("lockfile_version must be a supported string")
 	}
 	for _, key := range []string{"dependencies", "deployments", "mcp_servers", "lsp_servers", "local_deployed_files"} {

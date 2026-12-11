@@ -798,3 +798,90 @@ FIXTURE
   catalog="$(cat "$INSTILL_LIBRARY_PATH/plugins/catalog.csv")"
   [[ "$catalog" == *"stack/stack,stack,marketplaces/stack/plugins/stack/.codex-plugin/plugin.json,marketplace,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Stack plugin,codex"* ]]
 }
+
+@test "APM 0.40 legacy plugin pick rolls back and installs when scoped" {
+  if [ -z "${INSTILL_REAL_APM_BIN:-}" ]; then
+    skip "INSTILL_REAL_APM_BIN is not set"
+  fi
+  [[ "$INSTILL_REAL_APM_BIN" = /* ]]
+  [ "$(basename "$INSTILL_REAL_APM_BIN")" = "apm" ]
+  [ -x "$INSTILL_REAL_APM_BIN" ]
+
+  export PATH="$(dirname "$INSTILL_REAL_APM_BIN"):$PATH"
+  export APM_HOME="$BATS_TEST_TMPDIR/apm-home"
+  export APM_CACHE_DIR="$BATS_TEST_TMPDIR/apm-cache"
+  export CODEX_HOME="$BATS_TEST_TMPDIR/codex-home"
+  export XDG_CONFIG_HOME="$BATS_TEST_TMPDIR/xdg-config"
+  export APM_PROGRESS="never"
+  export NO_COLOR="1"
+  mkdir -p "$APM_HOME" "$APM_CACHE_DIR" "$CODEX_HOME" "$XDG_CONFIG_HOME"
+
+  run apm --version
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ (^|[[:space:]])v?0\.40\.0($|[[:space:]]) ]]
+
+  make_project
+  mkdir -p "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/.claude-plugin" \
+           "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/skills/scoped-probe" \
+           "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/hooks"
+  printf '%s\n' '{"name":"legacy-hooks","version":"1.0.0"}' > "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/.claude-plugin/plugin.json"
+  cat > "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/skills/scoped-probe/SKILL.md" <<'EOF'
+---
+name: scoped-probe
+description: Scoped probe skill
+---
+
+Scoped probe body.
+EOF
+  printf '%s\n' '{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo instill-legacy-hook-probe"}]}]}}' > "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/hooks/claude-hooks.json"
+  scan_library
+
+  cat > apm.yml <<'EOF'
+name: real-apm-test
+version: 0.1.0
+targets: [codex, agent-skills]
+dependencies:
+  apm: []
+  mcp: []
+EOF
+  cp -f apm.yml "$BATS_TEST_TMPDIR/apm.orig.yml"
+
+  # 1. Plain pick fails on legacy hook filename routing and rolls back apm.yml.
+  run "$INSTILL_BIN" pick --type plugin legacy-hooks
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"restored apm.yml"* ]]
+  [[ "$output" == *"hook filename target routing was removed"* ]]
+  cmp -s "$BATS_TEST_TMPDIR/apm.orig.yml" apm.yml
+  [ ! -e .agents/skills/scoped-probe/SKILL.md ]
+  [ ! -e .codex/hooks.json ]
+
+  # 2. Scoped pick succeeds, deploys shared skill, skips Codex hook, and stays idempotent.
+  run "$INSTILL_BIN" pick --type plugin --dep-targets agent-skills legacy-hooks
+  [ "$status" -eq 0 ]
+  [[ "$(cat apm.yml)" == *"path:"* ]]
+  [[ "$(cat apm.yml)" == *"agent-skills"* ]]
+  [ -f .agents/skills/scoped-probe/SKILL.md ]
+  [ ! -e .codex/hooks.json ]
+  legacy_dep_block="$(awk '/^dependencies:/{in_deps=1; next} /^[^[:space:]-]/{in_deps=0} in_deps{print}' apm.lock.yaml)"
+  [[ "$legacy_dep_block" == *"name: legacy-hooks"* ]]
+  target_subset="$(printf '%s\n' "$legacy_dep_block" | awk '/^[[:space:]]+target_subset:/{in_ts=1; next} in_ts && /^[[:space:]]+- /{sub(/^[[:space:]]+- /, ""); print; next} in_ts{exit}')"
+  [ "$target_subset" = "agent-skills" ]
+  cp -f apm.yml "$BATS_TEST_TMPDIR/apm.scoped.yml"
+
+  run "$INSTILL_BIN" pick --type plugin legacy-hooks
+  [ "$status" -eq 0 ]
+  cmp -s "$BATS_TEST_TMPDIR/apm.scoped.yml" apm.yml
+
+  run "$INSTILL_BIN" status
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"available in library: plugin legacy-hooks"* ]]
+
+  run "$INSTILL_BIN" sync
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 plugins"* ]]
+  cmp -s "$BATS_TEST_TMPDIR/apm.scoped.yml" apm.yml
+
+  run "$INSTILL_BIN" pick --type plugin --remove legacy-hooks
+  [ "$status" -eq 0 ]
+  [[ "$(cat apm.yml)" != *"legacy-hooks"* ]]
+}
