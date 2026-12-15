@@ -1,3 +1,6 @@
+# Optional JSONL export is not the tracker of record
+issues.jsonl
+
 # Dolt database (managed by Dolt, not git)
 dolt/
 embeddeddolt/

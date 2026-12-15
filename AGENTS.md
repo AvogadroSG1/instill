@@ -1,5 +1,9 @@
 # Agent Instructions
 
+## Agent skills
+
+- Issue tracker adapter (Beads CRUD, Wayfinding, and `kandev:ready` Execution Handoff): [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md)
+
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
 ## Quick Reference
