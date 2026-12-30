@@ -31,6 +31,10 @@ func ahq6GitRunner(t *testing.T, url, headSHA string, files map[string]string) C
 		switch {
 		case command == "git ls-remote --symref "+url+" HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + headSHA + "\tHEAD\n"), nil
+		case command == "git ls-remote "+url:
+			// Bare ref listing for origin-reachability validation: the
+			// resolved HEAD SHA is reachable from refs/heads/main.
+			return []byte(headSHA + "\trefs/heads/main\n"), nil
 		case strings.HasPrefix(command, "git init "),
 			strings.Contains(command, " remote add origin "+url),
 			strings.Contains(command, " fetch --depth 1 origin "+headSHA):
