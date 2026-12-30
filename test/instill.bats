@@ -76,7 +76,7 @@ setup() {
 
   run "$INSTILL_BIN" sync
   [ "$status" -eq 0 ]
-  [[ "$output" == *"ok: synced 1 skills, 0 plugins, 0 mcp servers, 1 instructions, 0 prompts"* ]]
+  [[ "$output" == *"ok: synced"* ]]
 }
 
 @test "sync deploys skill supporting files to shared .agents/skills" {
@@ -441,10 +441,10 @@ YAML
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Targets: sync adds targets to existing manifest missing them
+# Targets: sync leaves manifest missing targets untouched
 # ──────────────────────────────────────────────────────────────────────────────
 
-@test "sync adds targets to existing manifest missing them" {
+@test "sync leaves manifest missing targets untouched" {
   make_skill docker
   make_project
   scan_library
@@ -454,13 +454,13 @@ YAML
   printf 'name: project\nversion: 0.1.0\ndependencies:\n    apm:\n        - %s/skills/docker\n' "$INSTILL_LIBRARY_PATH" > apm.yml
 
   [[ "$(cat apm.yml)" != *"targets:"* ]]
+  before="$(cat apm.yml)"
 
   run "$INSTILL_BIN" sync
   [ "$status" -eq 0 ]
 
-  [[ "$(cat apm.yml)" == *"targets:"* ]]
-  [[ "$(cat apm.yml)" == *"claude"* ]]
-  [[ "$(cat apm.yml)" == *"codex"* ]]
+  [[ "$(cat apm.yml)" == "$before" ]]
+  [[ "$(cat apm.yml)" != *"targets:"* ]]
 }
 
 # ──────────────────────────────────────────────────────────────────────────────

@@ -71,7 +71,11 @@ func InitProject(opts InitProjectOptions) error {
 	if err := EnsureAPM(opts.Runner); err != nil {
 		return err
 	}
-	return withMCPMutationLocks(context.Background(), opts.LibraryPath, root, func(ctx context.Context, held *heldLocks, mcpCatalog []CatalogEntry) error {
+	return withRootLocks(context.Background(), []string{opts.LibraryPath, root}, func(ctx context.Context, held *heldLocks) error {
+		mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
+		if err != nil {
+			return err
+		}
 		return initProjectLocked(ctx, held, opts, project, manifest, skillNames, targetsSelected, mcpCatalog)
 	})
 }
@@ -135,10 +139,8 @@ func initProjectLocked(
 		return err
 	}
 	mcpNames := catalogEntryNamesSet(mcpCatalog)
-	mcpSelectionRemoved := false
 	for _, dependency := range document.projection.Dependencies.MCP {
 		if _, owned := mcpNames[dependency.Name]; owned {
-			mcpSelectionRemoved = true
 		} else {
 			manifest.Dependencies.MCP = append(manifest.Dependencies.MCP, dependency)
 		}
@@ -158,23 +160,10 @@ func initProjectLocked(
 	if err := document.write(); err != nil {
 		return err
 	}
-	if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, project.Root); err != nil {
-		return err
-	}
-	policy := newMCPInstallPolicy(mcpCatalog, manifest.Dependencies.MCP, true)
-	policy.Targets = manifest.Targets
-
 	if len(manifest.Dependencies.APM) == 0 {
-		if mcpSelectionRemoved {
-			before, err := capturePiMCPEnableState(project.Root)
-			if err != nil {
-				return err
-			}
-			return reconcilePiMCPConfig(ctx, held, project.Root, mcpEnableSnapshot{PiMerged: before}, policy, false)
-		}
 		return nil
 	}
-	return runAPMInstallLocked(ctx, held, opts.Runner, project.Root, policy, nil)
+	return runAPMInstallLocked(ctx, held, opts.Runner, project.Root, nil)
 }
 
 func HasAPMManifest(root string) bool {

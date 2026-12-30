@@ -3,7 +3,6 @@ package instill
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -264,36 +263,16 @@ func TestExternalLocalSkillPickStatusAndDrift(t *testing.T) {
 		{Local: extSkill},
 	}, manifest.Dependencies.APM)
 
-	// Write lockfile with initial hash
-	initialHash, err := fileSHA256(skillMD)
-	requireNoError(t, err)
-	lock := fmt.Sprintf(`lockfile_version: '1'
-apm_version: 0.28.0
-dependencies:
-- repo_url: _local/go-skills
-  name: go-skills
-  version: 0.0.0
-  package_type: claude_skill
-  source: local
-  local_path: %s
-  deployed_files:
-  - .agents/skills/go-skills
-  - .agents/skills/go-skills/SKILL.md
-  deployed_file_hashes:
-    .agents/skills/go-skills/SKILL.md: sha256:%s
-`, extSkill, initialHash)
-	requireNoError(t, os.WriteFile(filepath.Join(project.Root, "apm.lock.yaml"), []byte(lock), 0o644))
-
-	// Status before modification: no drift, no available/removed for coding/go-skills
+	// Status does not read the lockfile or hash library sources: modifying the
+	// external skill source produces no hash-mismatch line.
 	got := runProjectStatus(t, library, project)
 	requireNotContains(t, got, "hash mismatch: skill coding/go-skills")
 	requireNotContains(t, got, "available in library: skill coding/go-skills")
 	requireNotContains(t, got, "removed from library: skill coding/go-skills")
 
-	// Modify external skill SKILL.md -> status reports hash mismatch with catalog name
 	requireNoError(t, os.WriteFile(skillMD, []byte("# go skills v2\n"), 0o644))
 	got = runProjectStatus(t, library, project)
-	requireContains(t, got, "hash mismatch: skill coding/go-skills")
+	requireNotContains(t, got, "hash mismatch: skill coding/go-skills")
 
 	// Pick --remove removes only extSkill and leaves unrelatedSameBasename intact
 	requireNoError(t, Pick(PickOptions{
@@ -424,4 +403,28 @@ func TestExternalLocalSkillAndPluginStatus(t *testing.T) {
 	got := runProjectStatus(t, library, project)
 	requireNotContains(t, got, "removed from library:")
 	requireNotContains(t, got, "available in library:")
+}
+
+func runProjectStatus(t *testing.T, library string, project Project) string {
+	t.Helper()
+
+	var stdout bytes.Buffer
+	requireNoError(t, ProjectStatus(StatusOptions{
+		Project:     project,
+		LibraryPath: library,
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      &stdout,
+	}))
+	return stdout.String()
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	requireNoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }

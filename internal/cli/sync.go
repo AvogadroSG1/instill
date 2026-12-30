@@ -6,7 +6,8 @@ import (
 )
 
 func newSyncCommand(cfg commandConfig) *cobra.Command {
-	return &cobra.Command{
+	var frozen bool
+	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Sync the project through APM",
 		Args:  cobra.NoArgs,
@@ -34,7 +35,10 @@ func newSyncCommand(cfg commandConfig) *cobra.Command {
 				LibraryPath: libraryPath,
 				Runner:      cfg.runner,
 				Stdout:      cfg.stdout,
+				Frozen:      frozen,
 			})
 		},
 	}
+	cmd.Flags().BoolVar(&frozen, "frozen", false, "Install from the lockfile without resolving new versions")
+	return cmd
 }

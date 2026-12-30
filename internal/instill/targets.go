@@ -105,17 +105,3 @@ func prepareAPMProjectTargets(root string, document *manifestDocument) ([]string
 	}
 	return targets, nil
 }
-
-func prepareStandaloneAPMManifest(root string) (APMManifest, error) {
-	document, err := loadManifestDocument(ProjectAPMPath(root))
-	if err != nil {
-		return APMManifest{}, err
-	}
-	targets, err := prepareAPMProjectTargets(root, document)
-	if err != nil {
-		return APMManifest{}, err
-	}
-	manifest := document.projection
-	manifest.Targets = targets
-	return manifest, document.write()
-}

@@ -300,8 +300,11 @@ func commonTrailingPathSegments(first, second string) int {
 	return matched
 }
 
-func LoadCatalog(root string, typ LibraryType) ([]CatalogEntry, error) {
-	emitMutationTestEvent("dependent-read:catalog:" + string(typ))
+// loadCatalogUnvalidated parses a catalog CSV without entry validation, so
+// callers can report retired or otherwise unsupported rows with their own
+// error. Structural problems (unreadable file, bad CSV, invalid header,
+// unparsable row) still error.
+func loadCatalogUnvalidated(root string, typ LibraryType) ([]CatalogEntry, error) {
 	path, headers, err := catalogFileSpec(root, typ)
 	if err != nil {
 		return nil, err
@@ -336,6 +339,20 @@ func LoadCatalog(root string, typ LibraryType) ([]CatalogEntry, error) {
 	}
 
 	sortCatalogEntries(entries)
+	return entries, nil
+}
+
+func LoadCatalog(root string, typ LibraryType) ([]CatalogEntry, error) {
+	emitMutationTestEvent("dependent-read:catalog:" + string(typ))
+	entries, err := loadCatalogUnvalidated(root, typ)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if err := validateCatalogEntry(entry); err != nil {
+			return nil, err
+		}
+	}
 	return entries, nil
 }
 
@@ -821,9 +838,6 @@ func parseCatalogRow(typ LibraryType, row []string) (CatalogEntry, error) {
 		return CatalogEntry{}, NewExitError(ExitGeneral, "error: invalid library type: "+string(typ))
 	}
 
-	if err := validateCatalogEntry(entry); err != nil {
-		return CatalogEntry{}, err
-	}
 	return entry, nil
 }
 

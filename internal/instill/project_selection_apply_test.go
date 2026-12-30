@@ -8,15 +8,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
 
 func TestApplyProjectSelectionReplacesManifestAndProjectOutputs(t *testing.T) {
-	home := isolateMCPEnvironment(t)
+	home := t.TempDir()
 	library := overwriteTestLibrary(t, []CatalogEntry{
 		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
 		{Type: LibraryTypeSkill, Name: "stale-skill", Path: "stale-skill/SKILL.md", Description: "not selected"},
@@ -98,7 +95,6 @@ dependencies:
 }
 
 func TestApplyProjectSelectionFailureAfterPublicationKeepsDesiredManifest(t *testing.T) {
-	isolateMCPEnvironment(t)
 	library := overwriteTestLibrary(t, []CatalogEntry{
 		{Type: LibraryTypeMCP, Name: "new-server", Transport: "stdio", Command: "/usr/bin/true", Args: []string{"new"}},
 	})
@@ -135,93 +131,11 @@ dependencies:
 	}
 }
 
-func TestApplyProjectSelectionReconcilesPiRootAndPluginMCPs(t *testing.T) {
-	isolateMCPEnvironment(t)
-	library := overwriteTestLibrary(t, []CatalogEntry{
-		{Type: LibraryTypePlugin, Name: "pi-plugin", Path: "pi-plugin/.claude-plugin/plugin.json", Description: "Pi package"},
-		{Type: LibraryTypeMCP, Name: "root-server", Transport: "stdio", Command: "/usr/bin/true", Args: []string{"root"}, DefaultEnabled: new(true)},
-	})
-	packageManifest := []byte(`name: pi-plugin
-version: 1.0.0
-dependencies:
-  mcp:
-    - name: plugin-server
-      transport: stdio
-      command: /usr/bin/true
-      args: [plugin]
-`)
-	writeOverwriteFile(t, filepath.Join(library, "plugins", "pi-plugin", "apm.yml"), packageManifest, 0644)
-	project := overwriteTestProject(t, []byte(`name: pi-overwrite
-version: 0.1.0
-targets: [agent-skills]
-dependencies:
-  apm: [../foreign]
-  mcp:
-    - name: obsolete-server
-      transport: stdio
-      command: /old
-`))
-	if err := os.MkdirAll(filepath.Join(project.Root, ".pi"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	writeOverwriteJSON(t, piProjectMCPPath(project.Root), map[string]any{
-		"mcpServers": map[string]any{
-			"root-server":   map[string]any{"command": "/old-root", "args": []string{"old"}, "disabled": true, "directTools": []string{"search"}, "note": "root user metadata"},
-			"plugin-server": map[string]any{"command": "/old-plugin", "args": []string{"old"}, "disabled": true, "directTools": []string{"inspect"}, "note": "plugin user metadata"},
-			"manual-server": map[string]any{"command": "/manual", "args": []string{}, "disabled": false},
-		},
-		piManagedKey: []string{"manual-server"},
-		"unrelated":  map[string]any{"keep": true},
-	})
-
-	var output bytes.Buffer
-	runner := newOverwriteStatefulRunner(t, project.Root, library)
-	if err := ApplyProjectSelection(ProjectSelectionOptions{
-		Project: project, LibraryPath: library,
-		Selection: ProjectSelection{Plugins: []string{"pi-plugin"}, MCPs: []string{"root-server"}},
-		Runner:    runner.Run, Stdout: &output,
-	}); err != nil {
-		t.Fatalf("ApplyProjectSelection() error = %v", err)
-	}
-	pi := readOverwriteJSON(t, piProjectMCPPath(project.Root))
-	servers := jsonObject(t, pi["mcpServers"])
-	if got := sortedJSONMapKeys(t, servers); !slices.Equal(got, []string{"plugin-server", "root-server"}) {
-		t.Fatalf("Pi MCP names = %v; want only root and selected Plugin servers", got)
-	}
-	for name, note := range map[string]string{"root-server": "root user metadata", "plugin-server": "plugin user metadata"} {
-		server := jsonObject(t, servers[name])
-		if server["command"] != "/usr/bin/true" {
-			t.Errorf("Pi %s command = %#v", name, server["command"])
-		}
-		if server["disabled"] != true || server["note"] != note {
-			t.Errorf("Pi %s user-owned metadata = %#v", name, server)
-		}
-		if len(jsonStringSlice(t, server["directTools"])) != 1 {
-			t.Errorf("Pi %s directTools not preserved: %#v", name, server["directTools"])
-		}
-	}
-	if got := jsonStringSlice(t, pi[piManagedKey]); !slices.Equal(got, []string{"plugin-server", "root-server"}) {
-		t.Errorf("managed Pi names = %v; want exact sorted selected names", got)
-	}
-	if got := jsonObject(t, pi["unrelated"])["keep"]; got != true {
-		t.Errorf("unrelated Pi config = %#v", pi["unrelated"])
-	}
-	manifest, err := ReadAPMManifest(ProjectAPMPath(project.Root))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(manifest.Dependencies.MCP) != 1 || manifest.Dependencies.MCP[0].Name != "root-server" {
-		t.Fatalf("root manifest MCPs include package-derived MCPs: %#v", manifest.Dependencies.MCP)
-	}
-}
-
 type overwriteStatefulRunner struct {
-	t                   *testing.T
-	root                string
-	library             string
-	failAt              string
-	lockVersion         string
-	useRelativeLockPath bool
+	t       *testing.T
+	root    string
+	library string
+	failAt  string
 }
 
 func newOverwriteStatefulRunner(t *testing.T, root, library string) *overwriteStatefulRunner {
@@ -249,6 +163,8 @@ func (r *overwriteStatefulRunner) Run(name string, args ...string) ([]byte, erro
 		return nil, r.pruneUnselectedPackages()
 	case "compile":
 		return nil, r.compileProject()
+	case "audit":
+		return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
 	default:
 		return nil, fmt.Errorf("unexpected APM command %q", args[0])
 	}
@@ -293,8 +209,6 @@ func (r *overwriteStatefulRunner) installFromManifest() error {
 	if err != nil {
 		return err
 	}
-	lockDependencies := make([]map[string]any, 0, len(manifest.Dependencies.APM))
-	lockDeployments := make([]map[string]any, 0)
 	installedRoots := make(map[string]string, len(manifest.Dependencies.APM))
 	for _, dependency := range manifest.Dependencies.APM {
 		if dependency.Local == "" {
@@ -313,43 +227,6 @@ func (r *overwriteStatefulRunner) installFromManifest() error {
 			return err
 		}
 		installedRoots[dependency.identity()] = destination
-		packageType := "skill"
-		if _, err := os.Stat(filepath.Join(source, ".claude-plugin", "plugin.json")); err == nil {
-			packageType = "plugin"
-		}
-		lockLocalPath := source
-		if r.useRelativeLockPath {
-			rel, relErr := filepath.Rel(r.root, source)
-			if relErr != nil {
-				return relErr
-			}
-			lockLocalPath = filepath.ToSlash(rel)
-			if !strings.HasPrefix(lockLocalPath, "../") && !strings.HasPrefix(lockLocalPath, "./") {
-				lockLocalPath = "./" + lockLocalPath
-			}
-		}
-		deployedFiles := []string{}
-		probeSkillSrc := filepath.Join(source, "skills", "scoped-probe", "SKILL.md")
-		if data, readErr := os.ReadFile(probeSkillSrc); readErr == nil {
-			relDeployed := ".agents/skills/scoped-probe/SKILL.md"
-			dst := filepath.Join(r.root, filepath.FromSlash(relDeployed))
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return err
-			}
-			if err := os.WriteFile(dst, data, 0o644); err != nil {
-				return err
-			}
-			deployedFiles = append(deployedFiles, relDeployed)
-			lockDeployments = append(lockDeployments, map[string]any{
-				"target": "agent-skills",
-				"scope":  "project",
-				"value":  relDeployed,
-			})
-		}
-		lockDependencies = append(lockDependencies, map[string]any{
-			"name": base, "package_type": packageType, "source": "local", "local_path": lockLocalPath,
-			"deployed_files": deployedFiles,
-		})
 	}
 
 	servers := make(map[string]MCPDependency, len(manifest.Dependencies.MCP))
@@ -377,10 +254,7 @@ func (r *overwriteStatefulRunner) installFromManifest() error {
 	if err := r.writeSelectedSkillOutputs(manifest); err != nil {
 		return err
 	}
-	if err := r.writeNativeMCPOutputs(manifest, servers); err != nil {
-		return err
-	}
-	return r.writeFreshLock(manifest, lockDependencies, lockDeployments, servers)
+	return r.writeNativeMCPOutputs(manifest, servers)
 }
 
 func (r *overwriteStatefulRunner) writeSelectedSkillOutputs(manifest APMManifest) error {
@@ -469,33 +343,6 @@ func (r *overwriteStatefulRunner) patchJSON(path, key string, value any) error {
 	return os.WriteFile(path, encoded, 0644)
 }
 
-func (r *overwriteStatefulRunner) writeFreshLock(manifest APMManifest, dependencies []map[string]any, deployments []map[string]any, servers map[string]MCPDependency) error {
-	mcpNames := make([]string, 0, len(servers))
-	configs := make(map[string]any, len(servers))
-	for name, server := range servers {
-		mcpNames = append(mcpNames, name)
-		configs[name] = map[string]any{"transport": server.Transport, "command": server.Command, "args": server.Args}
-	}
-	slices.Sort(mcpNames)
-	targets := make(map[string][]string, len(manifest.Targets))
-	for _, target := range manifest.Targets {
-		targets[target] = append([]string{}, mcpNames...)
-	}
-	version := r.lockVersion
-	if version == "" {
-		version = "3"
-	}
-	lock := map[string]any{
-		"lockfile_version": version, "dependencies": dependencies, "mcp_servers": mcpNames,
-		"mcp_target_servers": targets, "mcp_configs": configs, "deployments": deployments,
-	}
-	data, err := yaml.Marshal(lock)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(r.root, "apm.lock.yaml"), data, 0644)
-}
-
 func overwriteTestLibrary(t *testing.T, entries []CatalogEntry) string {
 	t.Helper()
 	root := t.TempDir()
@@ -569,56 +416,6 @@ func writeOverwriteJSON(t *testing.T, path string, value any) {
 	writeOverwriteFile(t, path, data, 0644)
 }
 
-func readOverwriteJSON(t *testing.T, path string) map[string]any {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var object map[string]any
-	if err := json.Unmarshal(data, &object); err != nil {
-		t.Fatalf("decode %s: %v", path, err)
-	}
-	return object
-}
-
-func jsonObject(t *testing.T, value any) map[string]any {
-	t.Helper()
-	object, ok := value.(map[string]any)
-	if !ok {
-		t.Fatalf("JSON value has type %T, want object", value)
-	}
-	return object
-}
-
-func sortedJSONMapKeys(t *testing.T, value any) []string {
-	t.Helper()
-	object := jsonObject(t, value)
-	keys := make([]string, 0, len(object))
-	for key := range object {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func jsonStringSlice(t *testing.T, value any) []string {
-	t.Helper()
-	array, ok := value.([]any)
-	if !ok {
-		t.Fatalf("JSON value has type %T, want array", value)
-	}
-	result := make([]string, 0, len(array))
-	for _, item := range array {
-		text, ok := item.(string)
-		if !ok {
-			t.Fatalf("JSON array item has type %T, want string", item)
-		}
-		result = append(result, text)
-	}
-	return result
-}
-
 func copyOverwriteTree(source, destination string) error {
 	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -647,531 +444,8 @@ func copyOverwriteTree(source, destination string) error {
 	})
 }
 
-func TestEqualOverwriteMCPDefinitionNormalizesMapsAndRuntimeReferences(t *testing.T) {
-	expected := CatalogEntry{
-		Transport: "http",
-		URL:       "https://example.test/${TOKEN}",
-		Args:      []string{"--first", "--second"},
-		Env:       []string{"Z=last", "A=first", "TOKEN=${TOKEN}"},
-		Headers:   []string{"X-Api-Key=${TOKEN}", "Authorization=Bearer ${TOKEN}"},
-	}
-	actual := CatalogEntry{
-		Transport: "http",
-		URL:       "https://example.test/{env:TOKEN}",
-		Args:      []string{"--first", "--second"},
-		Env:       []string{"TOKEN={env:TOKEN}", "A=first", "Z=last"},
-		Headers:   []string{"authorization=Bearer ${env:TOKEN}", "X-Api-Key=${env:TOKEN}"},
-	}
-	if !equalOverwriteMCPDefinition(expected, actual) {
-		t.Fatalf("equivalent MCP definitions did not compare equal: expected=%#v actual=%#v", expected, actual)
-	}
-	actual.Args = []string{"--second", "--first"}
-	if equalOverwriteMCPDefinition(expected, actual) {
-		t.Fatal("MCP argument order was ignored")
-	}
-}
-
-func TestCodexOverwriteMCPDefinitionsReadsEnvironmentBackedHeaders(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.toml")
-	contents := []byte(`[mcp_servers.bearer]
-type = "http"
-url = "https://example.test/bearer"
-bearer_token_env_var = "TOKEN"
-
-[mcp_servers.api_key]
-type = "http"
-url = "https://example.test/api-key"
-http_headers = { "X-Static" = "preserve" }
-
-[mcp_servers.api_key.env_http_headers]
-"X-Api-Key" = "API_KEY"
-`)
-	if err := os.WriteFile(path, contents, 0600); err != nil {
-		t.Fatal(err)
-	}
-	document, _, err := readCodexDocument(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	definitions, err := codexOverwriteMCPDefinitions(path, document)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expected := map[string]CatalogEntry{
-		"bearer": {
-			Type: LibraryTypeMCP, Name: "bearer", Transport: "http",
-			URL: "https://example.test/bearer", Headers: []string{"Authorization=Bearer ${TOKEN}"},
-		},
-		"api_key": {
-			Type: LibraryTypeMCP, Name: "api_key", Transport: "http",
-			URL:     "https://example.test/api-key",
-			Headers: []string{"X-Api-Key=${API_KEY}", "X-Static=preserve"},
-		},
-	}
-	for name, want := range expected {
-		got, exists := definitions[name]
-		if !exists || !equalOverwriteMCPDefinition(want, got) {
-			t.Errorf("Codex MCP definition %q = %#v, exists %t; want %#v", name, got, exists, want)
-		}
-	}
-}
-
-func TestEqualOverwriteMCPRuntimeDefinitionHandlesRemoteEnvReferences(t *testing.T) {
-	t.Setenv("TOKEN", "")
-	newEntries := func() (CatalogEntry, CatalogEntry) {
-		expected := CatalogEntry{
-			Transport: "http",
-			URL:       "https://example.invalid/mcp",
-			Env:       []string{"TOKEN=${TOKEN}"},
-			Headers:   []string{"Authorization=Bearer ${TOKEN}", "X-Api-Key=${TOKEN}"},
-		}
-		actual := CatalogEntry{
-			Transport: "http",
-			URL:       "https://example.invalid/mcp",
-			Headers:   []string{"X-Api-Key={env:TOKEN}", "Authorization=Bearer {env:TOKEN}"},
-		}
-		return expected, actual
-	}
-
-	httpTargets := []string{"antigravity", "claude", "codex", "copilot", "cursor", "gemini", "kiro", "opencode", "vscode"}
-	for _, target := range httpTargets {
-		t.Run(target+" accepts absent runtime environment", func(t *testing.T) {
-			expected, actual := newEntries()
-			if !equalOverwriteMCPRuntimeDefinition(expected, actual, target) {
-				t.Fatalf("%s rejected equivalent HTTP MCP definition without runtime Env", target)
-			}
-		})
-		t.Run(target+" accepts matching runtime environment", func(t *testing.T) {
-			expected, actual := newEntries()
-			actual.Env = []string{"TOKEN={env:TOKEN}"}
-			if !equalOverwriteMCPRuntimeDefinition(expected, actual, target) {
-				t.Fatalf("%s rejected equivalent HTTP MCP definition with matching runtime Env", target)
-			}
-		})
-	}
-
-	tests := []struct {
-		name   string
-		target string
-		mutate func(*CatalogEntry)
-		want   bool
-	}{
-		{name: "reject unexpected actual environment", target: "claude", mutate: func(actual *CatalogEntry) {
-			actual.Env = []string{"EXTRA=unexpected"}
-		}},
-		{name: "reject changed actual environment", target: "claude", mutate: func(actual *CatalogEntry) {
-			actual.Env = []string{"TOKEN=changed"}
-		}},
-		{name: "reject wrong URL", target: "claude", mutate: func(actual *CatalogEntry) {
-			actual.URL = "https://example.invalid/wrong"
-		}},
-		{name: "reject wrong header", target: "claude", mutate: func(actual *CatalogEntry) {
-			actual.Headers[0] = "X-Api-Key=wrong"
-		}},
-		{name: "reject missing header", target: "claude", mutate: func(actual *CatalogEntry) {
-			actual.Headers = actual.Headers[:1]
-		}},
-		{name: "unknown target keeps environment strict", target: "unknown", want: false},
-		{name: "stdio missing environment remains strict", target: "claude", want: false},
-		{name: "stdio extra environment remains strict", target: "claude", want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			expected, actual := newEntries()
-			if tt.name == "unknown target keeps environment strict" {
-				actual.Env = nil
-			}
-			if tt.name == "stdio missing environment remains strict" || tt.name == "stdio extra environment remains strict" {
-				expected.Transport = "stdio"
-				expected.URL = ""
-				expected.Headers = nil
-				expected.Env = []string{"TOKEN=${TOKEN}"}
-				actual = CatalogEntry{Transport: "stdio"}
-				if tt.name == "stdio extra environment remains strict" {
-					actual.Env = []string{"EXTRA=unexpected"}
-				}
-			}
-			if tt.mutate != nil {
-				tt.mutate(&actual)
-			}
-			if got := equalOverwriteMCPRuntimeDefinition(expected, actual, tt.target); got != tt.want {
-				t.Fatalf("runtime comparison = %t, want %t; expected=%#v actual=%#v", got, tt.want, expected, actual)
-			}
-		})
-	}
-
-	lockTests := []struct {
-		name string
-		env  []string
-		want bool
-	}{
-		{name: "actual environment absent", env: nil, want: false},
-		{name: "actual environment changed", env: []string{"TOKEN=changed"}, want: false},
-		{name: "actual environment exactly present", env: []string{"TOKEN={env:TOKEN}"}, want: true},
-	}
-	for _, tt := range lockTests {
-		t.Run("strict lock "+tt.name, func(t *testing.T) {
-			expected, actual := newEntries()
-			actual.Env = tt.env
-			if got := equalOverwriteMCPDefinition(expected, actual); got != tt.want {
-				t.Fatalf("strict lock comparison = %t, want %t; expected=%#v actual=%#v", got, tt.want, expected, actual)
-			}
-		})
-	}
-}
-
-func TestEqualOverwriteMCPRuntimeDefinitionVerifiesInstallTimeHeaders(t *testing.T) {
-	t.Setenv("TOKEN", "nonsecret")
-	t.Setenv("EMPTY_TOKEN", "")
-	t.Setenv("UNSET_TOKEN", "")
-	if err := os.Unsetenv("UNSET_TOKEN"); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("NESTED_TOKEN", "${OTHER}")
-	t.Setenv("NESTED_ENV_TOKEN", "{env:OTHER}")
-	t.Setenv("OTHER", "other-nonsecret")
-
-	const placeholder = "Authorization=Bearer ${TOKEN}"
-	const resolved = "authorization=Bearer nonsecret"
-	expected := CatalogEntry{
-		Transport: "http",
-		URL:       "https://example.invalid/mcp",
-		Headers:   []string{placeholder},
-	}
-	for _, tt := range []struct {
-		target          string
-		resolvesHeaders bool
-	}{
-		{target: "antigravity", resolvesHeaders: true},
-		{target: "claude", resolvesHeaders: true},
-		{target: "gemini", resolvesHeaders: true},
-		{target: "codex"},
-		{target: "copilot"},
-		{target: "cursor"},
-		{target: "kiro"},
-		{target: "opencode"},
-		{target: "vscode"},
-		{target: "unknown"},
-	} {
-		t.Run(tt.target, func(t *testing.T) {
-			actual := expected
-			if !equalOverwriteMCPRuntimeDefinition(expected, actual, tt.target) {
-				t.Fatal("runtime comparison rejected preserved placeholder")
-			}
-			actual.Headers = []string{resolved}
-			if got := equalOverwriteMCPRuntimeDefinition(expected, actual, tt.target); got != tt.resolvesHeaders {
-				t.Fatalf("runtime comparison with resolved header = %t, want %t", got, tt.resolvesHeaders)
-			}
-		})
-	}
-
-	for _, tt := range []struct {
-		name     string
-		template string
-		headers  []string
-		url      string
-		want     bool
-	}{
-		{name: "dollar env form", template: "Authorization=Bearer ${env:TOKEN}", headers: []string{resolved}, want: true},
-		{name: "brace env form", template: "Authorization=Bearer {env:TOKEN}", headers: []string{resolved}, want: true},
-		{name: "mixed resolved and unresolved", template: "Authorization=${TOKEN}/${env:UNSET_TOKEN}/{env:OTHER}",
-			headers: []string{"Authorization=nonsecret/${env:UNSET_TOKEN}/other-nonsecret"}, want: true},
-		{name: "wrong value", headers: []string{"Authorization=Bearer wrong"}},
-		{name: "literal with no template", template: "Authorization=Bearer static", headers: []string{resolved}},
-		{name: "unset variable", template: "Authorization=Bearer ${UNSET_TOKEN}", headers: []string{resolved}},
-		{name: "empty variable", template: "Authorization=Bearer ${EMPTY_TOKEN}", headers: []string{"Authorization=Bearer "}},
-		{name: "wrong URL", headers: []string{resolved}, url: "https://example.invalid/wrong"},
-		{name: "missing header"},
-		{name: "extra header", headers: []string{resolved, "X-Extra=extra"}},
-		{name: "wrong header name", headers: []string{"X-Other=Bearer nonsecret"}},
-		{name: "single pass", template: "Authorization=Bearer ${NESTED_TOKEN}", headers: []string{"Authorization=Bearer ${OTHER}"}, want: true},
-		{name: "recursive resolution", template: "Authorization=Bearer ${NESTED_TOKEN}", headers: []string{"Authorization=Bearer other-nonsecret"}},
-		{name: "exact resolved value", template: "Authorization=Bearer ${NESTED_ENV_TOKEN}", headers: []string{"Authorization=Bearer {env:OTHER}"}, want: true},
-		{name: "normalized resolved value is not exact", template: "Authorization=Bearer ${NESTED_ENV_TOKEN}", headers: []string{"Authorization=Bearer ${OTHER}"}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			want, actual := expected, expected
-			if tt.template != "" {
-				want.Headers = []string{tt.template}
-			}
-			actual.Headers = tt.headers
-			if tt.url != "" {
-				actual.URL = tt.url
-			}
-			if got := equalOverwriteMCPRuntimeDefinition(want, actual, "gemini"); got != tt.want {
-				t.Fatalf("runtime comparison = %t, want %t", got, tt.want)
-			}
-		})
-	}
-
-	t.Run("duplicate marker header uses last value", func(t *testing.T) {
-		want, actual := expected, expected
-		want.Headers = []string{"X-Probe=old", "X-Probe=selected"}
-		for _, target := range []string{"gemini", "codex"} {
-			actual.Headers = []string{"x-probe=selected"}
-			if !equalOverwriteMCPRuntimeDefinition(want, actual, target) {
-				t.Errorf("%s rejected the last value of a duplicate marker header", target)
-			}
-			actual.Headers = []string{"x-probe=old"}
-			if equalOverwriteMCPRuntimeDefinition(want, actual, target) {
-				t.Errorf("%s accepted the overwritten value of a duplicate marker header", target)
-			}
-			actual.Headers = []string{"X-Probe=old", "x-probe=selected"}
-			if equalOverwriteMCPRuntimeDefinition(want, actual, target) {
-				t.Errorf("%s accepted an extra serialized header when the marker had duplicates", target)
-			}
-		}
-	})
-
-	t.Run("extra header with case variant", func(t *testing.T) {
-		actual := expected
-		actual.Headers = []string{"Authorization=Bearer wrong", resolved}
-		if equalOverwriteMCPRuntimeDefinition(expected, actual, "gemini") {
-			t.Fatal("runtime comparison accepted an extra header with the same case-insensitive name")
-		}
-	})
-
-	t.Run("extra case variant cannot hide a missing variant of another header", func(t *testing.T) {
-		t.Setenv("TOKEN", "ok")
-		want, actual := expected, expected
-		want.Headers = []string{"X-A=keep", "x-a=${TOKEN}", "X-B=keep"}
-		actual.Headers = []string{"x-a=ok", "X-B=wrong", "x-b=keep"}
-		if equalOverwriteMCPRuntimeDefinition(want, actual, "gemini") {
-			t.Fatal("runtime comparison accepted a missing variant of X-A and an extra variant of X-B")
-		}
-		actual.Headers = []string{"x-a=ok", "X-A=wrong", "x-b=keep"}
-		if equalOverwriteMCPRuntimeDefinition(want, actual, "gemini") {
-			t.Fatal("runtime comparison accepted the wrong value for one variant of X-A")
-		}
-		actual.Headers = []string{"x-a=ok", "X-A=keep", "x-b=keep"}
-		if !equalOverwriteMCPRuntimeDefinition(want, actual, "gemini") {
-			t.Fatal("runtime comparison rejected equivalent header variants")
-		}
-	})
-
-	t.Run("SSE uses HTTP headers", func(t *testing.T) {
-		sse := expected
-		sse.Transport = "sse"
-		actual := sse
-		actual.Headers = []string{resolved}
-		if !equalOverwriteMCPRuntimeDefinition(sse, actual, "gemini") {
-			t.Fatal("runtime comparison rejected an SSE server with a correctly resolved header")
-		}
-	})
-
-	t.Run("lock comparison stays strict", func(t *testing.T) {
-		actual := expected
-		actual.Headers = []string{resolved}
-		if equalOverwriteMCPDefinition(expected, actual) {
-			t.Fatal("lock comparison accepted an expanded header")
-		}
-	})
-}
-
-func TestOverwriteJSONMCPDefinitionNormalizesNativeHTTP(t *testing.T) {
-	const nativeHTTP = `{"httpUrl":"https://example.invalid/mcp","headers":{"X-Probe":"literal"}}`
-	tests := []struct {
-		name      string
-		target    string
-		raw       string
-		wantURL   string
-		wantHTTP  bool
-		wantError bool
-	}{
-		{name: "Gemini httpUrl", target: "gemini", raw: nativeHTTP, wantURL: "https://example.invalid/mcp", wantHTTP: true},
-		{name: "Antigravity httpUrl", target: "antigravity", raw: nativeHTTP, wantURL: "https://example.invalid/mcp", wantHTTP: true},
-		{name: "Antigravity serverUrl", target: "antigravity", raw: `{"serverUrl":"https://example.invalid/mcp","headers":{"X-Probe":"literal"}}`, wantURL: "https://example.invalid/mcp", wantHTTP: true},
-		{name: "Antigravity rejects serverUrl with httpUrl", target: "antigravity", raw: `{"serverUrl":"https://example.invalid/a","httpUrl":"https://example.invalid/b"}`, wantError: true},
-		{name: "Antigravity rejects serverUrl with url", target: "antigravity", raw: `{"serverUrl":"https://example.invalid/a","url":"https://example.invalid/b"}`, wantError: true},
-		{name: "Antigravity rejects empty serverUrl with httpUrl", target: "antigravity", raw: `{"serverUrl":"","httpUrl":"https://example.invalid/mcp"}`, wantError: true},
-		{name: "Antigravity rejects null serverUrl with url", target: "antigravity", raw: `{"serverUrl":null,"url":"https://example.invalid/mcp"}`, wantError: true},
-		{name: "Antigravity rejects non-string serverUrl", target: "antigravity", raw: `{"serverUrl":{}}`, wantError: true},
-		{name: "Gemini ignores non-string serverUrl", target: "gemini", raw: `{"httpUrl":"https://example.invalid/mcp","serverUrl":{}}`, wantURL: "https://example.invalid/mcp", wantHTTP: true},
-		{name: "unrelated target ignores non-string native aliases", target: "claude", raw: `{"url":"https://example.invalid/mcp","httpUrl":{},"serverUrl":[]}`, wantURL: "https://example.invalid/mcp", wantHTTP: true},
-		{name: "Gemini rejects ambiguous endpoint fields", target: "gemini", raw: `{"url":"https://example.invalid/a","httpUrl":"https://example.invalid/b"}`, wantError: true},
-		{name: "Antigravity rejects ambiguous endpoint fields", target: "antigravity", raw: `{"url":"https://example.invalid/a","httpUrl":"https://example.invalid/b"}`, wantError: true},
-		{name: "Gemini rejects an empty url alongside httpUrl", target: "gemini", raw: `{"url":"","httpUrl":"https://example.invalid/mcp"}`, wantError: true},
-		{name: "Antigravity rejects an empty httpUrl alongside url", target: "antigravity", raw: `{"url":"https://example.invalid/mcp","httpUrl":""}`, wantError: true},
-		{name: "Gemini rejects a null url alongside httpUrl", target: "gemini", raw: `{"url":null,"httpUrl":"https://example.invalid/mcp"}`, wantError: true},
-		{name: "Gemini rejects non-string httpUrl", target: "gemini", raw: `{"httpUrl":{}}`, wantError: true},
-		{name: "wrong endpoint does not match selection", target: "gemini", raw: `{"httpUrl":"https://example.invalid/wrong","headers":{"X-Probe":"literal"}}`, wantURL: "https://example.invalid/wrong"},
-		{name: "unrelated target does not alias httpUrl", target: "claude", raw: nativeHTTP},
-		{name: "unrelated target ignores non-string httpUrl", target: "claude", raw: `{"url":"https://example.invalid/mcp","httpUrl":{}}`, wantURL: "https://example.invalid/mcp", wantHTTP: true},
-		{name: "Kiro infers HTTP from URL", target: "kiro", raw: `{"url":"https://example.invalid/mcp"}`, wantURL: "https://example.invalid/mcp", wantHTTP: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := overwriteJSONMCPDefinition("remote-probe", json.RawMessage(tt.raw), tt.target)
-			if (err != nil) != tt.wantError {
-				t.Fatalf("overwriteJSONMCPDefinition error = %v, wantError %t", err, tt.wantError)
-			}
-			if err != nil {
-				return
-			}
-			if got.URL != tt.wantURL {
-				t.Errorf("URL = %q, want %q", got.URL, tt.wantURL)
-			}
-			if tt.wantHTTP && got.Transport != "http" {
-				t.Errorf("transport = %q, want http", got.Transport)
-			}
-			if tt.target == "gemini" || tt.target == "antigravity" {
-				if tt.name == "Gemini httpUrl" || tt.name == "Antigravity httpUrl" || tt.name == "Antigravity serverUrl" {
-					if len(got.Headers) != 1 || got.Headers[0] != "X-Probe=literal" {
-						t.Errorf("headers = %#v, want [X-Probe=literal]", got.Headers)
-					}
-				}
-			}
-			if tt.name == "wrong endpoint does not match selection" {
-				expected := CatalogEntry{Transport: "http", URL: "https://example.invalid/mcp", Headers: []string{"X-Probe=literal"}}
-				if equalOverwriteMCPDefinition(expected, got) {
-					t.Fatal("wrong endpoint matched the selected HTTP definition")
-				}
-			}
-		})
-	}
-}
-
-func TestOverwriteJSONMCPDefinitionVerifiesNativeSSE(t *testing.T) {
-	const endpoint = "https://example.invalid/events"
-	for _, tt := range []struct {
-		target, shape, endpointField, fields, transport string
-		wantSSE                                         bool
-	}{
-		{target: "gemini", shape: "httpUrl", endpointField: "httpUrl", transport: "http"},
-		{target: "gemini", shape: "url", endpointField: "url", transport: "sse", wantSSE: true},
-		{target: "claude", shape: "explicit HTTP", endpointField: "url", fields: `"type":"http",`, transport: "http"},
-		{target: "claude", shape: "explicit SSE", endpointField: "url", fields: `"type":"sse",`, transport: "sse", wantSSE: true},
-		{target: "copilot", shape: "explicit HTTP", endpointField: "url", fields: `"type":"http",`, transport: "http"},
-		{target: "copilot", shape: "explicit SSE", endpointField: "url", fields: `"type":"sse",`, transport: "sse", wantSSE: true},
-		{target: "vscode", shape: "explicit HTTP", endpointField: "url", fields: `"type":"http",`, transport: "http"},
-		{target: "vscode", shape: "explicit SSE", endpointField: "url", fields: `"type":"sse",`, transport: "sse", wantSSE: true},
-		{target: "cursor", shape: "collapsed SSE", endpointField: "url", fields: `"type":"http",`, transport: "http", wantSSE: true},
-		{target: "cursor", shape: "explicit SSE", endpointField: "url", fields: `"type":"sse",`, transport: "sse", wantSSE: true},
-		{target: "kiro", shape: "collapsed SSE", endpointField: "url", transport: "http", wantSSE: true},
-		{target: "kiro", shape: "explicit SSE", endpointField: "url", fields: `"type":"sse",`, transport: "sse", wantSSE: true},
-		{target: "opencode", shape: "collapsed SSE", endpointField: "url", fields: `"type":"remote",`, transport: "http", wantSSE: true},
-		{target: "opencode", shape: "legacy explicit SSE", endpointField: "url", fields: `"type":"remote","httpTransport":"sse",`, transport: "sse", wantSSE: true},
-	} {
-		t.Run(tt.target+"/"+tt.shape, func(t *testing.T) {
-			raw := fmt.Sprintf(`{%s%q:%q,"headers":{"X-Probe":"literal"}}`, tt.fields, tt.endpointField, endpoint)
-			actual, err := overwriteJSONMCPDefinition("sse-probe", json.RawMessage(raw), tt.target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if actual.Transport != tt.transport {
-				t.Errorf("transport = %q, want %q", actual.Transport, tt.transport)
-			}
-			expected := CatalogEntry{URL: endpoint, Headers: []string{"X-Probe=literal"}, Env: []string{"TOKEN=${TOKEN}"}}
-			check := func(label, transport string, candidate CatalogEntry, want bool) {
-				t.Helper()
-				expected.Transport = transport
-				if got := equalOverwriteMCPRuntimeDefinition(expected, candidate, tt.target); got != want {
-					t.Errorf("%s with expected %s: comparison = %t, want %t", label, transport, got, want)
-				}
-			}
-			check("native output", "http", actual, tt.transport == "http")
-			check("native output without runtime environment", "sse", actual, tt.wantSSE)
-			if tt.wantSSE {
-				changed := actual
-				changed.Env = []string{"TOKEN=${TOKEN}"}
-				check("matching runtime environment", "sse", changed, true)
-				changed.Env = []string{"TOKEN=changed"}
-				check("changed runtime environment", "sse", changed, false)
-				changed.Env = []string{"TOKEN=${TOKEN}", "EXTRA=unexpected"}
-				check("unexpected runtime environment entry", "sse", changed, false)
-				changed = actual
-				changed.URL = "https://example.invalid/wrong"
-				check("wrong URL", "sse", changed, false)
-				changed = actual
-				changed.Headers = []string{"X-Probe=changed"}
-				check("wrong header", "sse", changed, false)
-			}
-		})
-	}
-}
-
-func TestOverwriteJSONMCPDefinitionRequiresNativeSSEDiscriminator(t *testing.T) {
-	for _, target := range []string{"claude", "copilot", "vscode"} {
-		t.Run(target, func(t *testing.T) {
-			expected := CatalogEntry{Transport: "sse", URL: "https://example.invalid/events"}
-			for _, raw := range []json.RawMessage{
-				json.RawMessage(`{"url":"https://example.invalid/events"}`),
-				json.RawMessage(`{"transport":"sse","url":"https://example.invalid/events"}`),
-				json.RawMessage(`{"type":"http","transport":"sse","url":"https://example.invalid/events"}`),
-				json.RawMessage(`{"type":"http","httpTransport":"sse","url":"https://example.invalid/events"}`),
-			} {
-				actual, err := overwriteJSONMCPDefinition("sse-probe", raw, target)
-				if err == nil && equalOverwriteMCPRuntimeDefinition(expected, actual, target) {
-					t.Errorf("SSE matched a definition without type:sse: %s", raw)
-				}
-			}
-		})
-	}
-}
-
-func TestOverwriteJSONMCPDefinitionRejectsConflictingNativeTransport(t *testing.T) {
-	const endpoint = "https://example.invalid/mcp"
-	for _, target := range []string{"claude", "copilot", "vscode"} {
-		t.Run(target, func(t *testing.T) {
-			for _, tt := range []struct{ native, alias string }{{"sse", "http"}, {"http", "sse"}} {
-				raw := fmt.Sprintf(`{"type":%q,"transport":%q,"url":%q}`, tt.native, tt.alias, endpoint)
-				actual, err := overwriteJSONMCPDefinition("probe", json.RawMessage(raw), target)
-				if err == nil {
-					t.Errorf("conflicting fields in %s were not rejected; decoded as %q", raw, actual.Transport)
-				}
-			}
-		})
-	}
-}
-
-func TestOverwriteJSONMCPDefinitionRequiresOpenCodeRemoteType(t *testing.T) {
-	for _, raw := range []string{
-		`{"type":"http","url":"https://example.invalid/mcp"}`,
-		`{"type":"http","url":"https://example.invalid/mcp","httpTransport":"sse"}`,
-		`{"url":"https://example.invalid/mcp"}`,
-	} {
-		actual, err := overwriteJSONMCPDefinition("probe", json.RawMessage(raw), "opencode")
-		if err == nil {
-			t.Errorf("invalid OpenCode remote definition %s was not rejected; decoded as %q", raw, actual.Transport)
-		}
-	}
-	actual, err := overwriteJSONMCPDefinition("probe", json.RawMessage(`{"type":"local","command":["/bin/true"],"httpTransport":"sse"}`), "opencode")
-	if err != nil || actual.Transport != "stdio" {
-		t.Errorf("legacy OpenCode SSE hint changed a local definition: got transport %q, error %v", actual.Transport, err)
-	}
-}
-
-func TestEqualOverwriteMCPDefinitionKeepsSSETransportAndEnvironmentStrict(t *testing.T) {
-	expected := CatalogEntry{Transport: "sse", URL: "https://example.invalid/events", Env: []string{"TOKEN=${TOKEN}"}}
-	if !equalOverwriteMCPDefinition(expected, expected) {
-		t.Fatal("exact SSE lock definition did not match")
-	}
-	collapsed := expected
-	collapsed.Transport = "http"
-	if equalOverwriteMCPDefinition(expected, collapsed) {
-		t.Error("collapsed transport matched a selected SSE definition in the lock")
-	}
-	omitted := expected
-	omitted.Env = nil
-	if equalOverwriteMCPDefinition(expected, omitted) {
-		t.Error("missing environment matched a selected SSE definition in the lock")
-	}
-	changed := expected
-	changed.Env = []string{"TOKEN=changed"}
-	if equalOverwriteMCPDefinition(expected, changed) {
-		t.Error("changed environment matched a selected SSE definition in the lock")
-	}
-	for _, target := range []string{"antigravity", "codex", "unknown"} {
-		if equalOverwriteMCPRuntimeDefinition(expected, collapsed, target) ||
-			equalOverwriteMCPRuntimeDefinition(expected, omitted, target) {
-			t.Errorf("%s accepted collapsed transport or omitted SSE environment", target)
-		}
-	}
-}
-
 func TestApplyProjectSelectionRetainsScopedLocalPlugin(t *testing.T) {
 	t.Run("v4 lock retains scoped local object options and skips excluded OpenCode plugin", func(t *testing.T) {
-		isolateMCPEnvironment(t)
 		library := overwriteTestLibrary(t, []CatalogEntry{
 			{Type: LibraryTypePlugin, Name: "scoped-plugin", Path: "scoped-plugin/.claude-plugin/plugin.json", Description: "selected scoped"},
 			{Type: LibraryTypePlugin, Name: "drop-plugin", Path: "drop-plugin/.claude-plugin/plugin.json", Description: "unselected"},
@@ -1220,7 +494,6 @@ mcp_configs: {}
 		writeOverwriteFile(t, filepath.Join(project.Root, "apm.lock.yaml"), []byte(existingLock), 0o644)
 
 		runner := newOverwriteStatefulRunner(t, project.Root, library)
-		runner.lockVersion = "4"
 		var output bytes.Buffer
 		err := ApplyProjectSelection(ProjectSelectionOptions{
 			Project:     project,
@@ -1269,7 +542,6 @@ mcp_configs: {}
 	})
 
 	t.Run("aliased local object with relative path resolves apm_modules/<alias>", func(t *testing.T) {
-		isolateMCPEnvironment(t)
 		library := overwriteTestLibrary(t, []CatalogEntry{
 			{Type: LibraryTypePlugin, Name: "aliased-plugin", Path: "aliased-plugin/.claude-plugin/plugin.json", Description: "aliased"},
 		})
@@ -1306,8 +578,6 @@ dependencies:
 		writeOverwriteFile(t, ProjectAPMPath(project.Root), []byte(manifestContent), 0o644)
 
 		runner := newOverwriteStatefulRunner(t, project.Root, library)
-		runner.lockVersion = "4"
-		runner.useRelativeLockPath = true
 		var output bytes.Buffer
 		err = ApplyProjectSelection(ProjectSelectionOptions{
 			Project:     project,

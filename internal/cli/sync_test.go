@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/AvogadroSG1/instill/internal/instill"
@@ -46,12 +45,12 @@ func TestSyncCLIReportsSummary(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("execute() = %d, want 0; stderr = %q", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "ok: synced 1 skills, 0 plugins, 1 mcp servers, 1 instructions, 1 prompts") {
-		t.Fatalf("stdout = %q, want sync summary", stdout.String())
+	if stdout.String() != "ok: synced\n" {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), "ok: synced\n")
 	}
 }
 
-func TestSyncCLIRepairsMCPFromConfiguredLibrary(t *testing.T) {
+func TestSyncCLIDoesNotRepairMCPFromConfiguredLibrary(t *testing.T) {
 	library := createLibrary(t)
 	if err := os.MkdirAll(filepath.Join(library, "mcp"), 0o755); err != nil {
 		t.Fatalf("MkdirAll(mcp) error = %v", err)
@@ -84,8 +83,8 @@ func TestSyncCLIRepairsMCPFromConfiguredLibrary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadAPMManifest() error = %v", err)
 	}
-	want := instill.MCPDependency{Name: "local-http", Transport: "http", Registry: false, URL: "https://example.test/mcp"}
-	if len(manifest.Dependencies.MCP) != 1 || manifest.Dependencies.MCP[0].Name != want.Name || manifest.Dependencies.MCP[0].Transport != want.Transport || manifest.Dependencies.MCP[0].Registry != want.Registry || manifest.Dependencies.MCP[0].URL != want.URL {
-		t.Fatalf("manifest MCP = %#v, want %#v", manifest.Dependencies.MCP, []instill.MCPDependency{want})
+	want := instill.MCPDependency{Name: "local-http"}
+	if len(manifest.Dependencies.MCP) != 1 || manifest.Dependencies.MCP[0].Name != want.Name || manifest.Dependencies.MCP[0].Transport != want.Transport || manifest.Dependencies.MCP[0].URL != want.URL {
+		t.Fatalf("manifest MCP = %#v, want manifest left unchanged %#v", manifest.Dependencies.MCP, []instill.MCPDependency{want})
 	}
 }

@@ -553,17 +553,17 @@ func TestManifestMutationRejectsInvalidPresentIdentity(t *testing.T) {
 }
 
 func TestManifestTargetOwnershipAndExplicitEmptySemantics(t *testing.T) {
-	t.Run("sync initializes absent plural targets", func(t *testing.T) {
+	t.Run("sync leaves absent plural targets absent", func(t *testing.T) {
 		library := createCatalogLibrary(t, catalogLibrarySeed{})
 		root := t.TempDir()
 		requireNoError(t, os.MkdirAll(filepath.Join(root, ".codex"), 0o755))
 		path := ProjectAPMPath(root)
-		requireNoError(t, os.WriteFile(path, []byte("name: p\nversion: 1.0.0\ndependencies: {apm: [], mcp: []}\n"), 0o644))
+		original := "name: p\nversion: 1.0.0\ndependencies: {apm: [], mcp: []}\n"
+		requireNoError(t, os.WriteFile(path, []byte(original), 0o644))
 		project := Project{Root: root, ManifestPath: path}
-		requireNoError(t, SyncProject(SyncOptions{Project: project, LibraryPath: library, Runner: recordingRunner(nil, nil), Stdout: ioDiscard()}))
-		manifest, err := ReadAPMManifest(path)
-		requireNoError(t, err)
-		requireEqual(t, []string{"codex"}, manifest.Targets)
+		assertManifestUnchangedBy(t, path, func() error {
+			return SyncProject(SyncOptions{Project: project, LibraryPath: library, Runner: recordingRunner(nil, nil), Stdout: ioDiscard()})
+		})
 	})
 	t.Run("sync preserves explicit empty plural targets", func(t *testing.T) {
 		library := createCatalogLibrary(t, catalogLibrarySeed{})
@@ -577,20 +577,23 @@ func TestManifestTargetOwnershipAndExplicitEmptySemantics(t *testing.T) {
 			return SyncProject(SyncOptions{Project: project, LibraryPath: library, Runner: recordingRunner(nil, nil), Stdout: ioDiscard()})
 		})
 	})
-	t.Run("singular target is preserved while absent plural initializes", func(t *testing.T) {
+	t.Run("singular target is preserved and absent plural stays absent", func(t *testing.T) {
 		library := createCatalogLibrary(t, catalogLibrarySeed{})
 		root := t.TempDir()
 		requireNoError(t, os.MkdirAll(filepath.Join(root, ".codex"), 0o755))
 		path := ProjectAPMPath(root)
-		requireNoError(t, os.WriteFile(path, []byte("name: p\nversion: 1.0.0\ntarget: claude\ndependencies: {apm: [], mcp: []}\n"), 0o644))
+		original := "name: p\nversion: 1.0.0\ntarget: claude\ndependencies: {apm: [], mcp: []}\n"
+		requireNoError(t, os.WriteFile(path, []byte(original), 0o644))
 		project := Project{Root: root, ManifestPath: path}
-		requireNoError(t, SyncProject(SyncOptions{Project: project, LibraryPath: library, Runner: recordingRunner(nil, nil), Stdout: ioDiscard()}))
+		assertManifestUnchangedBy(t, path, func() error {
+			return SyncProject(SyncOptions{Project: project, LibraryPath: library, Runner: recordingRunner(nil, nil), Stdout: ioDiscard()})
+		})
 		node := mustManifestNode(t, path)
 		mapping, _ := apmManifestMapping(node)
 		requireEqual(t, "claude", mappingValue(mapping, "target").Value)
 		manifest, err := ReadAPMManifest(path)
 		requireNoError(t, err)
-		requireEqual(t, []string{"codex"}, manifest.Targets)
+		requireEqual(t, []string(nil), manifest.Targets)
 	})
 	t.Run("both singular and explicit empty plural preserve plural", func(t *testing.T) {
 		library := createCatalogLibrary(t, catalogLibrarySeed{})

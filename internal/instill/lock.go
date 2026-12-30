@@ -49,10 +49,8 @@ type heldRootLock struct {
 }
 
 type heldLocks struct {
-	locks              []*heldRootLock
-	byKey              map[string]*heldRootLock
-	mcpClaudeStateRoot string
-	mcpClaudeGuardRoot string
+	locks []*heldRootLock
+	byKey map[string]*heldRootLock
 }
 
 type heldRootsContextKey struct{}

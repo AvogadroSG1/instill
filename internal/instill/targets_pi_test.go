@@ -59,9 +59,11 @@ func TestTargetsLegacyPiMigration(t *testing.T) {
 				if len(args) > 0 && args[0] == "--version" {
 					return []byte("1.0.2"), nil
 				}
-				current, err := ReadAPMManifest(project.ManifestPath)
-				requireNoError(t, err)
-				requireEqual(t, []string{"agent-skills"}, current.Targets)
+				if operation == "pick" || operation == "selection" {
+					current, err := ReadAPMManifest(project.ManifestPath)
+					requireNoError(t, err)
+					requireEqual(t, []string{"agent-skills"}, current.Targets)
+				}
 				return nil, nil
 			}
 			switch operation {
@@ -84,7 +86,11 @@ func TestTargetsLegacyPiMigration(t *testing.T) {
 			}
 			current, err := ReadAPMManifest(project.ManifestPath)
 			requireNoError(t, err)
-			requireEqual(t, []string{"agent-skills"}, current.Targets)
+			if operation == "pick" || operation == "selection" {
+				requireEqual(t, []string{"agent-skills"}, current.Targets)
+			} else {
+				requireEqual(t, []string{"pi"}, current.Targets)
+			}
 		})
 	}
 }

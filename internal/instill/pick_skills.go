@@ -61,7 +61,11 @@ func Pick(opts PickOptions) error {
 	if err := EnsureAPM(opts.Runner); err != nil {
 		return err
 	}
-	return withMCPMutationLocks(context.Background(), opts.LibraryPath, opts.Project.Root, func(ctx context.Context, held *heldLocks, mcpCatalog []CatalogEntry) error {
+	return withRootLocks(context.Background(), []string{opts.LibraryPath, opts.Project.Root}, func(ctx context.Context, held *heldLocks) error {
+		mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
+		if err != nil {
+			return err
+		}
 		return pickLocked(ctx, held, opts, mcpCatalog)
 	})
 }
@@ -123,12 +127,9 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 	if err != nil {
 		return err
 	}
-	targets, err := prepareAPMProjectTargets(opts.Project.Root, document)
-	if err != nil {
+	if _, err := prepareAPMProjectTargets(opts.Project.Root, document); err != nil {
 		return err
 	}
-	policy := newMCPInstallPolicy(mcpCatalog, document.projection.Dependencies.MCP, true)
-	policy.Targets = targets
 	if opts.Type == LibraryTypeInstruction {
 		if err := applyContentPick(opts.Project.Root, opts.LibraryPath, entriesByName, opts.Add, opts.Remove, opts.Type); err != nil {
 			return err
@@ -143,16 +144,16 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 		if err != nil {
 			return err
 		}
-		if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
+		if err := releaseLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
 			return err
 		}
 		if added {
-			if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, rollback); err != nil {
+			if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 				return err
 			}
 		}
 		if len(normalizeSkills(opts.Remove)) > 0 {
-			return runAPMPruneWithPiLocked(ctx, held, opts.Runner, opts.Project.Root, policy)
+			return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
 		}
 		return nil
 	}
@@ -219,20 +220,35 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 	if err != nil {
 		return err
 	}
-	policy.Dependencies = manifest.Dependencies.MCP
-	if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
+	if err := releaseLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
 		return err
 	}
-
 	if added {
-		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, rollback); err != nil {
+		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 			return err
 		}
 	}
 	if removed {
-		return runAPMPruneWithPiLocked(ctx, held, opts.Runner, opts.Project.Root, policy)
+		return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
 	}
 	return nil
+}
+
+// releaseLibraryLock drops the library root lock once the manifest has been
+// published, so catalog work can proceed while APM runs under the project lock.
+func releaseLibraryLock(ctx context.Context, held *heldLocks, libraryPath, root string) error {
+	library, err := canonicalRoots([]string{libraryPath})
+	if err != nil {
+		return filesystemError("error: cannot resolve library lock", err)
+	}
+	project, err := canonicalRoots([]string{root})
+	if err != nil {
+		return filesystemError("error: cannot resolve project lock", err)
+	}
+	if library[0].key == project[0].key {
+		return nil
+	}
+	return held.release(ctx, libraryPath)
 }
 
 // PickSkills preserves the legacy skill-only entrypoint.
@@ -252,7 +268,11 @@ func ApplySkillSelection(opts SkillSelectionOptions) error {
 	if err := EnsureAPM(opts.Runner); err != nil {
 		return err
 	}
-	return withMCPMutationLocks(context.Background(), opts.LibraryPath, opts.Project.Root, func(ctx context.Context, held *heldLocks, mcpCatalog []CatalogEntry) error {
+	return withRootLocks(context.Background(), []string{opts.LibraryPath, opts.Project.Root}, func(ctx context.Context, held *heldLocks) error {
+		mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
+		if err != nil {
+			return err
+		}
 		return applySkillSelectionLocked(ctx, held, opts, mcpCatalog)
 	})
 }
@@ -272,13 +292,10 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 	if err != nil {
 		return err
 	}
-	targets, err := prepareAPMProjectTargets(opts.Project.Root, document)
-	if err != nil {
+	if _, err := prepareAPMProjectTargets(opts.Project.Root, document); err != nil {
 		return err
 	}
 	manifest := document.projection
-	policy := newMCPInstallPolicy(mcpCatalog, manifest.Dependencies.MCP, true)
-	policy.Targets = targets
 	previous := append([]APMDependency{}, manifest.Dependencies.APM...)
 	entriesByName := make(map[string]CatalogEntry, len(skills))
 	for _, entry := range skills {
@@ -321,16 +338,16 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 	if err != nil {
 		return err
 	}
-	if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
+	if err := releaseLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
 		return err
 	}
 	if added {
-		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, rollback); err != nil {
+		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 			return err
 		}
 	}
 	if hasRemovedDependencies(previous, dependencies) {
-		return runAPMPruneWithPiLocked(ctx, held, opts.Runner, opts.Project.Root, policy)
+		return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
 	}
 	return nil
 }

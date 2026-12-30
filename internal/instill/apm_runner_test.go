@@ -152,7 +152,7 @@ func TestRunAPMInstallOmitsLegacySkillPaths(t *testing.T) {
 	err := RunAPMInstall(runner, root)
 
 	requireNoError(t, err)
-	requireEqual(t, []string{"apm install --root " + root}, calls)
+	requireEqual(t, []string{"apm install --no-frozen --root " + root}, calls)
 }
 
 func TestRunAPMPruneRunsFromProjectRootWithoutRootOption(t *testing.T) {

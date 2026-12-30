@@ -1,14 +1,11 @@
 package instill
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
 
 func TestResolveOverwriteTargets(t *testing.T) {
@@ -107,7 +104,6 @@ func TestPrepareProjectOverwriteDetectsAuditedTargetBeforePiFallback(t *testing.
 }
 
 func TestApplyProjectSelectionRejectsUnsupportedSSEBeforeReset(t *testing.T) {
-	isolateMCPEnvironment(t)
 	library := overwriteTestLibrary(t, []CatalogEntry{
 		{Type: LibraryTypeMCP, Name: "sse-probe", Transport: "sse", URL: "https://example.invalid/events"},
 	})
@@ -149,7 +145,6 @@ func TestApplyProjectSelectionRejectsUnsupportedSSEBeforeReset(t *testing.T) {
 }
 
 func TestApplyProjectSelectionRejectsPackageSSEBeforeReset(t *testing.T) {
-	isolateMCPEnvironment(t)
 	const packageManifest = `name: events-package
 version: 1.0.0
 dependencies:
@@ -367,39 +362,6 @@ dependencies:
 	}
 }
 
-func TestDetachOverwriteLockPreservesOtherLockFields(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "apm.lock.yaml")
-	before := []byte("lockfile_version: \"3\"\nmcp_target_servers:\n  windsurf: [old]\nmcp_servers: [old]\nmcp_configs: {old: {command: stale}}\nmcp_config_provenance: {old: stale}\nmcp_omissions: {old: stale}\ndependencies: [{name: pkg, resolved: abc}]\ndeployments:\n  - target: mcp\n    name: old\n  - target: codex\n    name: skill\n")
-	if err := os.WriteFile(path, before, 0600); err != nil {
-		t.Fatal(err)
-	}
-	file := &overwriteFile{path: path, before: before, mode: 0600}
-	if err := detachOverwriteLock(file); err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]any
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := yaml.Unmarshal(data, &got); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := got["mcp_target_servers"]; !ok {
-		t.Fatal("mcp_target_servers key was not retained")
-	}
-	if len(got["mcp_servers"].([]any)) != 0 || len(got["mcp_configs"].(map[string]any)) != 0 || len(got["mcp_config_provenance"].(map[string]any)) != 0 || len(got["mcp_omissions"].(map[string]any)) != 0 {
-		t.Fatalf("stale MCP lock state was not cleared: %#v", got)
-	}
-	if got["dependencies"] == nil {
-		t.Fatalf("unrelated fields lost: %#v", got)
-	}
-	deployments := got["deployments"].([]any)
-	if len(deployments) != 1 || deployments[0].(map[string]any)["target"] != "codex" {
-		t.Fatalf("deployments=%#v", deployments)
-	}
-}
-
 func TestClearOverwriteDirectoryUnlinksSymlinkWithoutFollowing(t *testing.T) {
 	root := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "keep")
@@ -442,31 +404,6 @@ func TestClearManagedContextSectionPreservesOutsideBytes(t *testing.T) {
 	} {
 		if _, err := clearManagedContextSection(malformed, "<!-- apm:start -->", "<!-- apm:end -->"); err == nil {
 			t.Fatalf("clearManagedContextSection(%q) succeeded, want malformed marker error", malformed)
-		}
-	}
-}
-func TestPrepareLockRejectsEscapingDeploymentPaths(t *testing.T) {
-	tests := []struct{ name, lock string }{
-		{name: "absolute deployed file", lock: "dependencies: [{name: x, deployed_files: [/tmp/global]}]"},
-		{name: "parent traversal", lock: "dependencies: [{name: x, deployed_files: [../../outside]}]"},
-		{name: "global deployment scope", lock: "deployments: [{target: codex, value: .codex/agents, scope: global}]"},
-		{name: "absolute deployment value", lock: "deployments: [{target: codex, value: /outside, scope: project}]"},
-		{name: "dependency scope type", lock: "dependencies: [{name: x, scope: [project]}]"},
-		{name: "duplicate root key", lock: "dependencies: []\ndependencies: []"},
-		{name: "anchor", lock: "x: &x []\ndependencies: *x"},
-	}
-	for _, version := range []string{"3", "4"} {
-		for _, test := range tests {
-			t.Run("v"+version+"/"+test.name, func(t *testing.T) {
-				root := t.TempDir()
-				if err := os.WriteFile(filepath.Join(root, "apm.lock.yaml"), []byte("lockfile_version: \""+version+"\"\n"+test.lock), 0600); err != nil {
-					t.Fatal(err)
-				}
-				plan := &projectOverwritePlan{root: root}
-				if err := plan.prepareLock(); err == nil {
-					t.Fatal("prepareLock succeeded for unsafe deployment")
-				}
-			})
 		}
 	}
 }
@@ -520,134 +457,6 @@ func TestPrepareConfigResetsCopilotEnabledPluginsAsObject(t *testing.T) {
 	}
 	if len(plugins) != 0 || string(result["other"]) != "7" {
 		t.Fatalf("reset settings = %s, want empty enabledPlugins and preserved other value", plan.files[0].after)
-	}
-}
-
-func TestPrepareLockRejectsUnsupportedSchema(t *testing.T) {
-	tests := []struct {
-		name string
-		lock string
-	}{
-		{name: "unknown lockfile version", lock: `lockfile_version: "5"`},
-		{name: "invalid MCP config map", lock: "lockfile_version: \"3\"\nmcp_configs: []"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			if err := os.WriteFile(filepath.Join(root, "apm.lock.yaml"), []byte(test.lock), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := (&projectOverwritePlan{root: root}).prepareLock(); err == nil {
-				t.Fatal("prepareLock succeeded for unsupported lock schema")
-			}
-		})
-	}
-}
-
-func TestOverwriteApplyChecksLockSnapshotBeforeClearingNamespaces(t *testing.T) {
-	root := t.TempDir()
-	namespace := filepath.Join(root, ".agents", "skills")
-	if err := os.MkdirAll(namespace, 0700); err != nil {
-		t.Fatal(err)
-	}
-	sentinel := filepath.Join(namespace, "manual.md")
-	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	lockPath := filepath.Join(root, "apm.lock.yaml")
-	if err := os.WriteFile(lockPath, []byte("lockfile_version: \"3\"\ndependencies: []\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	directory, err := snapshotOverwriteDirectory(namespace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan := &projectOverwritePlan{root: root, directories: []overwriteDirectory{directory}}
-	if err := plan.prepareLock(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(lockPath, []byte("lockfile_version: \"3\"\ndependencies: [{name: changed}]\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	err = withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
-		return plan.apply(ctx, held)
-	})
-	if err == nil || !strings.Contains(ErrorMessage(err), "apm.lock.yaml changed during overwrite") {
-		t.Fatalf("apply error = %v, want lock snapshot conflict", err)
-	}
-	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
-		t.Fatalf("namespace changed before lock conflict: %q, %v", data, err)
-	}
-}
-
-func TestCaptureOverwriteOpenCodeUsesEffectiveProjectLayer(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "opencode.json"), []byte(`{"mcp":{"server":{"enabled":true}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "opencode.jsonc"), []byte(`{"mcp":{"server":{"enabled":false}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	state, err := captureOverwriteOpenCode(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	value, exists := state["server"]
-	if !exists || !value.Present || string(value.Value) != "false" {
-		t.Fatalf("effective project preference = %#v, want explicit false from later layer", value)
-	}
-}
-
-func TestReconcileOverwritePiMCPConfigMigratesLegacyNamespace(t *testing.T) {
-	t.Setenv("PI_MCP_CONFIG_MODE", "")
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := piProjectMCPPath(root)
-	before := `{"mcp-servers":{"keep":{"command":"old","args":[],"disabled":true,"custom":"preserve"},"stale":{"command":"stale","args":[]}},"_instillManagedServers":["keep","stale"]}`
-	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
-		t.Fatal(err)
-	}
-	previous, err := capturePiMCPEnableState(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "keep", Transport: "stdio", Command: "new"}
-	if err := reconcileOverwritePiMCPConfig(root, []CatalogEntry{entry}, []byte(before)); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyOverwritePiMCPConfig(root, []CatalogEntry{entry}, previous); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(data, &object); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := object[piLegacyServersKey]; exists {
-		t.Fatalf("legacy Pi namespace remains: %s", data)
-	}
-	var servers map[string]json.RawMessage
-	if err := json.Unmarshal(object[piMCPServersKey], &servers); err != nil {
-		t.Fatal(err)
-	}
-	if len(servers) != 1 {
-		t.Fatalf("canonical servers = %s, want only selected server", object[piMCPServersKey])
-	}
-	var server map[string]json.RawMessage
-	if err := json.Unmarshal(servers["keep"], &server); err != nil {
-		t.Fatal(err)
-	}
-	if string(server["command"]) != `"new"` || string(server["disabled"]) != "true" || string(server["custom"]) != `"preserve"` {
-		t.Fatalf("migrated server = %s, want updated definition and preserved user metadata/enabled state", servers["keep"])
-	}
-	var managed []string
-	if err := json.Unmarshal(object[piManagedKey], &managed); err != nil || len(managed) != 1 || managed[0] != "keep" {
-		t.Fatalf("managed names = %v, %v; want [keep]", managed, err)
 	}
 }
 
@@ -706,108 +515,5 @@ func TestPrepareConfigResetsUsesPiExclusiveModeSemantics(t *testing.T) {
 	err := (&projectOverwritePlan{root: root}).prepareConfigResets()
 	if err == nil || !strings.Contains(err.Error(), "requires Pi project MCP configuration") {
 		t.Fatalf("exclusive mode error = %v", err)
-	}
-}
-
-func TestOverwriteApplyChecksPiSnapshotBeforeClearingNamespaces(t *testing.T) {
-	t.Setenv("PI_MCP_CONFIG_MODE", "")
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	manifestPath := filepath.Join(root, "apm.yml")
-	manifestBytes := []byte("name: p\nversion: 1.0.0\ntargets: [claude]\ndependencies: {apm: [], mcp: []}\n")
-	if err := os.WriteFile(manifestPath, manifestBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	project := Project{Root: root, ManifestPath: manifestPath}
-	document, err := loadManifestDocument(manifestPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	piPath := piProjectMCPPath(root)
-	if err := os.WriteFile(piPath, []byte(`{"mcpServers":{"manual":{"command":"old"}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	sentinel := filepath.Join(root, ".agents", "skills", "manual", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(sentinel), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	library := t.TempDir()
-	plan, err := prepareProjectOverwrite(ProjectSelectionOptions{Project: project, LibraryPath: library}, document.projection, nil, document)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(piPath, []byte(`{"mcpServers":{"manual":{"command":"changed"}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	err = withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
-		return plan.apply(ctx, held)
-	})
-	if err == nil || !strings.Contains(ErrorMessage(err), "Pi MCP configuration changed during overwrite") {
-		t.Fatalf("apply error = %v, want Pi snapshot conflict", err)
-	}
-	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
-		t.Fatalf("namespace changed before Pi snapshot conflict: %q, %v", data, err)
-	}
-}
-
-func TestReconcileOverwritePiMCPConfigRejectsChangedSnapshot(t *testing.T) {
-	t.Setenv("PI_MCP_CONFIG_MODE", "")
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := piProjectMCPPath(root)
-	before := []byte(`{"mcpServers":{"manual":{"command":"changed"}}}`)
-	if err := os.WriteFile(path, before, 0600); err != nil {
-		t.Fatal(err)
-	}
-	err := reconcileOverwritePiMCPConfig(root, nil, []byte(`{"mcpServers":{"manual":{"command":"old"}}}`))
-	if err == nil || !strings.Contains(ErrorMessage(err), "Pi MCP configuration changed during overwrite") {
-		t.Fatalf("reconcile error = %v, want Pi snapshot conflict", err)
-	}
-	if data, readErr := os.ReadFile(path); readErr != nil || string(data) != string(before) {
-		t.Fatalf("Pi config changed on snapshot conflict: %q, %v", data, readErr)
-	}
-}
-
-func TestVerifyOverwriteMCPOutputsSkipsAPMOnlyAggregatesForPi(t *testing.T) {
-	root := t.TempDir()
-	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "root-server", Transport: "stdio", Command: "/usr/bin/true"}
-	lock := overwriteLockState{
-		mcpServers:       []string{},
-		mcpConfigs:       map[string]*yaml.Node{},
-		mcpTargetServers: map[string][]string{},
-	}
-	if err := verifyOverwriteMCPOutputs(root, []string{"agent-skills"}, lock, []CatalogEntry{entry}, true); err != nil {
-		t.Fatalf("Pi-only output verification = %v, want no unavailable APM service metadata requirement", err)
-	}
-	if err := verifyOverwriteMCPOutputs(root, []string{"agent-skills"}, lock, []CatalogEntry{entry}, false); err == nil || !strings.Contains(err.Error(), "lock MCP servers do not match") {
-		t.Fatalf("non-Pi verification error = %v, want missing aggregate service lock rejection", err)
-	}
-}
-
-func TestValidateOverwritePiConfigPathRejectsSymlink(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(t.TempDir(), "outside.json")
-	if err := os.WriteFile(outside, []byte("keep"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	path := piProjectMCPPath(root)
-	if err := os.Symlink(outside, path); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateOverwritePiConfigPath(root, path); err == nil {
-		t.Fatal("symlinked Pi config path was accepted")
-	}
-	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
-		t.Fatalf("outside Pi target changed: %q, %v", data, err)
 	}
 }

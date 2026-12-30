@@ -910,7 +910,7 @@ func TestApplySkillSelectionWritesDiffAndReconciles(t *testing.T) {
 	), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
 	})
 }
@@ -964,7 +964,7 @@ func TestApplySkillSelectionWritesAPMManifestAndRunsAPMPruneOnRemoval(t *testing
 	), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
 	})
 }

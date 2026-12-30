@@ -6,21 +6,19 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
 type SyncOptions struct {
-	Project         Project
-	LibraryPath     string
-	Runner          CommandRunner
-	Stdout          io.Writer
-	manifestMetrics *manifestIOMetrics
+	Project     Project
+	LibraryPath string
+	Runner      CommandRunner
+	Stdout      io.Writer
+	Frozen      bool
 }
 
 type StatusOptions struct {
@@ -30,184 +28,157 @@ type StatusOptions struct {
 	Stdout      io.Writer
 }
 
+// SyncProject refreshes a project from its manifest without mutating it.
+// A clean-slate pre-flight runs before any APM command beyond the version
+// probe, then the sequence is install, prune, compile. Sync never writes
+// apm.yml, reconciles catalogs, or touches runtime overlays.
 func SyncProject(opts SyncOptions) error {
 	if err := EnsureAPM(opts.Runner); err != nil {
 		return err
 	}
-	return withMCPMutationLocks(context.Background(), opts.LibraryPath, opts.Project.Root, func(ctx context.Context, held *heldLocks, mcpCatalog []CatalogEntry) error {
-		return syncProjectLocked(ctx, held, opts, mcpCatalog)
+	return withRootLocks(context.Background(), []string{opts.LibraryPath, opts.Project.Root}, func(ctx context.Context, held *heldLocks) error {
+		return syncProjectLocked(ctx, held, opts)
 	})
 }
 
-func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions, mcpCatalog []CatalogEntry) error {
+func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) error {
 	if err := held.requireContext(ctx, opts.LibraryPath); err != nil {
 		return err
 	}
 	if err := held.requireContext(ctx, opts.Project.Root); err != nil {
 		return err
 	}
-	document, err := loadManifestDocumentObserved(opts.Project.ManifestPath, opts.manifestMetrics)
+	manifest, err := ReadAPMManifest(opts.Project.ManifestPath)
 	if err != nil {
 		return err
 	}
-	manifest := document.projection
-	targets, err := prepareAPMProjectTargets(opts.Project.Root, document)
-	if err != nil {
+	if err := syncPreflight(opts, manifest); err != nil {
 		return err
 	}
-	if err := document.setTargets(DetectHarnessTargets(opts.Project.Root), true); err != nil {
+
+	installArgs := []string{"install", "--no-frozen", "--root", opts.Project.Root}
+	if opts.Frozen {
+		installArgs[1] = "--frozen"
+	}
+	if err := runSyncInstallLocked(ctx, held, opts.Runner, opts.Project.Root, installArgs...); err != nil {
 		return err
 	}
-	skillCatalog, pluginCatalog, err := loadTypedPackageCatalogs(opts.LibraryPath)
-	if err != nil {
-		return err
-	}
-	originalAPMDependencies := manifest.Dependencies.APM
-	apmDependencies, apmDependenciesChanged := reconcileAPMDependencies(originalAPMDependencies, opts.LibraryPath, skillCatalog, pluginCatalog)
-	var apmRelocations map[string]string
-	if apmDependenciesChanged {
-		manifest.Dependencies.APM = apmDependencies
-		apmRelocations = apmDependencyRelocations(originalAPMDependencies, opts.LibraryPath, skillCatalog, pluginCatalog)
-	}
-	catalogDependencies := make([]APMDependency, 0, len(skillCatalog)+len(pluginCatalog))
-	for _, entry := range skillCatalog {
-		catalogDependencies = append(catalogDependencies, skillDependencyFromCatalog(opts.LibraryPath, entry))
-	}
-	for _, entry := range pluginCatalog {
-		catalogDependencies = append(catalogDependencies, pluginDependencyFromCatalog(opts.LibraryPath, entry))
-	}
-	ownership := ownershipForDependencies(catalogDependencies, []string{
-		filepath.Join(opts.LibraryPath, "skills"),
-		filepath.Join(opts.LibraryPath, "plugins"),
-	})
-	if err := document.mutateAPM(manifest.Dependencies.APM, ownership, apmRelocations); err != nil {
-		return err
-	}
-	dependencies, changed := reconcileMCPDependencies(manifest.Dependencies.MCP, mcpCatalog)
-	if changed {
-		manifest.Dependencies.MCP = dependencies
-	}
-	if err := document.mutateMCP(dependencies, catalogEntryNamesSet(mcpCatalog)); err != nil {
-		return err
-	}
-	if err := document.repairIdentity(opts.Project.Root, false); err != nil {
-		return err
-	}
-	if err := document.write(); err != nil {
-		return err
-	}
-	if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
-		return err
-	}
-	policy := newMCPInstallPolicy(mcpCatalog, dependencies, true)
-	policy.Targets = targets
-	if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, nil); err != nil {
+	if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
 	}
 	if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
 	}
-	var openCodeSources []openCodePluginSource
-	if openCodeTargetEnabled(opts.Project.Root, targets) {
-		openCodeSources = apmPackageDirs(opts.Project.Root, document.rawAPMDependencies(), "opencode")
+	if opts.Stdout != nil {
+		if err := writeLine(opts.Stdout, "ok: synced"); err != nil {
+			return err
+		}
 	}
-	openCodePlugins, err := reconcileOpenCodePlugins(opts.Project.Root, openCodeSources)
-	if err != nil {
-		return err
-	}
-
-	instructions, err := countProjectContent(filepath.Join(opts.Project.Root, ".apm", "instructions"), "*.instructions.md")
-	if err != nil {
-		return err
-	}
-	prompts, err := countProjectContent(filepath.Join(opts.Project.Root, ".apm", "prompts"), "*.prompt.md")
-	if err != nil {
-		return err
-	}
-	return writeLine(opts.Stdout, fmt.Sprintf(
-		"ok: synced %d skills, %d plugins, %d mcp servers, %d instructions, %d prompts, %d opencode plugins",
-		len(ownedDependencyNames(manifest.Dependencies.APM, opts.LibraryPath, LibraryTypeSkill, skillCatalog)),
-		len(ownedDependencyNames(manifest.Dependencies.APM, opts.LibraryPath, LibraryTypePlugin, pluginCatalog)),
-		len(manifest.Dependencies.MCP),
-		instructions,
-		prompts,
-		openCodePlugins,
-	))
+	return nil
 }
 
-func reconcileMCPDependencies(current []MCPDependency, catalog []CatalogEntry) ([]MCPDependency, bool) {
-	byName := make(map[string]CatalogEntry, len(catalog))
-	for _, entry := range catalog {
-		byName[entry.Name] = entry
+// runSyncInstallLocked runs a sync install under the held project lock,
+// honoring the --frozen/--no-frozen choice instead of the plain install.
+func runSyncInstallLocked(ctx context.Context, held *heldLocks, runner CommandRunner, root string, args ...string) error {
+	if err := held.requireContext(ctx, root); err != nil {
+		return err
 	}
-	next := append([]MCPDependency{}, current...)
-	changed := false
-	for i, dependency := range next {
-		entry, ok := byName[dependency.Name]
-		if !ok {
-			continue
-		}
-		reconciled := mcpDependencyFromCatalog(entry)
-		if reflect.DeepEqual(dependency, reconciled) {
-			continue
-		}
-		next[i] = reconciled
-		changed = true
+	if runner == nil {
+		runner = defaultCommandRunner
 	}
-	return next, changed
+	if err := runCommand(runner, "apm", args...); err != nil {
+		return wrapCommandError("apm", err)
+	}
+	return nil
 }
 
-func reconcileAPMDependencies(current []APMDependency, libraryPath string, skillCatalog []CatalogEntry, pluginCatalog []CatalogEntry) ([]APMDependency, bool) {
-	skillsRoot := filepath.Clean(filepath.Join(libraryPath, "skills"))
-	pluginsRoot := filepath.Clean(filepath.Join(libraryPath, "plugins"))
-	next := make([]APMDependency, 0, len(current))
-	canonicalPaths := make(map[string]struct{})
-	changed := false
-
-	for _, dependency := range current {
-		if dependency.Git != nil {
-			next = append(next, dependency)
+func syncPreflight(opts SyncOptions, manifest APMManifest) error {
+	for _, dependency := range manifest.Dependencies.APM {
+		if dependency.Git != nil || dependency.Local == "" {
 			continue
 		}
-
-		original := dependency
-		entry, matched := matchCatalogEntryForLocalDependency(libraryPath, LibraryTypeSkill, dependency.Local, skillCatalog)
-		if matched {
-			dependency = skillDependencyFromCatalog(libraryPath, entry)
-		} else {
-			entry, matched = matchCatalogEntryForLocalDependency(libraryPath, LibraryTypePlugin, dependency.Local, pluginCatalog)
-			if matched {
-				dependency = pluginDependencyFromCatalog(libraryPath, entry)
-			}
+		if pathHasSegment(dependency.Local, "marketplaces") {
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: clean-slate pre-flight: local dependency %s references a retired marketplaces path", dependency.Local))
 		}
-		if matched {
-			canonicalPath := filepath.Clean(dependency.Local)
-			if _, duplicate := canonicalPaths[canonicalPath]; duplicate {
-				changed = true
-				continue
-			}
-			canonicalPaths[canonicalPath] = struct{}{}
-			if dependency.Local != original.Local {
-				changed = true
-			}
-			next = append(next, dependency)
+	}
+	pluginCatalog, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypePlugin)
+	if err != nil {
+		return err
+	}
+	// Structural catalog problems (bad header, unparsable row) reject the
+	// sync before any APM command beyond the version probe.
+	if _, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypeMCP); err != nil {
+		return err
+	}
+	if _, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypeSkill); err != nil {
+		return err
+	}
+	if _, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypeInstruction); err != nil {
+		return err
+	}
+	for _, entry := range pluginCatalog {
+		if pathHasSegment(entry.Path, "marketplaces") {
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: clean-slate pre-flight: plugin catalog entry %s references a retired marketplaces path", entry.Name))
+		}
+	}
+	for _, dependency := range manifest.Dependencies.APM {
+		if dependency.Git != nil || dependency.Local == "" {
 			continue
 		}
-
-		libraryOwned := isInOrUnderDir(skillsRoot, dependency.Local) || isInOrUnderDir(pluginsRoot, dependency.Local)
-		if libraryOwned {
-			if _, err := os.Stat(dependency.Local); os.IsNotExist(err) {
-				changed = true
-				continue
-			}
+		resolved := expandPathLeadingHome(dependency.Local)
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(opts.Project.Root, resolved)
 		}
-		next = append(next, dependency)
+		if _, err := os.Stat(resolved); err != nil {
+			if os.IsNotExist(err) {
+				return NewExitError(ExitGeneral, fmt.Sprintf("error: clean-slate pre-flight: local dependency %s does not exist", dependency.Local))
+			}
+			return NewExitError(ExitFilesystem, fmt.Sprintf("error: clean-slate pre-flight: cannot inspect local dependency %s: %v", dependency.Local, err))
+		}
 	}
+	if projectHasPi(opts.Project.Root) {
+		if err := rejectLegacyPiOnlyTargets(opts.Project.ManifestPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	if !changed {
-		return current, false
+func pathHasSegment(path, segment string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		if part == segment {
+			return true
+		}
 	}
-	return next, true
+	return false
+}
+
+func rejectLegacyPiOnlyTargets(manifestPath string) error {
+	data, err := os.ReadFile(manifestPath) //nolint:gosec // Manifest path is resolved inside the selected project.
+	if err != nil {
+		return nil
+	}
+	var document struct {
+		XInstill struct {
+			Targets []string `yaml:"targets"`
+		} `yaml:"x-instill"`
+	}
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return nil
+	}
+	hasPi, hasOMP := false, false
+	for _, target := range document.XInstill.Targets {
+		switch target {
+		case "pi":
+			hasPi = true
+		case "omp":
+			hasOMP = true
+		}
+	}
+	if hasPi && !hasOMP {
+		return NewExitError(ExitGeneral, "error: clean-slate pre-flight: legacy Pi-only targets require omp; add omp to x-instill.targets")
+	}
+	return nil
 }
 
 func apmDependencyRelocations(current []APMDependency, libraryPath string, skillCatalog []CatalogEntry, pluginCatalog []CatalogEntry) map[string]string {
@@ -251,14 +222,7 @@ func ProjectStatus(opts StatusOptions) error {
 	if err != nil {
 		return err
 	}
-	lock, err := readAPMLock(filepath.Join(opts.Project.Root, "apm.lock.yaml"))
-	if err != nil {
-		return err
-	}
 	if err := reportSkillStatus(opts.Stdout, opts.LibraryPath, manifest.Dependencies.APM, skillCatalog, pluginCatalog); err != nil {
-		return err
-	}
-	if err := reportSkillContentDrift(opts.Stdout, opts.LibraryPath, lock.Dependencies, skillCatalog); err != nil {
 		return err
 	}
 	if err := reportPluginStatus(opts.Stdout, opts.LibraryPath, manifest.Dependencies.APM, pluginCatalog); err != nil {
@@ -280,47 +244,6 @@ func ProjectStatus(opts StatusOptions) error {
 		return err
 	}
 	return nil
-}
-func countProjectContent(dir string, pattern string) (int, error) {
-	matches, err := filepath.Glob(filepath.Join(dir, pattern))
-	if err != nil {
-		return 0, NewExitError(ExitFilesystem, "error: cannot inspect project content: "+err.Error())
-	}
-	return len(matches), nil
-}
-
-type apmLock struct {
-	Dependencies []apmLockDependency `yaml:"dependencies"`
-}
-
-// apmLockDependency mirrors APM's lockfile fields used for package identity,
-// deployed-file validation, and skill content drift.
-type apmLockDependency struct {
-	Name               string            `yaml:"name"`
-	PackageType        string            `yaml:"package_type"`
-	Source             string            `yaml:"source"`
-	LocalPath          string            `yaml:"local_path"`
-	RepoURL            string            `yaml:"repo_url"`
-	Host               string            `yaml:"host"`
-	Port               int               `yaml:"port"`
-	VirtualPath        string            `yaml:"virtual_path"`
-	IsVirtual          bool              `yaml:"is_virtual"`
-	DeployedFileHashes map[string]string `yaml:"deployed_file_hashes"`
-}
-
-func readAPMLock(path string) (apmLock, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // Lock path is resolved inside the selected project.
-	if err != nil {
-		if os.IsNotExist(err) {
-			return apmLock{}, nil
-		}
-		return apmLock{}, NewExitError(ExitFilesystem, "error: cannot read lockfile: "+err.Error())
-	}
-	var lock apmLock
-	if err := yaml.Unmarshal(data, &lock); err != nil {
-		return apmLock{}, nil
-	}
-	return lock, nil
 }
 
 func fileSHA256(path string) (string, error) {
@@ -386,120 +309,6 @@ func reportSkillStatus(stdout io.Writer, libraryPath string, dependencies []APMD
 		}
 	}
 	return nil
-}
-
-// reportSkillContentDrift compares each locked local claude_skill dependency
-// against the library files it was hashed from, reporting a mismatch line
-// when the library has drifted since the last apm install.
-func reportSkillContentDrift(stdout io.Writer, libraryPath string, dependencies []apmLockDependency, catalog []CatalogEntry) error {
-	skillsRoot := filepath.Join(libraryPath, "skills")
-	catalogByPath := make(map[string]string, len(catalog))
-	for _, entry := range catalog {
-		if entry.Source == "git" {
-			continue
-		}
-		catalogByPath[filepath.Clean(skillDependencyPath(libraryPath, entry))] = entry.Name
-	}
-	for _, dependency := range dependencies {
-		if dependency.PackageType != "claude_skill" || dependency.Source != "local" || dependency.LocalPath == "" {
-			continue
-		}
-		cleanPath := filepath.Clean(expandPathLeadingHome(dependency.LocalPath))
-		name, ok := catalogByPath[cleanPath]
-		if !ok {
-			if !isUnderDir(skillsRoot, dependency.LocalPath) {
-				continue
-			}
-			name = skillDependencyName(libraryPath, dependency.LocalPath)
-		}
-		drifted, err := skillLockDependencyDrifted(dependency)
-		if err != nil {
-			return err
-		}
-		if !drifted {
-			continue
-		}
-		if err := writeLine(stdout, "hash mismatch: skill "+name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// skillLockDependencyDrifted reports whether the library files backing dep
-// no longer match the hashes recorded at install time, covering modified,
-// deleted, and newly added supporting files.
-func skillLockDependencyDrifted(dep apmLockDependency) (bool, error) {
-	if _, err := os.Stat(dep.LocalPath); err != nil {
-		if os.IsNotExist(err) {
-			// Removed-from-library is already reported by reportSkillStatus.
-			return false, nil
-		}
-		return false, NewExitError(ExitFilesystem, "error: cannot inspect skill directory: "+err.Error())
-	}
-
-	base := dep.Name
-	if base == "" {
-		base = filepath.Base(dep.LocalPath)
-	}
-	agentsPrefix := ".agents/skills/" + base + "/"
-	claudePrefix := ".claude/skills/" + base + "/"
-	expected := make(map[string]string, len(dep.DeployedFileHashes))
-	for key, hash := range dep.DeployedFileHashes {
-		var rel string
-		switch {
-		case strings.HasPrefix(key, agentsPrefix):
-			rel = strings.TrimPrefix(key, agentsPrefix)
-		case strings.HasPrefix(key, claudePrefix):
-			rel = strings.TrimPrefix(key, claudePrefix)
-		default:
-			continue
-		}
-		if _, exists := expected[rel]; exists {
-			continue
-		}
-		expected[rel] = strings.TrimPrefix(hash, "sha256:")
-	}
-	if len(expected) == 0 {
-		return false, nil
-	}
-
-	for rel, want := range expected {
-		got, err := fileSHA256(filepath.Join(dep.LocalPath, filepath.FromSlash(rel)))
-		if err != nil {
-			return false, err
-		}
-		if got != want {
-			return true, nil
-		}
-	}
-
-	drifted := false
-	walkErr := filepath.WalkDir(dep.LocalPath, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		rel, err := filepath.Rel(dep.LocalPath, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if _, ok := expected[rel]; !ok {
-			drifted = true
-			return fs.SkipAll
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return false, NewExitError(ExitFilesystem, "error: cannot inspect skill directory: "+walkErr.Error())
-	}
-	return drifted, nil
 }
 
 func reportPluginStatus(stdout io.Writer, libraryPath string, dependencies []APMDependency, catalog []CatalogEntry) error {

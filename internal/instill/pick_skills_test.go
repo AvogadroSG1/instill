@@ -112,7 +112,7 @@ func TestPickAddsSkillPathAndRunsAPMInstall(t *testing.T) {
 	requireEqual(t, localDependencies(filepath.Join(library, "skills", "docker")), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
@@ -144,7 +144,7 @@ func TestPickAddsPluginPathAndRunsAPMInstall(t *testing.T) {
 	requireEqual(t, localDependencies(filepath.Join(library, "plugins", "shortcuts-playground", "claude")), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
@@ -268,7 +268,7 @@ func TestPickAddsMCPBlockAndRunsAPMInstall(t *testing.T) {
 	}}, manifest.Dependencies.MCP)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
@@ -357,7 +357,7 @@ func TestPickCopiesInstructionAndRunsAPMInstall(t *testing.T) {
 	requireContains(t, got, "# instruction python-rules")
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
@@ -459,7 +459,7 @@ func TestPickMixedAddAndRemoveRunsInstallThenPrune(t *testing.T) {
 	requireEqual(t, localDependencies(filepath.Join(library, "skills", "golang")), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
 	})
 }
@@ -771,7 +771,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		}
 		assertCommands(t, calls, []string{
 			"apm --version",
-			"apm install --root " + root,
+			"apm install --no-frozen --root " + root,
 		})
 	})
 
@@ -796,7 +796,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		requireEqual(t, original, readFile(t, manifestPath))
 		assertCommands(t, calls, []string{
 			"apm --version",
-			"apm install --root " + root,
+			"apm install --no-frozen --root " + root,
 		})
 	})
 
@@ -932,39 +932,6 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		info, statErr := os.Stat(manifestPath)
 		requireNoError(t, statErr)
 		requireEqual(t, os.FileMode(0o600), info.Mode().Perm())
-	})
-
-	t.Run("post-install MCP reconciliation error keeps published manifest", func(t *testing.T) {
-		isolateMCPEnvironment(t)
-		root := t.TempDir()
-		manifestPath := filepath.Join(root, "apm.yml")
-		original := "name: post-install\nversion: 0.1.0\ntargets: [opencode]\ndependencies:\n  apm: []\n  mcp: []\n"
-		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
-		project := Project{Root: root, ManifestPath: manifestPath}
-		runner := func(name string, args ...string) ([]byte, error) {
-			if len(args) == 1 && args[0] == "--version" {
-				return []byte("apm 1.0.2\n"), nil
-			}
-			if len(args) > 0 && args[0] == "install" {
-				// Write invalid OpenCode JSON during successful install so post-install MCP reconciliation fails.
-				requireNoError(t, os.WriteFile(filepath.Join(root, "opencode.json"), []byte("{invalid json"), 0o644))
-				return []byte("ok\n"), nil
-			}
-			return []byte("ok\n"), nil
-		}
-		err := Pick(PickOptions{
-			Project:     project,
-			LibraryPath: library,
-			Type:        LibraryTypePlugin,
-			Add:         []string{"legacy-hooks"},
-			Runner:      runner,
-			Stdout:      ioDiscard(),
-		})
-		if err == nil {
-			t.Fatal("Pick() error = nil, want post-install MCP error")
-		}
-		requireNotContains(t, ErrorMessage(err), "restored apm.yml")
-		requireContains(t, readFile(t, manifestPath), "legacy-hooks")
 	})
 
 	t.Run("removal-only failure retains removal and does not restore", func(t *testing.T) {

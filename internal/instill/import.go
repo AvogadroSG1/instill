@@ -146,17 +146,6 @@ type mcpServer struct {
 	Headers   map[string]string `json:"headers"`
 }
 
-func claudeConfigPath() (string, error) {
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-		return filepath.Join(dir, ".claude.json"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", NewExitError(ExitEnvironment, "error: cannot resolve home directory: "+err.Error())
-	}
-	return filepath.Join(home, ".claude.json"), nil
-}
-
 func catalogEntryFromMCPServer(name string, server mcpServer, redactEnv bool) CatalogEntry {
 	entry := CatalogEntry{
 		Type:    LibraryTypeMCP,
