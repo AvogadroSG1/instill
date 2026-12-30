@@ -69,7 +69,7 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 	plan := &projectOverwritePlan{root: root}
 	declaredTargets := manifest.Targets
 	if len(declaredTargets) > 0 {
-		declaredTargets = normalizeAPMProjectTargets(root, declaredTargets)
+		declaredTargets = overwriteAPMTargets(declaredTargets)
 	}
 	targets, err := resolveOverwriteTargets(root, declaredTargets)
 	if err != nil {
@@ -318,6 +318,20 @@ func readOverwritePluginMCPObject(pkgRoot, path string) (map[string]json.RawMess
 		return nil, filesystemError("error: cannot read selected package file: "+path, err)
 	}
 	return mcpJSONObject(path, data, "root")
+}
+
+// overwriteAPMTargets maps APM targets that overwrite resets through the
+// shared .agents/skills namespace onto agent-skills.
+func overwriteAPMTargets(targets []string) []string {
+	mapped := make([]string, 0, len(targets))
+	for _, target := range normalizeStringSlice(targets) {
+		if target == "pi" || target == "omp" {
+			mapped = append(mapped, "agent-skills")
+			continue
+		}
+		mapped = append(mapped, target)
+	}
+	return normalizeStringSlice(mapped)
 }
 
 func resolveOverwriteTargets(root string, declared []string) ([]string, error) {

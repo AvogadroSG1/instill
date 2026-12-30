@@ -504,15 +504,16 @@ YAML
   [[ "$(cat apm.yml)" == *"antigravity"* ]]
 }
 
-@test "init rejects explicit pi target without writing a manifest" {
+@test "init accepts explicit pi target" {
   make_skill docker
   make_project
   scan_library
 
   run "$INSTILL_BIN" init --targets pi --skills docker
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"pi MCP support is activated by the .pi directory"* ]]
-  [ ! -f apm.yml ]
+  [ "$status" -eq 0 ]
+  [[ "$(cat apm.yml)" == *"targets:"* ]]
+  [[ "$(cat apm.yml)" == *"pi"* ]]
+  [[ "$(cat apm.yml)" != *"x-instill"* ]]
 }
 
 # ──────────────────────────────────────────────────────────────────────────────

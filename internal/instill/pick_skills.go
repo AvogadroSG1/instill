@@ -81,6 +81,9 @@ func normalizeDependencyTargets(values []string) ([]string, error) {
 		if target == "" {
 			return nil, NewExitError(ExitGeneral, "error: --dep-targets requires at least one non-empty target name")
 		}
+		if target == "omp" {
+			target = "agent-skills"
+		}
 		if _, ok := seen[target]; ok {
 			continue
 		}

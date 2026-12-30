@@ -51,10 +51,8 @@ func InitProject(opts InitProjectOptions) error {
 		manifest.Targets = normalizeStringSlice(selected)
 		targetsSelected = true
 	}
-	if err := rejectPiTargets(manifest.Targets); err != nil {
-		return err
-	}
-	manifest.Targets = normalizeAPMProjectTargets(root, manifest.Targets)
+	// Targets are kept effective here; initProjectLocked projects them
+	// into targets: and x-instill when writing the manifest.
 
 	skillNames := normalizeSkills(opts.Skills)
 	if len(opts.Skills) == 0 && opts.SelectSkills != nil {
@@ -151,7 +149,11 @@ func initProjectLocked(
 	if err := document.mutateMCP(manifest.Dependencies.MCP, mcpNames); err != nil {
 		return err
 	}
-	if err := document.setTargets(manifest.Targets, false); err != nil {
+	projection := projectTargets(manifest.Targets)
+	if err := document.setTargets(projection.apm, false); err != nil {
+		return err
+	}
+	if err := document.setXInstillTargets(projection.instill); err != nil {
 		return err
 	}
 	if err := document.repairIdentity(project.Root, opts.Force); err != nil {

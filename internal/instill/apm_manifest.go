@@ -57,11 +57,16 @@ type GitDependency struct {
 	Extra      map[string]any `yaml:",inline"`
 }
 
+type XInstillManifest struct {
+	Targets []string `yaml:"targets,omitempty"`
+}
+
 type APMManifest struct {
-	Name         string          `yaml:"name,omitempty"`
-	Version      string          `yaml:"version,omitempty"`
-	Targets      []string        `yaml:"targets,omitempty"`
-	Dependencies APMDependencies `yaml:"dependencies"`
+	Name         string            `yaml:"name,omitempty"`
+	Version      string            `yaml:"version,omitempty"`
+	Targets      []string          `yaml:"targets"`
+	Dependencies APMDependencies   `yaml:"dependencies"`
+	XInstill     *XInstillManifest `yaml:"x-instill,omitempty"`
 }
 
 func ReadAPMManifest(path string) (APMManifest, error) {

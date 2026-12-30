@@ -11,11 +11,12 @@ import (
 
 // DefaultAvailableTargets lists the agent targets offered by instill.
 var DefaultAvailableTargets = []string{
+	"omp",
+	"pi",
+	"claude",
 	"codex",
 	"opencode",
-	"hermes",
-	"claude",
-	"antigravity",
+	"copilot",
 }
 
 // TargetPickerOptions configures the interactive target agent picker.

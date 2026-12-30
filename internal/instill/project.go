@@ -29,22 +29,23 @@ var harnessDetection = []struct {
 	{".gemini", "gemini"},
 	{".hermes", "hermes"},
 	{".kiro", "kiro"},
+	{".omp", "omp"},
 	{".opencode", "opencode"},
+	{".pi", "pi"},
 	{".windsurf", "windsurf"},
 }
 
 // DetectHarnessTargets scans root for harness directories and returns the
-// corresponding APM target names. Returns nil when no harnesses are detected.
+// corresponding APM target names. Detection is strictly by in-project
+// directories; environment variables are never consulted. Returns an empty
+// slice when no harnesses are detected.
 func DetectHarnessTargets(root string) []string {
-	var targets []string
+	targets := []string{}
 	for _, h := range harnessDetection {
 		info, err := os.Stat(filepath.Join(root, h.dir))
 		if err == nil && info.IsDir() {
 			targets = append(targets, h.target)
 		}
-	}
-	if len(targets) == 0 && projectHasPi(root) {
-		return []string{"agent-skills"}
 	}
 	sort.Strings(targets)
 	return targets

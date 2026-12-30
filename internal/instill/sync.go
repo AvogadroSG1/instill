@@ -60,13 +60,21 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 	if opts.Frozen {
 		installArgs[1] = "--frozen"
 	}
+	ompOnly := ompActive(manifest) && onlyAgentSkillsBacking(manifest.Targets)
+	if ompOnly && len(manifest.Dependencies.MCP) > 0 {
+		installArgs = []string{installArgs[0], installArgs[1], "--only=apm", "--root", opts.Project.Root}
+	}
 	if err := runSyncInstallLocked(ctx, held, opts.Runner, opts.Project.Root, installArgs...); err != nil {
 		return err
 	}
 	if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
 	}
-	if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
+	if ompOnly {
+		if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root, "pi"); err != nil {
+			return err
+		}
+	} else if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
 	}
 	if opts.Stdout != nil {
@@ -75,6 +83,21 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 		}
 	}
 	return nil
+}
+
+func ompActive(manifest APMManifest) bool {
+	return manifest.XInstill != nil && containsString(manifest.XInstill.Targets, "omp")
+}
+
+// onlyAgentSkillsBacking reports whether the top-level targets carry no
+// APM target beyond the agent-skills backing synthesized for omp.
+func onlyAgentSkillsBacking(targets []string) bool {
+	for _, target := range normalizeStringSlice(targets) {
+		if target != "agent-skills" {
+			return false
+		}
+	}
+	return true
 }
 
 // runSyncInstallLocked runs a sync install under the held project lock,

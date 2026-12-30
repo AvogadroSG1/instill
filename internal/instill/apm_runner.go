@@ -67,14 +67,18 @@ func RunAPMCompile(runner CommandRunner, root string) error {
 	})
 }
 
-func runAPMCompileLocked(ctx context.Context, held *heldLocks, runner CommandRunner, root string) error {
+func runAPMCompileLocked(ctx context.Context, held *heldLocks, runner CommandRunner, root string, target ...string) error {
 	if err := held.requireContext(ctx, root); err != nil {
 		return err
 	}
 	if runner == nil {
 		runner = defaultCommandRunner
 	}
-	if err := runCommand(runner, "apm", "compile", "--root", root); err != nil {
+	args := []string{"compile", "--root", root}
+	if len(target) > 0 && target[0] != "" {
+		args = append(args, "--target", target[0])
+	}
+	if err := runCommand(runner, "apm", args...); err != nil {
 		return wrapCommandError("apm", err)
 	}
 	return nil
