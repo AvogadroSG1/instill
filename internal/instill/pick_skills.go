@@ -17,6 +17,8 @@ type PickOptions struct {
 	Remove            []string
 	Type              LibraryType
 	DependencyTargets []string
+	Targets           []string
+	TargetsSet        bool
 	Runner            CommandRunner
 	Stdout            io.Writer
 	manifestMetrics   *manifestIOMetrics
@@ -130,9 +132,23 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 	if err != nil {
 		return err
 	}
+	creating := !document.existed
+	if creating {
+		if len(normalizeSkills(opts.Add)) == 0 {
+			return NewExitError(ExitGeneral, "error: pick --remove requires an existing manifest; run 'instill init' first")
+		}
+		targets, err := ResolveProjectTargets(opts.Project.Root, opts.Targets, opts.TargetsSet)
+		if err != nil {
+			return err
+		}
+		if err := seedImplicitManifestTargets(document, opts.Project.Root, targets); err != nil {
+			return err
+		}
+	}
 	if _, err := prepareAPMProjectTargets(opts.Project.Root, document); err != nil {
 		return err
 	}
+	snapshot := captureFirstPickSnapshot(opts.Project.Root)
 	if opts.Type == LibraryTypeInstruction {
 		if err := applyContentPick(opts.Project.Root, opts.LibraryPath, entriesByName, opts.Add, opts.Remove, opts.Type); err != nil {
 			return err
@@ -152,6 +168,9 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 		}
 		if added {
 			if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
+				if creating {
+					return rollbackFirstPick(ctx, held, snapshot, err)
+				}
 				return err
 			}
 		}
@@ -228,6 +247,9 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 	}
 	if added {
 		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
+			if creating {
+				return rollbackFirstPick(ctx, held, snapshot, err)
+			}
 			return err
 		}
 	}
@@ -235,6 +257,159 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 		return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
 	}
 	return nil
+}
+
+// seedImplicitManifestTargets gives a not-yet-written manifest the bare
+// identity and resolved targets a first pick needs. repairIdentity and
+// prepareAPMProjectTargets fill in the rest before publication.
+func seedImplicitManifestTargets(document *manifestDocument, root string, targets []string) error {
+	if err := document.setTargets(targets, false); err != nil {
+		return err
+	}
+	if err := document.setXInstillTargets(projectTargets(targets).instill); err != nil {
+		return err
+	}
+	return document.repairIdentity(root, false)
+}
+
+type firstPickSnapshot struct {
+	root    string
+	exists  map[string]bool
+	dirs    []string
+	restore map[string]firstPickFileRestore
+}
+
+type firstPickFileRestore struct {
+	data []byte
+	mode os.FileMode
+}
+
+func captureFirstPickSnapshot(root string) firstPickSnapshot {
+	snapshot := firstPickSnapshot{root: root, exists: make(map[string]bool), restore: make(map[string]firstPickFileRestore)}
+	paths := []string{"apm.yml", "apm.lock.yaml", "apm_modules", ".apm/instructions", ".apm/prompts"}
+	snapshot.captureContentFiles(root)
+	for _, target := range overwriteAllTargets {
+		paths = append(paths, overwritePrimitiveDirectories[target]...)
+	}
+	paths = append(paths, overwriteLegacySkills...)
+	seen := make(map[string]bool)
+	for _, rel := range paths {
+		for p := rel; p != "." && p != ""; p = filepath.Dir(p) {
+			if !seen[p] {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	for _, rel := range paths {
+		info, err := os.Lstat(filepath.Join(root, rel))
+		if err == nil {
+			snapshot.exists[rel] = true
+		}
+		if info == nil || !info.IsDir() {
+			snapshot.dirs = append(snapshot.dirs, rel)
+		}
+	}
+	return snapshot
+}
+
+// captureContentFiles records pre-existing regular files under
+// .apm/instructions and .apm/prompts so a first-pick rollback can restore
+// overwritten content and remove only files the pick created. Directory
+// existence is recorded by the ordinary path scan in captureFirstPickSnapshot.
+func (snapshot *firstPickSnapshot) captureContentFiles(root string) {
+	for _, dir := range []string{".apm/instructions", ".apm/prompts"} {
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			rel := filepath.Join(dir, entry.Name())
+			path := filepath.Join(root, rel)
+			info, err := os.Lstat(path)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				continue
+			}
+			data, err := os.ReadFile(path) //nolint:gosec // Snapshot path is under the selected project root.
+			if err != nil {
+				continue
+			}
+			snapshot.exists[rel] = true
+			snapshot.restore[rel] = firstPickFileRestore{data: data, mode: info.Mode().Perm()}
+		}
+	}
+}
+
+// rollbackFirstPick removes only paths that did not exist before the first
+// pick. Pre-existing files and directories are never touched; leftovers
+// are reported alongside the original install error.
+func rollbackFirstPick(ctx context.Context, held *heldLocks, snapshot firstPickSnapshot, installErr error) error {
+	if held == nil {
+		return installErr
+	}
+	if err := held.requireContext(ctx, snapshot.root); err != nil {
+		return installErr
+	}
+	var leftovers []string
+	for _, rel := range []string{"apm.yml", "apm.lock.yaml"} {
+		if snapshot.exists[rel] {
+			continue
+		}
+		path := filepath.Join(snapshot.root, rel)
+		if _, err := os.Lstat(path); err != nil {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			leftovers = append(leftovers, rel)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(snapshot.root, "apm_modules")); err == nil && !snapshot.exists["apm_modules"] {
+		if err := os.RemoveAll(filepath.Join(snapshot.root, "apm_modules")); err != nil {
+			leftovers = append(leftovers, "apm_modules")
+		}
+	}
+	// Content files first: restore pre-existing ones and remove files the
+	// pick created, so the empty parent dirs below can be removed.
+	for _, dir := range []string{".apm/instructions", ".apm/prompts"} {
+		entries, err := os.ReadDir(filepath.Join(snapshot.root, dir))
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			rel := filepath.Join(dir, entry.Name())
+			path := filepath.Join(snapshot.root, rel)
+			if saved, ok := snapshot.restore[rel]; ok {
+				if err := writeFileAtomic(path, saved.data, saved.mode); err != nil {
+					leftovers = append(leftovers, rel)
+				}
+				continue
+			}
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				leftovers = append(leftovers, rel)
+			}
+		}
+	}
+	dirs := append([]string{}, snapshot.dirs...)
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+	for _, rel := range dirs {
+		if snapshot.exists[rel] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(snapshot.root, rel)); err != nil && !os.IsNotExist(err) {
+			leftovers = append(leftovers, rel)
+		}
+	}
+	if len(leftovers) > 0 {
+		sort.Strings(leftovers)
+		return newExitErrorWithCause(ExitCode(installErr), ErrorMessage(installErr)+"\nerror: first-pick rollback left behind: "+strings.Join(leftovers, ", "), installErr)
+	}
+	return installErr
 }
 
 // releaseLibraryLock drops the library root lock once the manifest has been

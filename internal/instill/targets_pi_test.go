@@ -21,9 +21,10 @@ func TestTargetsAcceptExplicitPi(t *testing.T) {
 	for _, callback := range []bool{false, true} {
 		root := t.TempDir()
 		library := t.TempDir()
-		opts := InitProjectOptions{Root: root, LibraryPath: library, Targets: []string{"pi"}, Runner: func(string, ...string) ([]byte, error) { return []byte("1.0.2"), nil }}
+		opts := InitProjectOptions{Root: root, LibraryPath: library, Targets: []string{"pi"}, TargetsSet: true, Runner: func(string, ...string) ([]byte, error) { return []byte("1.0.2"), nil }}
 		if callback {
 			opts.Targets = nil
+			opts.TargetsSet = false
 			opts.SelectTargets = func([]string) ([]string, error) { return []string{"pi"}, nil }
 		}
 		requireNoError(t, InitProject(opts))
@@ -35,7 +36,7 @@ func TestTargetsAcceptExplicitPi(t *testing.T) {
 		}
 	}
 	root := t.TempDir()
-	requireNoError(t, InitProject(InitProjectOptions{Root: root, LibraryPath: t.TempDir(), Targets: []string{"pi"}, Runner: func(string, ...string) ([]byte, error) { return []byte("1.0.2"), nil }}))
+	requireNoError(t, InitProject(InitProjectOptions{Root: root, LibraryPath: t.TempDir(), Targets: []string{"pi"}, TargetsSet: true, Runner: func(string, ...string) ([]byte, error) { return []byte("1.0.2"), nil }}))
 	requireNoError(t, SetProjectTargets(SetTargetsOptions{Project: Project{Root: root, ManifestPath: ProjectAPMPath(root)}, Targets: []string{"pi"}}))
 	targets, err := GetProjectTargets(Project{Root: root, ManifestPath: ProjectAPMPath(root)})
 	requireNoError(t, err)

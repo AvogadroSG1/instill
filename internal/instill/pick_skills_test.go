@@ -361,6 +361,47 @@ func TestPickCopiesInstructionAndRunsAPMInstall(t *testing.T) {
 	})
 }
 
+func TestPickInstructionFirstPickInstallFailureRollsBackContent(t *testing.T) {
+	t.Parallel()
+
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		instructions: []CatalogEntry{{
+			Type:    LibraryTypeInstruction,
+			Name:    "python-rules",
+			Path:    "python-rules/INSTRUCTION.md",
+			ApplyTo: "**/*.py",
+		}},
+	})
+	root := t.TempDir()
+	project := Project{Root: root, ManifestPath: filepath.Join(root, "apm.yml")}
+	// Pre-existing instruction content must survive the rollback.
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".apm", "instructions"), 0o750))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".apm", "instructions", "keep.instructions.md"), []byte("keep me\n"), 0o644))
+
+	err := Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Type:        LibraryTypeInstruction,
+		Add:         []string{"python-rules"},
+		Targets:     []string{"claude"},
+		TargetsSet:  true,
+		Runner: func(name string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "install" {
+				return []byte("install exploded\n"), errors.New("exit status 1")
+			}
+			return []byte("apm 1.0.2\n"), nil
+		},
+		Stdout: &bytes.Buffer{},
+	})
+	if err == nil {
+		t.Fatal("Pick() error = nil, want install failure")
+	}
+	requireContains(t, ErrorMessage(err), "install exploded")
+	assertPathMissing(t, filepath.Join(root, "apm.yml"))
+	assertPathMissing(t, filepath.Join(root, ".apm", "instructions", "python-rules.instructions.md"))
+	requireEqual(t, "keep me\n", readFile(t, filepath.Join(root, ".apm", "instructions", "keep.instructions.md")))
+}
+
 func TestPickRejectsPromptAdd(t *testing.T) {
 	t.Parallel()
 
@@ -810,6 +851,8 @@ func TestPickInstallManifestRollback(t *testing.T) {
 			LibraryPath: library,
 			Type:        LibraryTypePlugin,
 			Add:         []string{"legacy-hooks"},
+			Targets:     []string{"codex"},
+			TargetsSet:  true,
 			Runner:      newFailingInstallRunner(&calls, nil),
 			Stdout:      ioDiscard(),
 		})

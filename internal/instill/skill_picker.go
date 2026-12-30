@@ -30,6 +30,8 @@ type PickTUIOptions struct {
 	LibraryPath string
 	InitialType LibraryType
 	Overwrite   bool
+	Targets     []string
+	TargetsSet  bool
 	Stdin       *os.File
 	Stdout      io.Writer
 	Stderr      io.Writer
@@ -46,34 +48,6 @@ type PickSkillsTUIOptions struct {
 	Stderr       io.Writer
 	IsTTY        func(*os.File) bool
 	SelectSkills func(available []string, selected []string, stdin *os.File, output io.Writer) ([]string, bool, error)
-}
-
-// SelectInitialSkillsTUI gathers an init selection without mutating a project.
-func SelectInitialSkillsTUI(opts PickSkillsTUIOptions) (InitialSkillSelectionPlan, bool, error) {
-	isTTY := opts.IsTTY
-	if isTTY == nil {
-		isTTY = IsTerminal
-	}
-	if opts.Stdin == nil || !isTTY(opts.Stdin) {
-		return InitialSkillSelectionPlan{}, false, NewExitError(ExitEnvironment, "error: pick TUI requires a terminal")
-	}
-	available, err := ListLibrarySkills(opts.LibraryPath, opts.Stderr)
-	if err != nil {
-		return InitialSkillSelectionPlan{}, false, err
-	}
-	selectSkills := opts.SelectSkills
-	if selectSkills == nil {
-		selectSkills = runSkillPickerProgram
-	}
-	output := opts.Stderr
-	if output == nil {
-		output = io.Discard
-	}
-	selected, confirmed, err := selectSkills(available, nil, opts.Stdin, output)
-	if err != nil {
-		return InitialSkillSelectionPlan{}, false, NewExitError(ExitGeneral, "error: pick TUI failed: "+err.Error())
-	}
-	return InitialSkillSelectionPlan{Skills: normalizeStringSlice(selected)}, confirmed, nil
 }
 
 // RunPickTUI lets a user choose project library entries interactively.
@@ -102,7 +76,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 	if !opts.Overwrite {
 		originalStates = normalizePickTypeStates(states)
 	}
-	states, typ, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Stdin, output)
+	states, typ, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Project.Root, opts.Stdin, output)
 	if err != nil {
 		return NewExitError(ExitGeneral, "error: pick TUI failed: "+err.Error())
 	}
@@ -127,6 +101,8 @@ func RunPickTUI(opts PickTUIOptions) error {
 			Project:     opts.Project,
 			LibraryPath: opts.LibraryPath,
 			Selection:   selection,
+			Targets:     opts.Targets,
+			TargetsSet:  opts.TargetsSet,
 			Runner:      opts.Runner,
 			Stdout:      opts.Stdout,
 		})
@@ -145,12 +121,38 @@ func RunPickTUI(opts PickTUIOptions) error {
 	if len(add) == 0 && len(remove) == 0 {
 		return nil
 	}
+	if _, statErr := os.Stat(opts.Project.ManifestPath); os.IsNotExist(statErr) && !opts.TargetsSet && len(opts.Targets) == 0 {
+		detected := DetectHarnessTargets(opts.Project.Root)
+		defaults, err := DefaultTargets()
+		if err != nil {
+			return err
+		}
+		if len(normalizeStringSlice(append(append([]string{}, detected...), defaults...))) == 0 {
+			selectedTargets, confirmed, err := RunTargetPickerTUI(TargetPickerOptions{
+				Available: DefaultAvailableTargets,
+				Selected:  detected,
+				Stdin:     opts.Stdin,
+				Stdout:    opts.Stdout,
+				Stderr:    opts.Stderr,
+			})
+			if err != nil {
+				return err
+			}
+			if !confirmed {
+				return nil
+			}
+			opts.Targets = selectedTargets
+			opts.TargetsSet = true
+		}
+	}
 	return Pick(PickOptions{
 		Project:     opts.Project,
 		LibraryPath: opts.LibraryPath,
 		Add:         add,
 		Remove:      remove,
 		Type:        typ,
+		Targets:     opts.Targets,
+		TargetsSet:  opts.TargetsSet,
 		Runner:      opts.Runner,
 		Stdout:      opts.Stdout,
 	})
@@ -210,6 +212,7 @@ type pickTypeState struct {
 }
 
 type pickPickerModel struct {
+	root       string
 	types      []pickTypeState
 	typeCursor int
 	active     bool
@@ -237,9 +240,9 @@ func runSkillPickerProgram(available []string, selected []string, stdin *os.File
 	return model.selectedSkills(), true, nil
 }
 
-func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, stdin *os.File, output io.Writer) ([]pickTypeState, LibraryType, bool, error) {
+func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, root string, stdin *os.File, output io.Writer) ([]pickTypeState, LibraryType, bool, error) {
 	program := tea.NewProgram(
-		newPickPickerModel(states, initialType, overwrite),
+		newPickPickerModel(states, initialType, overwrite, root),
 		tea.WithInput(stdin),
 		tea.WithOutput(output),
 	)
@@ -259,7 +262,11 @@ func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overw
 func loadPickTypeStates(project Project, libraryPath string) ([]pickTypeState, error) {
 	manifest, err := ReadAPMManifest(project.ManifestPath)
 	if err != nil {
-		return nil, err
+		if _, statErr := os.Stat(project.ManifestPath); statErr != nil && os.IsNotExist(statErr) {
+			manifest = APMManifest{}
+		} else {
+			return nil, err
+		}
 	}
 
 	skills, plugins, err := loadTypedPackageCatalogs(libraryPath)
@@ -330,7 +337,7 @@ func currentProjectSkills(project Project, libraryPath string) ([]string, error)
 	return ownedDependencyNames(manifest.Dependencies.APM, libraryPath, LibraryTypeSkill, entries), nil
 }
 
-func newPickPickerModel(states []pickTypeState, initialType LibraryType, overwrite bool) pickPickerModel {
+func newPickPickerModel(states []pickTypeState, initialType LibraryType, overwrite bool, root string) pickPickerModel {
 	normalized := normalizePickTypeStates(states)
 	if overwrite {
 		for i := range normalized {
@@ -339,6 +346,7 @@ func newPickPickerModel(states []pickTypeState, initialType LibraryType, overwri
 	}
 	cursor := pickTypeIndex(normalized, initialType)
 	model := pickPickerModel{
+		root:       root,
 		types:      normalized,
 		typeCursor: cursor,
 		overwrite:  overwrite,
@@ -445,6 +453,9 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m pickPickerModel) View() string {
 	var builder strings.Builder
+	if m.root != "" {
+		builder.WriteString("Project: " + m.root + "\n")
+	}
 	if m.overwrite {
 		builder.WriteString("WARNING: overwrite replaces the complete project selection. Package/MCP declarations and project Skill/Plugin/MCP/agent/command/rule/hook content not represented by the selection will be removed.\n")
 	}

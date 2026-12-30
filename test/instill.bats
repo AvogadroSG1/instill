@@ -48,8 +48,7 @@ setup() {
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
-
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [ ! -e .claude/skill-manifest.json ]
@@ -57,6 +56,10 @@ setup() {
   [[ "$(cat apm.yml)" == *"name: project"* ]]
   [[ "$(cat apm.yml)" == *"version: 0.1.0"* ]]
   [[ "$(cat apm.yml)" == *"dependencies:"* ]]
+  [[ "$(cat apm.yml)" == *"apm: []"* ]]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
   [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/skills/docker"* ]]
 }
 
@@ -66,7 +69,10 @@ setup() {
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" pick --type instruction python-rules
@@ -85,7 +91,10 @@ setup() {
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude,codex
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -100,11 +109,9 @@ setup() {
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --force --skills ""
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"error: pick TUI requires a terminal"* ]]
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
 
-  printf 'dependencies: {}\n' > apm.yml
   run "$INSTILL_BIN" pick --type mcp local-db
 
   [ "$status" -eq 0 ]
@@ -229,11 +236,15 @@ YAML
   make_project
   scan_library
 
-  # Init with one skill
-  run "$INSTILL_BIN" init --skills docker
+  # Init writes a bare manifest; pick adds the first skill.
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [[ "$(cat apm.yml)" == *"name: project"* ]]
+  [[ "$(cat apm.yml)" == *"apm: []"* ]]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
   [[ "$(cat apm.yml)" == *"docker"* ]]
 
   # Pick additional skill
@@ -283,12 +294,16 @@ YAML
   make_project
   scan_library
 
-  # Init with one skill via non-interactive flag
-  run "$INSTILL_BIN" init --skills docker
+  # Init writes a bare manifest; pick adds the first skill.
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [[ "$(cat apm.yml)" == *"name: project"* ]]
-  [[ "$(cat apm.yml)" == *"version: 0.1.0"* ]]
+  [[ "$(cat apm.yml)" == *'version: "0.1.0"'* ]]
+  [[ "$(cat apm.yml)" == *"apm: []"* ]]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
   [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/skills/docker"* ]]
 
   # Pick one MCP server
@@ -314,7 +329,7 @@ YAML
   [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/skills/docker"* ]]
   [[ "$(cat apm.yml)" == *"name: local-db"* ]]
   [[ "$(cat apm.yml)" == *"name: project"* ]]
-  [[ "$(cat apm.yml)" == *"version: 0.1.0"* ]]
+  [[ "$(cat apm.yml)" == *'version: "0.1.0"'* ]]
 }
 @test "import directory copies typed content and rebuilds all catalogs" {
   make_project
@@ -362,7 +377,10 @@ YAML
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -383,7 +401,10 @@ YAML
 
   install_fake_apm_claude_only
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -401,9 +422,12 @@ YAML
 
   mkdir -p .claude .agents
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" pick --type skill golang-testing
   [ "$status" -eq 0 ]
@@ -431,7 +455,7 @@ YAML
 
   mkdir -p .claude .codex
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
 
@@ -475,7 +499,10 @@ YAML
   mkdir -p .claude .codex
   install_fake_apm_strict
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -492,7 +519,7 @@ YAML
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets codex,opencode,hermes,claude,antigravity --skills docker
+  run "$INSTILL_BIN" init --targets codex,opencode,hermes,claude,antigravity
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
 
@@ -509,7 +536,7 @@ YAML
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets pi --skills docker
+  run "$INSTILL_BIN" init --targets pi
   [ "$status" -eq 0 ]
   [[ "$(cat apm.yml)" == *"targets:"* ]]
   [[ "$(cat apm.yml)" == *"pi"* ]]
@@ -525,7 +552,7 @@ YAML
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets claude --skills docker
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" targets codex opencode hermes
@@ -548,7 +575,7 @@ YAML
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets opencode --skills docker
+  run "$INSTILL_BIN" init --targets opencode
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [[ "$(cat apm.yml)" == *"opencode"* ]]

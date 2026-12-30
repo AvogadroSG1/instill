@@ -25,6 +25,7 @@ type ConfigResolverOptions struct {
 
 type configFile struct {
 	LibraryPath string `json:"library_path"`
+	LibraryPath    string   `json:"library_path"`
 }
 
 // ResolveLibraryPath resolves and validates the configured skill library path.
@@ -180,4 +181,26 @@ func IsTerminal(file *os.File) bool {
 		return false
 	}
 	return term.IsTerminal(int(file.Fd()))
+}
+
+// DefaultTargets reads default_targets from the global config, read-only.
+// A missing config or missing field yields no targets. Malformed JSON is
+// an error so a typo is not silently ignored.
+func DefaultTargets() ([]string, error) {
+	path, err := userConfigPath()
+	if err != nil {
+		return nil, NewExitError(ExitEnvironment, fmt.Sprintf("error: cannot resolve config path: %v", err))
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // Config path is resolved from the user's home directory by userConfigPath.
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, NewExitError(ExitEnvironment, fmt.Sprintf("error: cannot read config: %v", err))
+	}
+	var config configFile
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, NewExitError(ExitEnvironment, fmt.Sprintf("error: malformed config: %v", err))
+	}
+	return normalizeStringSlice(config.DefaultTargets), nil
 }

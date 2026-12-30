@@ -58,7 +58,8 @@ type Project struct {
 	AgentsSymlinkDir string // .agents/skills — OpenAI Codex
 }
 
-// FindProject walks up from start until it finds a project manifest.
+// FindProject reports the project rooted at start only. Discovery is
+// cwd-only: parent directories are never consulted.
 func FindProject(start string) (Project, bool, error) {
 	return findProject(start, ProjectAPMPath)
 }
@@ -69,23 +70,16 @@ func findProject(start string, manifestPathForRoot func(string) string) (Project
 		return Project{}, false, NewExitError(ExitGeneral, "error: cannot resolve project path: "+err.Error())
 	}
 
-	for {
-		manifestPath := manifestPathForRoot(root)
-		if _, err := os.Stat(manifestPath); err == nil {
-			return Project{
-				Root:             root,
-				ManifestPath:     manifestPath,
-				SymlinkDir:       filepath.Join(root, claudeDirName, skillsDirName),
-				AgentsSymlinkDir: filepath.Join(root, agentsDirName, skillsDirName),
-			}, true, nil
-		} else if err != nil && !os.IsNotExist(err) {
-			return Project{}, false, NewExitError(ExitFilesystem, "error: cannot read manifest: "+err.Error())
-		}
-
-		next := filepath.Dir(root)
-		if next == root {
-			return Project{}, false, nil
-		}
-		root = next
+	manifestPath := manifestPathForRoot(root)
+	if _, err := os.Stat(manifestPath); err == nil {
+		return Project{
+			Root:             root,
+			ManifestPath:     manifestPath,
+			SymlinkDir:       filepath.Join(root, claudeDirName, skillsDirName),
+			AgentsSymlinkDir: filepath.Join(root, agentsDirName, skillsDirName),
+		}, true, nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return Project{}, false, NewExitError(ExitFilesystem, "error: cannot read manifest: "+err.Error())
 	}
+	return Project{}, false, nil
 }

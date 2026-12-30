@@ -208,7 +208,6 @@ func TestHelperProcessesPreserveCatalogAndProjectFinalStates(t *testing.T) {
 		requireNoError(t, err)
 		requireEqual(t, []string{"golang-testing"}, catalogEntryNames(entries))
 	})
-
 	t.Run("init", func(t *testing.T) {
 		library := createCatalogLibrary(t, catalogLibrarySeed{
 			skills: []CatalogEntry{{Type: LibraryTypeSkill, Name: "one", Path: "one/SKILL.md"}},
@@ -217,7 +216,8 @@ func TestHelperProcessesPreserveCatalogAndProjectFinalStates(t *testing.T) {
 		runMutationProcesses(t, startMutationProcess(t, "init", projectRoot, library, "one"))
 		manifest, err := ReadAPMManifest(ProjectAPMPath(projectRoot))
 		requireNoError(t, err)
-		requireEqual(t, localDependencies(filepath.Join(library, "skills", "one")), manifest.Dependencies.APM)
+		requireEqual(t, []string{"one"}, manifest.Targets)
+		requireEqual(t, 0, len(manifest.Dependencies.APM))
 	})
 
 }
@@ -427,15 +427,15 @@ func TestMutationHelperProcess(t *testing.T) {
 	case "hooks":
 		err = AddHooks(project, nil)
 	case "init":
-		err = InitProject(InitProjectOptions{Root: projectRoot, LibraryPath: library, Skills: []string{name}, Runner: renderingAPMRunner(projectRoot)})
+		err = InitProject(InitProjectOptions{Root: projectRoot, LibraryPath: library, Targets: []string{name}, TargetsSet: true, Runner: renderingAPMRunner(projectRoot)})
 	case "init-tui":
 		err = InitProject(InitProjectOptions{
 			Root:        projectRoot,
 			LibraryPath: library,
 			Runner:      renderingAPMRunner(projectRoot),
-			SelectSkills: func() (InitialSkillSelectionPlan, bool, error) {
+			SelectTargets: func(detected []string) ([]string, error) {
 				emitMutationTestEvent("selection")
-				return InitialSkillSelectionPlan{Skills: []string{name}}, true, nil
+				return []string{name}, nil
 			},
 		})
 	case "update-skill":
@@ -756,12 +756,12 @@ func TestInitSelectionCompletesBeforeRootLocks(t *testing.T) {
 		Root:        projectRoot,
 		LibraryPath: library,
 		Runner:      successfulAPMRunner,
-		SelectSkills: func() (InitialSkillSelectionPlan, bool, error) {
+		SelectTargets: func(detected []string) ([]string, error) {
 			err := withRootLocks(context.Background(), []string{library, projectRoot}, func(context.Context, *heldLocks) error {
 				selectionAcquiredLocks = true
 				return nil
 			})
-			return InitialSkillSelectionPlan{Skills: []string{"one"}}, true, err
+			return []string{"one"}, err
 		},
 	})
 	requireNoError(t, err)

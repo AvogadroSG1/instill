@@ -47,7 +47,7 @@ func TestPickPickerOrdinaryModeDoesNotApplyOnAKey(t *testing.T) {
 
 	model := newPickPickerModel([]pickTypeState{
 		{typ: LibraryTypeSkill, available: []string{"skill-a", "skill-b"}, selected: []string{"skill-a"}},
-	}, LibraryTypeSkill, false)
+	}, LibraryTypeSkill, false, "")
 	model.active = true
 	model.items = model.itemModel()
 
@@ -66,7 +66,7 @@ func TestPickPickerTopLevelShowsLibraryTypesWithCounts(t *testing.T) {
 		{typ: LibraryTypePlugin, available: []string{"shortcuts-playground/claude"}, selected: []string{}},
 		{typ: LibraryTypeMCP, available: []string{"filesystem", "github", "slack"}, selected: []string{"github", "slack"}},
 		{typ: LibraryTypeInstruction, available: []string{"architecture"}, selected: []string{}},
-	}, LibraryTypeSkill, false)
+	}, LibraryTypeSkill, false, "")
 
 	view := model.View()
 	want := []string{
@@ -82,6 +82,22 @@ func TestPickPickerTopLevelShowsLibraryTypesWithCounts(t *testing.T) {
 	}
 }
 
+func TestPickPickerViewShowsProjectRootInBothStages(t *testing.T) {
+	t.Parallel()
+
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"docker"}},
+	}, LibraryTypeSkill, false, "/tmp/instill-project")
+	if view := model.View(); !strings.Contains(view, "Project: /tmp/instill-project") {
+		t.Fatalf("type-menu view = %q, want project root", view)
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(pickPickerModel)
+	if view := model.View(); !strings.Contains(view, "Project: /tmp/instill-project") {
+		t.Fatalf("active view = %q, want project root", view)
+	}
+}
+
 func TestPickPickerInitialTypeStartsOnMCP(t *testing.T) {
 	t.Parallel()
 
@@ -89,7 +105,7 @@ func TestPickPickerInitialTypeStartsOnMCP(t *testing.T) {
 		{typ: LibraryTypeSkill, available: []string{"docker"}},
 		{typ: LibraryTypeMCP, available: []string{"github"}},
 		{typ: LibraryTypeInstruction, available: []string{"architecture"}},
-	}, LibraryTypeMCP, false)
+	}, LibraryTypeMCP, false, "")
 
 	view := model.View()
 	if !strings.Contains(view, "▶ MCP Servers (1 available, 0 installed)") {
@@ -107,7 +123,7 @@ func TestPickPickerOverwriteStartsWithVisibleSelectionAndWarns(t *testing.T) {
 		{typ: LibraryTypeInstruction, available: []string{"instruction-a"}},
 		{typ: LibraryTypePrompt, available: []string{"prompt-a"}},
 	}
-	model := newPickPickerModel(states, LibraryTypeSkill, true)
+	model := newPickPickerModel(states, LibraryTypeSkill, true, "")
 
 	for _, state := range model.types {
 		if !slices.Equal(state.selected, state.available) {
@@ -130,7 +146,7 @@ func TestPickPickerOverwriteRetainsSelectionsAcrossTypesAndAppliesAll(t *testing
 		{typ: LibraryTypeMCP, available: []string{"server-a"}},
 		{typ: LibraryTypeInstruction, available: []string{"instruction-a"}},
 		{typ: LibraryTypePrompt, available: []string{"prompt-a"}},
-	}, LibraryTypeSkill, true)
+	}, LibraryTypeSkill, true, "")
 	update := func(key tea.KeyMsg) {
 		t.Helper()
 		updated, _ := model.Update(key)
@@ -178,7 +194,7 @@ func TestPickPickerOverwriteCancelDoesNotConfirmEditedSelection(t *testing.T) {
 	model := newPickPickerModel([]pickTypeState{
 		{typ: LibraryTypeSkill, available: []string{"skill-a"}},
 		{typ: LibraryTypePlugin, available: []string{"plugin-a"}},
-	}, LibraryTypeSkill, true)
+	}, LibraryTypeSkill, true, "")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(pickPickerModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
@@ -198,7 +214,7 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 		{typ: LibraryTypeSkill, available: []string{"skill-a"}},
 		{typ: LibraryTypePlugin, available: []string{"plugin-a"}},
 	}
-	model := newPickPickerModel(states, LibraryTypeSkill, true)
+	model := newPickPickerModel(states, LibraryTypeSkill, true, "")
 	update := func(key tea.KeyMsg) {
 		t.Helper()
 		updated, _ := model.Update(key)
@@ -220,7 +236,7 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 		t.Fatalf("after second Escape cancelled=%v confirmed=%v, want cancel only", model.cancelled, model.confirmed)
 	}
 
-	model = newPickPickerModel(states, LibraryTypeSkill, true)
+	model = newPickPickerModel(states, LibraryTypeSkill, true, "")
 	update = func(key tea.KeyMsg) {
 		t.Helper()
 		updated, _ := model.Update(key)
@@ -232,7 +248,7 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 		t.Fatalf("checklist a confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
 	}
 
-	model = newPickPickerModel(states, LibraryTypeSkill, true)
+	model = newPickPickerModel(states, LibraryTypeSkill, true, "")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
 	model = updated.(pickPickerModel)
 	if !model.confirmed || model.cancelled {

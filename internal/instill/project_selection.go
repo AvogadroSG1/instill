@@ -25,6 +25,8 @@ type ProjectSelectionOptions struct {
 	Project     Project
 	LibraryPath string
 	Selection   ProjectSelection
+	Targets     []string
+	TargetsSet  bool
 	Runner      CommandRunner
 	Stdout      io.Writer
 }

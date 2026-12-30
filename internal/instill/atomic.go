@@ -36,6 +36,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 func writeNewFileAtomic(path string, data []byte, perm os.FileMode) error {
+	emitMutationTestEvent("first-write:" + path)
 	dir := filepath.Dir(path)
 	var file *os.File
 	var err error

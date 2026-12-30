@@ -735,6 +735,9 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 		nextContent = append(nextContent, node)
 		d.dirty = true
 	}
+	if len(nextContent) > 0 {
+		sequence.Style = 0
+	}
 	sequence.Content = nextContent
 	return nil
 }
@@ -1340,6 +1343,8 @@ func (d *manifestDocument) replaceAPM(desired []APMDependency, relocations map[s
 
 	if len(nextContent) == 0 && len(sequence.Content) > 0 {
 		sequence.Style = yaml.FlowStyle
+	} else if len(nextContent) > 0 {
+		sequence.Style = 0
 	}
 	sequence.Content = nextContent
 	return nil

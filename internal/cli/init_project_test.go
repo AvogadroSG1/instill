@@ -25,7 +25,7 @@ func TestInitProjectCLIWritesAPMManifest(t *testing.T) {
 	code := execute(commandConfig{
 		stdout: &stdout,
 		stderr: &stderr,
-		args:   []string{"init", "--skills", "docker"},
+		args:   []string{"init", "--targets", "docker"},
 		cwd:    root,
 		runner: recordingRunner(nil),
 	})
@@ -52,7 +52,7 @@ func TestInitProjectCLIUsesUnifiedPicker(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("INSTILL_LIBRARY_PATH", library)
 
-	var captured instill.PickSkillsTUIOptions
+	targetPickerCalled := false
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	code := execute(commandConfig{
@@ -64,11 +64,8 @@ func TestInitProjectCLIUsesUnifiedPicker(t *testing.T) {
 		isTTY: func(*os.File) bool {
 			return true
 		},
-		initPicker: func(opts instill.PickSkillsTUIOptions) (instill.InitialSkillSelectionPlan, bool, error) {
-			captured = opts
-			return instill.InitialSkillSelectionPlan{}, true, nil
-		},
 		targetPicker: func(opts instill.TargetPickerOptions) ([]string, bool, error) {
+			targetPickerCalled = true
 			return []string{"codex"}, true, nil
 		},
 	})
@@ -76,8 +73,8 @@ func TestInitProjectCLIUsesUnifiedPicker(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("execute() = %d, want 0; stderr = %q", code, stderr.String())
 	}
-	if captured.Runner == nil {
-		t.Fatal("captured.Runner = nil, want injected runner")
+	if !targetPickerCalled {
+		t.Fatal("targetPicker was not called, want called")
 	}
 }
 
@@ -133,7 +130,7 @@ func TestInitProjectCLIWithTargetsFlag(t *testing.T) {
 	code := execute(commandConfig{
 		stdout: &stdout,
 		stderr: &stderr,
-		args:   []string{"init", "--skills", "docker", "--targets", "codex,opencode,hermes"},
+		args:   []string{"init", "--targets", "codex,opencode,hermes"},
 		cwd:    root,
 		runner: recordingRunner(nil),
 	})
@@ -168,7 +165,7 @@ func TestInitProjectCLIInteractivePromptsForTargets(t *testing.T) {
 	code := execute(commandConfig{
 		stdout: &stdout,
 		stderr: &stderr,
-		args:   []string{"init", "--skills", "docker"},
+		args:   []string{"init"},
 		cwd:    root,
 		runner: recordingRunner(nil),
 		isTTY: func(*os.File) bool {
@@ -206,7 +203,7 @@ func TestInitProjectCLIInteractiveTargetPickerCancelled(t *testing.T) {
 	code := execute(commandConfig{
 		stdout: &stdout,
 		stderr: &stderr,
-		args:   []string{"init", "--skills", "docker"},
+		args:   []string{"init"},
 		cwd:    root,
 		runner: recordingRunner(nil),
 		isTTY: func(*os.File) bool {

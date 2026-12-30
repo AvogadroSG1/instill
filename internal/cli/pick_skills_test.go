@@ -653,3 +653,34 @@ func TestPickCLIDependencyTargets(t *testing.T) {
 		}
 	})
 }
+
+func TestPickCLIInteractivePassesTargetsToTUI(t *testing.T) {
+	library := createCatalogLibrary(t, cliCatalogLibrarySeed{})
+	root := t.TempDir()
+	t.Setenv("INSTILL_LIBRARY_PATH", library)
+
+	var captured instill.PickTUIOptions
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := execute(commandConfig{
+		stdout: &stdout,
+		stderr: &stderr,
+		args:   []string{"pick", "--targets", "claude,codex"},
+		cwd:    root,
+		runner: recordingRunner(nil),
+		pickTUI: func(opts instill.PickTUIOptions) error {
+			captured = opts
+			return nil
+		},
+	})
+
+	if code != 0 {
+		t.Fatalf("execute() = %d, want 0; stderr = %q", code, stderr.String())
+	}
+	if !captured.TargetsSet {
+		t.Fatal("captured.TargetsSet = false, want true when --targets is given")
+	}
+	if !slices.Equal(captured.Targets, []string{"claude", "codex"}) {
+		t.Fatalf("captured.Targets = %#v, want [claude codex]", captured.Targets)
+	}
+}

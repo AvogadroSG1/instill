@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +24,8 @@ func TestInitProjectCreatesAPMManifestWithoutLegacyFiles(t *testing.T) {
 	if err := InitProject(InitProjectOptions{
 		Root:        root,
 		LibraryPath: library,
+		Targets:     []string{"codex"},
+		TargetsSet:  true,
 		Runner:      recordingRunner(nil, nil),
 		Stdout:      &stdout,
 	}); err != nil {
@@ -47,7 +50,7 @@ func TestInitProjectCreatesAPMManifestWithoutLegacyFiles(t *testing.T) {
 	assertPathMissing(t, filepath.Join(root, ".agents", "skills"))
 }
 
-func TestInitProjectWithSkillsWritesSkillPathsAndRunsAPMInstall(t *testing.T) {
+func TestInitProjectWritesBareManifestWithoutAPMInstall(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
@@ -64,7 +67,8 @@ func TestInitProjectWithSkillsWritesSkillPathsAndRunsAPMInstall(t *testing.T) {
 	if err := InitProject(InitProjectOptions{
 		Root:        root,
 		LibraryPath: library,
-		Skills:      []string{"docker"},
+		Targets:     []string{"docker"},
+		TargetsSet:  true,
 		Runner:      runner,
 		Stdout:      &bytes.Buffer{},
 	}); err != nil {
@@ -75,14 +79,10 @@ func TestInitProjectWithSkillsWritesSkillPathsAndRunsAPMInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadAPMManifest() error = %v", err)
 	}
-	want := filepath.Join(library, "skills", "docker")
-	if len(manifest.Dependencies.APM) != 1 || manifest.Dependencies.APM[0].Local != want {
-		t.Fatalf("manifest dependencies.apm = %#v, want [%q]", manifest.Dependencies.APM, want)
+	if len(manifest.Dependencies.APM) != 0 {
+		t.Fatalf("manifest dependencies.apm = %#v, want empty", manifest.Dependencies.APM)
 	}
-	assertCommands(t, calls, []string{
-		"apm --version",
-		"apm install --no-frozen --root " + root,
-	})
+	assertCommands(t, calls, []string{"apm --version"})
 }
 
 func TestInitProjectWritesTargetsWhenMultipleHarnessesDetected(t *testing.T) {
@@ -103,7 +103,6 @@ func TestInitProjectWritesTargetsWhenMultipleHarnessesDetected(t *testing.T) {
 	if err := InitProject(InitProjectOptions{
 		Root:        root,
 		LibraryPath: library,
-		Skills:      []string{"docker"},
 		Runner:      recordingRunner(nil, nil),
 		Stdout:      &bytes.Buffer{},
 	}); err != nil {
@@ -203,64 +202,26 @@ func TestInitProjectWithSelectTargetsErrorAborts(t *testing.T) {
 	assertPathMissing(t, filepath.Join(root, "apm.yml"))
 }
 
-func TestInitForcePreservesUnknownManifestContent(t *testing.T) {
+func TestInitRejectsExistingManifest(t *testing.T) {
 	root := t.TempDir()
 	library := createCatalogLibrary(t, catalogLibrarySeed{
 		skills: []CatalogEntry{{Type: LibraryTypeSkill, Name: "docker", Path: "docker/SKILL.md"}},
 	})
 	manifestPath := ProjectAPMPath(root)
-	requireNoError(t, os.WriteFile(manifestPath, []byte(`# user comment
-name: 'old'
-version: "9.9.9"
-target: legacy
-x-user: &user {quoted: "value", flow: [one, two]} # preserve line
-x-copy: *user
-dependencies:
-  lsp: [{name: gopls, x-style: 'quoted'}] # preserve lsp
-  apm:
-    - owner/remote#main # opaque shorthand
-    - {marketplace: private, name: opaque} # opaque mapping
-  mcp:
-    - io.example/server # opaque mcp
-`), 0o640))
-	before := mustManifestNode(t, manifestPath)
+	original := "# user comment\nname: 'old'\nversion: \"9.9.9\"\n"
+	requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o640))
 
 	err := InitProject(InitProjectOptions{
-		Root: root, LibraryPath: library, Skills: []string{"docker"}, Targets: []string{"codex"}, TargetsSet: true,
-		Force: true, Runner: recordingRunner(nil, nil), Stdout: &bytes.Buffer{},
+		Root: root, LibraryPath: library, Targets: []string{"codex"}, TargetsSet: true,
+		Runner: recordingRunner(nil, nil), Stdout: &bytes.Buffer{},
 	})
-	requireNoError(t, err)
-	data := readFile(t, manifestPath)
-	for _, preserved := range []string{"# user comment", "target: legacy", "x-user:", "lsp:", "owner/remote#main", "marketplace: private", "io.example/server"} {
-		requireContains(t, data, preserved)
+	if err == nil {
+		t.Fatal("InitProject() error = nil, want existing-manifest error")
 	}
-	info, err := os.Stat(manifestPath)
-	requireNoError(t, err)
-	requireEqual(t, os.FileMode(0o640), info.Mode().Perm())
-	manifest, err := ReadAPMManifest(manifestPath)
-	requireNoError(t, err)
-	requireEqual(t, filepath.Base(root), manifest.Name)
-	requireEqual(t, "0.1.0", manifest.Version)
-	requireEqual(t, []string{"codex"}, manifest.Targets)
-	after := mustManifestNode(t, manifestPath)
-	assertNodeGraphEqualExcept(t, before, after, map[string]struct{}{
-		"name": {}, "version": {}, "targets": {}, "dependencies.apm": {}, "dependencies.mcp": {},
-	})
-	beforeRoot, _ := apmManifestMapping(before)
-	afterRoot, _ := apmManifestMapping(after)
-	beforeDependencies := mappingValue(beforeRoot, "dependencies")
-	afterDependencies := mappingValue(afterRoot, "dependencies")
-	beforeAPM := mappingValue(beforeDependencies, "apm")
-	afterAPM := mappingValue(afterDependencies, "apm")
-	assertNodeSemantics(t, beforeAPM.Content[0], afterAPM.Content[0])
-	assertNodeSemantics(t, beforeAPM.Content[1], afterAPM.Content[1])
-	assertNodeSemantics(t, mappingValue(beforeDependencies, "mcp").Content[0], mappingValue(afterDependencies, "mcp").Content[0])
-	if mappingValue(afterRoot, "x-copy").Alias != mappingValue(afterRoot, "x-user") {
-		t.Fatal("init --force changed preserved alias target identity")
-	}
+	requireEqual(t, original, readFile(t, manifestPath))
 }
 
-func TestInitForceCancellationLeavesManifestUnchanged(t *testing.T) {
+func TestInitSelectTargetsCancellationLeavesManifestUnchanged(t *testing.T) {
 	root := t.TempDir()
 	library := createCatalogLibrary(t, catalogLibrarySeed{})
 	path := ProjectAPMPath(root)
@@ -268,9 +229,9 @@ func TestInitForceCancellationLeavesManifestUnchanged(t *testing.T) {
 	requireNoError(t, os.WriteFile(path, []byte(original), 0o644))
 
 	err := InitProject(InitProjectOptions{
-		Root: root, LibraryPath: library, Force: true, Runner: recordingRunner(nil, nil),
-		SelectSkills: func() (InitialSkillSelectionPlan, bool, error) {
-			return InitialSkillSelectionPlan{}, false, nil
+		Root: root, LibraryPath: library, Runner: recordingRunner(nil, nil),
+		SelectTargets: func(detected []string) ([]string, error) {
+			return nil, NewExitError(ExitGeneral, "initialization cancelled")
 		},
 	})
 	if err == nil {
@@ -283,5 +244,30 @@ func assertPathMissing(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("path %q exists; err = %v", path, err)
+	}
+}
+
+func TestResolveProjectTargetsRejectsExplicitEmpty(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		explicit []string
+		set      bool
+	}{
+		{name: "empty slice set", explicit: []string{}, set: true},
+		{name: "nil set", explicit: nil, set: true},
+		{name: "empty strings only", explicit: []string{"", ""}, set: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ResolveProjectTargets(t.TempDir(), tc.explicit, tc.set)
+			if err == nil {
+				t.Fatal("ResolveProjectTargets() error = nil, want no-targets guidance")
+			}
+			if !strings.Contains(ErrorMessage(err), "pass --targets or set default_targets") {
+				t.Fatalf("error = %q, want --targets/default_targets guidance", ErrorMessage(err))
+			}
+		})
 	}
 }

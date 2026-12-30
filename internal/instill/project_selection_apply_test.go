@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -596,4 +597,69 @@ dependencies:
 			t.Fatalf("unexpected unaliased _local slot (Lstat err = %v)", err)
 		}
 	})
+}
+
+func TestApplyProjectSelectionCreatesManifestWhenMissing(t *testing.T) {
+	t.Parallel()
+
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	root := t.TempDir()
+	project := Project{Root: root, ManifestPath: ProjectAPMPath(root)}
+	var output bytes.Buffer
+	runner := newOverwriteStatefulRunner(t, root, library)
+	err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project:     project,
+		LibraryPath: library,
+		Selection:   ProjectSelection{Skills: []string{"chosen-skill"}},
+		Targets:     []string{"claude"},
+		TargetsSet:  true,
+		Runner:      runner.Run,
+		Stdout:      &output,
+	})
+	if err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v, want implicit manifest creation", err)
+	}
+	manifest, readErr := ReadAPMManifest(project.ManifestPath)
+	if readErr != nil {
+		t.Fatalf("ReadAPMManifest() error = %v, want created manifest", readErr)
+	}
+	if !slices.Contains(manifest.Targets, "claude") {
+		t.Fatalf("manifest targets = %#v, want claude", manifest.Targets)
+	}
+	if !strings.Contains(output.String(), "ok: replaced project selection") {
+		t.Fatalf("output = %q, want success line", output.String())
+	}
+}
+
+func TestApplyProjectSelectionCreatingInstallFailureRollsBack(t *testing.T) {
+	t.Parallel()
+
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	root := t.TempDir()
+	project := Project{Root: root, ManifestPath: ProjectAPMPath(root)}
+	var output bytes.Buffer
+	runner := newOverwriteStatefulRunner(t, root, library)
+	runner.failAt = "install"
+	err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project:     project,
+		LibraryPath: library,
+		Selection:   ProjectSelection{Skills: []string{"chosen-skill"}},
+		Targets:     []string{"claude"},
+		TargetsSet:  true,
+		Runner:      runner.Run,
+		Stdout:      &output,
+	})
+	if err == nil || !strings.Contains(err.Error(), "injected install failure") {
+		t.Fatalf("ApplyProjectSelection() error = %v, want injected install failure", err)
+	}
+	if _, statErr := os.Stat(project.ManifestPath); !os.IsNotExist(statErr) {
+		t.Fatalf("apm.yml stat error = %v, want manifest removed by first-pick rollback", statErr)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("failure printed output %q, want empty", output.String())
+	}
 }

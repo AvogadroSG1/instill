@@ -39,6 +39,18 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err != nil {
 		return err
 	}
+	creating := !document.existed
+	var snapshot firstPickSnapshot
+	if creating {
+		targets, err := ResolveProjectTargets(opts.Project.Root, opts.Targets, opts.TargetsSet)
+		if err != nil {
+			return err
+		}
+		if err := seedImplicitManifestTargets(document, opts.Project.Root, targets); err != nil {
+			return err
+		}
+		snapshot = captureFirstPickSnapshot(opts.Project.Root)
+	}
 	relocations := apmDependencyRelocations(document.projection.Dependencies.APM, opts.LibraryPath, selection.Skills, selection.Plugins)
 	manifest := document.projection
 	manifest.Targets, err = declaredOverwriteTargets(document)
@@ -68,7 +80,13 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err := document.repairIdentity(opts.Project.Root, false); err != nil {
 		return err
 	}
-	if err := document.write(); err != nil {
+	var rollback *manifestRollback
+	if creating {
+		rollback, err = document.writeWithRollback()
+	} else {
+		err = document.write()
+	}
+	if err != nil {
 		return err
 	}
 	for _, content := range selection.Content {
@@ -84,6 +102,14 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 		return err
 	}
 	if err := runOverwriteAPMCommand(opts.Runner, root, "install", "--no-frozen", "--root", root); err != nil {
+		if creating {
+			if rollback != nil {
+				if restoreErr := rollback.restore(ctx, held, root); restoreErr != nil {
+					return filesystemError("error: cannot restore apm.yml after APM install failed; review the manifest before retrying", err, restoreErr)
+				}
+			}
+			return rollbackFirstPick(ctx, held, snapshot, err)
+		}
 		return err
 	}
 	if err := runOverwriteAPMCommand(opts.Runner, root, "prune"); err != nil {
