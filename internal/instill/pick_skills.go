@@ -304,6 +304,23 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 			return err
 		}
 	}
+	// Re-read the published manifest so reconciliation sees the final
+	// dependencies.mcp and targets after install/prune.
+	published, err := ReadAPMManifest(opts.Project.ManifestPath)
+	if err != nil {
+		return err
+	}
+	if err := ReconcileOMPMCP(opts.Project.Root, published, opts.Stdout); err != nil {
+		return err
+	}
+	if err := PiMCPDiagnostics(opts.Project.Root, published, opts.Stdout); err != nil {
+		return err
+	}
+	if anyRemove {
+		if err := SiblingMCPWarnings(opts.Project.Root, published, opts.Stdout); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -77,6 +77,16 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 	} else if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
 	}
+	if opts.Frozen {
+		if err := VerifyOMPMCP(opts.Project.Root, manifest); err != nil {
+			return err
+		}
+	} else if err := ReconcileOMPMCP(opts.Project.Root, manifest, opts.Stdout); err != nil {
+		return err
+	}
+	if err := PiMCPDiagnostics(opts.Project.Root, manifest, opts.Stdout); err != nil {
+		return err
+	}
 	if opts.Stdout != nil {
 		if err := writeLine(opts.Stdout, "ok: synced"); err != nil {
 			return err
@@ -264,6 +274,9 @@ func ProjectStatus(opts StatusOptions) error {
 		return err
 	}
 	if err := reportContentStatus(opts.Stdout, opts.Project.Root, opts.LibraryPath, LibraryTypeInstruction, instructionCatalog); err != nil {
+		return err
+	}
+	if err := SiblingMCPWarnings(opts.Project.Root, manifest, opts.Stdout); err != nil {
 		return err
 	}
 	return nil

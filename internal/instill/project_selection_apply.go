@@ -122,6 +122,9 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err != nil {
 		return err
 	}
+	if finalManifest, manifestErr := ReadAPMManifest(opts.Project.ManifestPath); manifestErr == nil {
+		report = OMPOnlyAuditWaiver(report, finalManifest)
+	}
 	if !report.Passed {
 		return NewExitError(ExitGeneral, fmt.Sprintf("error: apm audit failed: %d of %d checks passed", report.Summary.Passed, report.Summary.Total))
 	}
