@@ -29,6 +29,7 @@ type ProjectSelectionOptions struct {
 	TargetsSet  bool
 	Runner      CommandRunner
 	Stdout      io.Writer
+	Stdin       *os.File
 }
 
 // projectContentFileSnapshot records one matching output without following symlinks.

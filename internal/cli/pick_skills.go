@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -137,6 +138,7 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 			Runner:            cfg.runner,
 			Stdout:            cfg.stdout,
 			NoSync:            noSync,
+			Stdin:             os.Stdin,
 		})
 	}
 

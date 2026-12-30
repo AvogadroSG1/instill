@@ -18,6 +18,7 @@ type SyncOptions struct {
 	LibraryPath string
 	Runner      CommandRunner
 	Stdout      io.Writer
+	Stdin       *os.File
 	Frozen      bool
 }
 
@@ -81,8 +82,16 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 		if err := VerifyOMPMCP(opts.Project.Root, manifest); err != nil {
 			return err
 		}
-	} else if err := ReconcileOMPMCP(opts.Project.Root, manifest, opts.Stdout); err != nil {
-		return err
+		if err := verifyExtensionsFrozen(opts.Project.Root, opts.Stdout); err != nil {
+			return err
+		}
+	} else {
+		if err := ReconcileOMPMCP(opts.Project.Root, manifest, opts.Stdout); err != nil {
+			return err
+		}
+		if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}); err != nil {
+			return err
+		}
 	}
 	if err := PiMCPDiagnostics(opts.Project.Root, manifest, opts.Stdout); err != nil {
 		return err

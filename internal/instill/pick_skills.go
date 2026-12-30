@@ -35,6 +35,7 @@ type PickOptions struct {
 	Runner            CommandRunner
 	Stdout            io.Writer
 	NoSync            bool
+	Stdin             *os.File
 	manifestMetrics   *manifestIOMetrics
 }
 
@@ -54,6 +55,7 @@ type SkillSelectionOptions struct {
 	Skills      []string
 	Runner      CommandRunner
 	Stdout      io.Writer
+	Stdin       *os.File
 }
 
 // Pick applies additive and removal changes. With Entries it applies every
@@ -175,6 +177,7 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 		if err := seedImplicitManifestTargets(document, opts.Project.Root, targets); err != nil {
 			return err
 		}
+
 	}
 	if _, err := prepareAPMProjectTargets(opts.Project.Root, document); err != nil {
 		return err
@@ -290,6 +293,9 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 			}
 			return err
 		}
+		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}, rollback); err != nil {
+			return err
+		}
 	}
 	if anyRemove {
 		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
@@ -314,6 +320,9 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 		return err
 	}
 	if err := PiMCPDiagnostics(opts.Project.Root, published, opts.Stdout); err != nil {
+		return err
+	}
+	if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}); err != nil {
 		return err
 	}
 	if anyRemove {
@@ -666,9 +675,15 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 			return err
 		}
+		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}, rollback); err != nil {
+			return err
+		}
 	}
 	if hasRemovedDependencies(previous, dependencies) {
-		return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
+		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
+			return err
+		}
+		return reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin})
 	}
 	return nil
 }

@@ -171,6 +171,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 		TargetsSet:  opts.TargetsSet,
 		Runner:      opts.Runner,
 		Stdout:      opts.Stdout,
+		Stdin:       opts.Stdin,
 	})
 }
 
@@ -218,6 +219,7 @@ func RunPickSkillsTUI(opts PickSkillsTUIOptions) error {
 		Skills:      selected,
 		Runner:      opts.Runner,
 		Stdout:      opts.Stdout,
+		Stdin:       opts.Stdin,
 	})
 }
 
