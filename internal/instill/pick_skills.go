@@ -2,6 +2,7 @@ package instill
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,18 +10,31 @@ import (
 	"strings"
 )
 
-// PickOptions configures additive and removal changes for one library type.
+// PickEntry is one canonical <type>:<name> pick change. Remove marks a
+// removal; otherwise the entry is an add.
+type PickEntry struct {
+	Type   LibraryType
+	Name   string
+	Remove bool
+}
+
+// PickOptions configures additive and removal changes. Entries, when set,
+// carries canonical <type>:<name> changes across any of the four library
+// types and takes precedence over Add/Remove/Type. NoSync writes apm.yml
+// and .apm/instructions/ without invoking the apm runner at all.
 type PickOptions struct {
 	Project           Project
 	LibraryPath       string
 	Add               []string
 	Remove            []string
+	Entries           []PickEntry
 	Type              LibraryType
 	DependencyTargets []string
 	Targets           []string
 	TargetsSet        bool
 	Runner            CommandRunner
 	Stdout            io.Writer
+	NoSync            bool
 	manifestMetrics   *manifestIOMetrics
 }
 
@@ -42,13 +56,33 @@ type SkillSelectionOptions struct {
 	Stdout      io.Writer
 }
 
-// Pick applies additive and removal changes for a single library type.
+// Pick applies additive and removal changes. With Entries it applies every
+// type as one atomic manifest update followed by a single sync pass.
 func Pick(opts PickOptions) error {
-	if err := ValidateLibraryType(opts.Type); err != nil {
-		return err
+	if len(opts.Entries) == 0 {
+		if err := ValidateLibraryType(opts.Type); err != nil {
+			return err
+		}
+		for _, name := range opts.Add {
+			opts.Entries = append(opts.Entries, PickEntry{Type: opts.Type, Name: name})
+		}
+		for _, name := range opts.Remove {
+			opts.Entries = append(opts.Entries, PickEntry{Type: opts.Type, Name: name, Remove: true})
+		}
+	} else {
+		for _, entry := range opts.Entries {
+			if err := ValidateLibraryType(entry.Type); err != nil {
+				return err
+			}
+		}
 	}
 	if opts.DependencyTargets != nil {
-		if opts.Type != LibraryTypePlugin || len(normalizeSkills(opts.Add)) == 0 || len(normalizeSkills(opts.Remove)) > 0 {
+		for _, entry := range opts.Entries {
+			if entry.Remove || entry.Type != LibraryTypePlugin {
+				return NewExitError(ExitGeneral, "error: --dep-targets requires a named plugin add (use --type plugin)")
+			}
+		}
+		if len(opts.Entries) == 0 {
 			return NewExitError(ExitGeneral, "error: --dep-targets requires a named plugin add (use --type plugin)")
 		}
 		normalized, err := normalizeDependencyTargets(opts.DependencyTargets)
@@ -57,18 +91,16 @@ func Pick(opts PickOptions) error {
 		}
 		opts.DependencyTargets = normalized
 	}
-	if len(opts.Add) == 0 && len(opts.Remove) == 0 {
+	if len(opts.Entries) == 0 {
 		return NewExitError(ExitGeneral, "error: no items specified")
 	}
-	if err := EnsureAPM(opts.Runner); err != nil {
-		return err
-	}
-	return withRootLocks(context.Background(), []string{opts.LibraryPath, opts.Project.Root}, func(ctx context.Context, held *heldLocks) error {
-		mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
-		if err != nil {
+	if !opts.NoSync {
+		if err := EnsureAPM(opts.Runner); err != nil {
 			return err
 		}
-		return pickLocked(ctx, held, opts, mcpCatalog)
+	}
+	return withRootLocks(context.Background(), []string{opts.LibraryPath, opts.Project.Root}, func(ctx context.Context, held *heldLocks) error {
+		return pickLocked(ctx, held, opts)
 	})
 }
 
@@ -96,10 +128,7 @@ func normalizeDependencyTargets(values []string) ([]string, error) {
 	return normalized, nil
 }
 
-func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatalog []CatalogEntry) error {
-	if err := ValidateLibraryType(opts.Type); err != nil {
-		return err
-	}
+func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 	if err := held.requireContext(ctx, opts.LibraryPath); err != nil {
 		return err
 	}
@@ -110,31 +139,33 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 	if err != nil {
 		return err
 	}
-	var entries []CatalogEntry
-	switch opts.Type {
-	case LibraryTypeSkill:
-		entries = skills
-	case LibraryTypePlugin:
-		entries = plugins
-	case LibraryTypeMCP:
-		entries = mcpCatalog
-	default:
-		entries, err = LoadCatalog(opts.LibraryPath, opts.Type)
-		if err != nil {
-			return err
+	mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
+	if err != nil {
+		return err
+	}
+	instructionCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeInstruction)
+	if err != nil {
+		return err
+	}
+	// Group entries by type, preserving first-seen order per type.
+	adds := map[LibraryType][]string{}
+	removes := map[LibraryType][]string{}
+	for _, entry := range opts.Entries {
+		if entry.Remove {
+			removes[entry.Type] = append(removes[entry.Type], entry.Name)
+		} else {
+			adds[entry.Type] = append(adds[entry.Type], entry.Name)
 		}
 	}
-	entriesByName := make(map[string]CatalogEntry, len(entries))
-	for _, entry := range entries {
-		entriesByName[entry.Name] = entry
-	}
+	anyAdd := len(adds) > 0
+	anyRemove := len(removes) > 0
 	document, err := loadManifestDocumentObserved(opts.Project.ManifestPath, opts.manifestMetrics)
 	if err != nil {
 		return err
 	}
 	creating := !document.existed
 	if creating {
-		if len(normalizeSkills(opts.Add)) == 0 {
+		if !anyAdd {
 			return NewExitError(ExitGeneral, "error: pick --remove requires an existing manifest; run 'instill init' first")
 		}
 		targets, err := ResolveProjectTargets(opts.Project.Root, opts.Targets, opts.TargetsSet)
@@ -149,114 +180,208 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 		return err
 	}
 	snapshot := captureFirstPickSnapshot(opts.Project.Root)
-	if opts.Type == LibraryTypeInstruction {
-		if err := applyContentPick(opts.Project.Root, opts.LibraryPath, entriesByName, opts.Add, opts.Remove, opts.Type); err != nil {
-			return err
-		}
-		added := len(normalizeSkills(opts.Add)) > 0
-		var rollback *manifestRollback
-		if added {
-			rollback, err = document.writeWithRollback()
-		} else {
-			err = document.write()
-		}
-		if err != nil {
-			return err
-		}
-		if err := releaseLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
-			return err
-		}
-		if added {
-			if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
-				if creating {
-					return rollbackFirstPick(ctx, held, snapshot, err)
-				}
-				return err
-			}
-		}
-		if len(normalizeSkills(opts.Remove)) > 0 {
-			return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
-		}
-		return nil
-	}
 	manifest := document.projection
 	previousAPMDependencies := manifest.Dependencies.APM
-
-	switch opts.Type {
-	case LibraryTypeSkill:
-		manifest.Dependencies.APM, err = applySkillPick(manifest.Dependencies.APM, opts.LibraryPath, entriesByName, opts.Add, opts.Remove)
-		if err == nil {
-			catalogDependencies := make([]APMDependency, 0, len(entries))
-			for _, entry := range entries {
-				catalogDependencies = append(catalogDependencies, skillDependencyFromCatalog(opts.LibraryPath, entry))
-			}
-			ownership := ownershipForDependencies(catalogDependencies, []string{filepath.Join(opts.LibraryPath, "skills")})
-			err = document.mutateAPM(manifest.Dependencies.APM, ownership, apmDependencyRelocations(previousAPMDependencies, opts.LibraryPath, skills, plugins))
+	// Snapshot instruction files that will be touched before any write.
+	contentSnapshot := snapshotContentFiles(opts.Project.Root, adds[LibraryTypeInstruction], removes[LibraryTypeInstruction])
+	// Content files are written before the manifest is published, so any
+	// error from here on must restore the snapshot taken above; otherwise a
+	// partially applied instruction pick would outlive an unchanged apm.yml.
+	restoreOnError := func(err error) error {
+		if restoreErr := restoreContentSnapshot(ctx, held, opts.Project.Root, contentSnapshot); restoreErr != nil {
+			return filesystemError("error: cannot restore instruction files after pick failed; review the project before retrying", err, restoreErr)
 		}
-	case LibraryTypePlugin:
-		manifest.Dependencies.APM, err = applyPluginPick(manifest.Dependencies.APM, opts.LibraryPath, entriesByName, opts.Add, opts.Remove)
-		if err == nil {
-			catalogDependencies := make([]APMDependency, 0, len(entries))
-			for _, entry := range entries {
-				catalogDependencies = append(catalogDependencies, pluginDependencyFromCatalog(opts.LibraryPath, entry))
-			}
-			ownership := ownershipForDependencies(catalogDependencies, []string{filepath.Join(opts.LibraryPath, "plugins")})
-			err = document.mutateAPM(manifest.Dependencies.APM, ownership, apmDependencyRelocations(previousAPMDependencies, opts.LibraryPath, skills, plugins))
+		return err
+	}
+	// Apply per-type mutations to the single document.
+	if names, ok := adds[LibraryTypeSkill]; ok || removes[LibraryTypeSkill] != nil {
+		entriesByName := catalogEntriesByName(skills)
+		manifest.Dependencies.APM, err = applySkillPick(manifest.Dependencies.APM, opts.LibraryPath, entriesByName, names, removes[LibraryTypeSkill])
+		if err != nil {
+			return restoreOnError(err)
 		}
-		if err == nil && len(opts.DependencyTargets) > 0 {
-			targetIdentities := make(map[string]struct{}, len(opts.Add))
-			for _, name := range normalizeSkills(opts.Add) {
+		catalogDependencies := make([]APMDependency, 0, len(skills))
+		for _, entry := range skills {
+			catalogDependencies = append(catalogDependencies, skillDependencyFromCatalog(opts.LibraryPath, entry))
+		}
+		ownership := ownershipForDependencies(catalogDependencies, []string{filepath.Join(opts.LibraryPath, "skills")})
+		if err := document.mutateAPM(manifest.Dependencies.APM, ownership, apmDependencyRelocations(previousAPMDependencies, opts.LibraryPath, skills, plugins)); err != nil {
+			return restoreOnError(err)
+		}
+	}
+	if names, ok := adds[LibraryTypePlugin]; ok || removes[LibraryTypePlugin] != nil {
+		entriesByName := catalogEntriesByName(plugins)
+		manifest.Dependencies.APM, err = applyPluginPick(manifest.Dependencies.APM, opts.LibraryPath, entriesByName, names, removes[LibraryTypePlugin])
+		if err != nil {
+			return restoreOnError(err)
+		}
+		catalogDependencies := make([]APMDependency, 0, len(plugins))
+		for _, entry := range plugins {
+			catalogDependencies = append(catalogDependencies, pluginDependencyFromCatalog(opts.LibraryPath, entry))
+		}
+		ownership := ownershipForDependencies(catalogDependencies, []string{filepath.Join(opts.LibraryPath, "plugins")})
+		if err := document.mutateAPM(manifest.Dependencies.APM, ownership, apmDependencyRelocations(previousAPMDependencies, opts.LibraryPath, skills, plugins)); err != nil {
+			return restoreOnError(err)
+		}
+		if len(opts.DependencyTargets) > 0 {
+			targetIdentities := make(map[string]struct{}, len(names))
+			for _, name := range normalizeSkills(names) {
 				entry, ok := resolveCatalogEntryName(entriesByName, name, false)
 				if !ok {
-					err = unknownLibraryEntryError(string(LibraryTypePlugin), name)
-					break
+					return restoreOnError(unknownLibraryEntryError(string(LibraryTypePlugin), name))
 				}
 				targetIdentities[pluginDependencyFromCatalog(opts.LibraryPath, entry).stableIdentity()] = struct{}{}
 			}
-			if err == nil {
-				err = document.setAPMDependencyTargets(targetIdentities, opts.DependencyTargets)
+			if err := document.setAPMDependencyTargets(targetIdentities, opts.DependencyTargets); err != nil {
+				return restoreOnError(err)
 			}
 		}
-	case LibraryTypeMCP:
-		manifest.Dependencies.MCP, err = applyMCPPick(manifest.Dependencies.MCP, entriesByName, opts.Add, opts.Remove)
-		if err == nil {
-			err = document.mutateMCP(manifest.Dependencies.MCP, catalogEntryNamesSet(entries))
+	}
+	if names, ok := adds[LibraryTypeMCP]; ok || removes[LibraryTypeMCP] != nil {
+		entriesByName := catalogEntriesByName(mcpCatalog)
+		manifest.Dependencies.MCP, err = applyMCPPick(manifest.Dependencies.MCP, entriesByName, names, removes[LibraryTypeMCP])
+		if err != nil {
+			return restoreOnError(err)
 		}
-	default:
-		err = NewExitError(ExitGeneral, "error: invalid library type: "+string(opts.Type))
+		if err := document.mutateMCP(manifest.Dependencies.MCP, catalogEntryNamesSet(mcpCatalog)); err != nil {
+			return restoreOnError(err)
+		}
 	}
-	if err != nil {
-		return err
+	if names, ok := adds[LibraryTypeInstruction]; ok || removes[LibraryTypeInstruction] != nil {
+		entriesByName := catalogEntriesByName(instructionCatalog)
+		if err := applyContentPick(opts.Project.Root, opts.LibraryPath, entriesByName, names, removes[LibraryTypeInstruction], LibraryTypeInstruction); err != nil {
+			return restoreOnError(err)
+		}
 	}
-	if err := document.repairIdentity(opts.Project.Root, false); err != nil {
-		return err
+	// Instruction-only picks never touch the manifest document; repair
+	// identity only when a manifest-affecting type was requested.
+	_, skillTouched := adds[LibraryTypeSkill]
+	_, pluginTouched := adds[LibraryTypePlugin]
+	_, mcpTouched := adds[LibraryTypeMCP]
+	if skillTouched || pluginTouched || mcpTouched || removes[LibraryTypeSkill] != nil || removes[LibraryTypePlugin] != nil || removes[LibraryTypeMCP] != nil {
+		if err := document.repairIdentity(opts.Project.Root, false); err != nil {
+			return restoreOnError(err)
+		}
 	}
-	added := len(normalizeSkills(opts.Add)) > 0
-	removed := len(normalizeSkills(opts.Remove)) > 0
+	// Publish once. writeWithRollback always captures a rollback so a sync
+	// failure can restore both the manifest and touched instruction files.
 	var rollback *manifestRollback
-	if added {
+	if anyAdd || anyRemove {
 		rollback, err = document.writeWithRollback()
 	} else {
 		err = document.write()
 	}
 	if err != nil {
-		return err
+		return restoreOnError(err)
+	}
+	if opts.NoSync {
+		return nil
 	}
 	if err := releaseLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
 		return err
 	}
-	if added {
+	if anyAdd {
 		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 			if creating {
 				return rollbackFirstPick(ctx, held, snapshot, err)
 			}
+			if restoreErr := restoreContentSnapshot(ctx, held, opts.Project.Root, contentSnapshot); restoreErr != nil {
+				return filesystemError("error: cannot restore instruction files after APM install failed; review the project before retrying", err, restoreErr)
+			}
 			return err
 		}
 	}
-	if removed {
-		return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
+	if anyRemove {
+		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
+			if rollback != nil {
+				if restoreErr := rollback.restore(ctx, held, opts.Project.Root); restoreErr != nil {
+					return filesystemError("error: cannot restore apm.yml after APM prune failed; review the manifest before retrying", err, restoreErr)
+				}
+			}
+			if restoreErr := restoreContentSnapshot(ctx, held, opts.Project.Root, contentSnapshot); restoreErr != nil {
+				return filesystemError("error: cannot restore instruction files after APM prune failed; review the project before retrying", err, restoreErr)
+			}
+			return err
+		}
 	}
 	return nil
+}
+
+type contentSnapshot struct {
+	touched map[string]bool
+	restore map[string]firstPickFileRestore
+}
+
+func snapshotContentFiles(root string, adds, removes []string) contentSnapshot {
+	snap := contentSnapshot{touched: make(map[string]bool), restore: make(map[string]firstPickFileRestore)}
+	seen := make(map[string]struct{})
+	for _, name := range append(append([]string{}, adds...), removes...) {
+		path := projectContentPath(root, LibraryTypeInstruction, name)
+		if path == "" {
+			continue
+		}
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			continue
+		}
+		snap.touched[rel] = true
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Readlink(path); err == nil {
+				snap.restore[rel] = firstPickFileRestore{symlink: target}
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(path) //nolint:gosec // Snapshot path is under the selected project root.
+		if err != nil {
+			continue
+		}
+		snap.restore[rel] = firstPickFileRestore{data: data, mode: info.Mode().Perm()}
+	}
+	return snap
+}
+
+func restoreContentSnapshot(ctx context.Context, held *heldLocks, root string, snap contentSnapshot) error {
+	if held == nil {
+		return errors.New("project lock is not held")
+	}
+	if err := held.requireContext(ctx, root); err != nil {
+		return err
+	}
+	var errs []error
+	for rel := range snap.touched {
+		path := filepath.Join(root, rel)
+		if saved, ok := snap.restore[rel]; ok {
+			if saved.symlink != "" {
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) { //nolint:gosec // path is root joined with a snapshot key captured under the project root.
+					errs = append(errs, err)
+					continue
+				}
+				if err := os.Symlink(saved.symlink, path); err != nil {
+					errs = append(errs, err)
+				}
+				continue
+			}
+			if err := writeFileAtomic(path, saved.data, saved.mode); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) { //nolint:gosec // path is root joined with a snapshot key captured under the project root.
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // seedImplicitManifestTargets gives a not-yet-written manifest the bare
@@ -280,8 +405,9 @@ type firstPickSnapshot struct {
 }
 
 type firstPickFileRestore struct {
-	data []byte
-	mode os.FileMode
+	data    []byte
+	mode    os.FileMode
+	symlink string
 }
 
 func captureFirstPickSnapshot(root string) firstPickSnapshot {

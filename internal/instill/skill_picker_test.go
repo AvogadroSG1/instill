@@ -70,10 +70,10 @@ func TestPickPickerTopLevelShowsLibraryTypesWithCounts(t *testing.T) {
 
 	view := model.View()
 	want := []string{
-		"▶ Skills (2 available, 1 installed)",
-		"  Plugins (1 available, 0 installed)",
-		"  MCP Servers (3 available, 2 installed)",
-		"  Instructions (1 available, 0 installed)",
+		"▶ Skills (2 available, 1 installed, 0 staged)",
+		"  Plugins (1 available, 0 installed, 0 staged)",
+		"  MCP Servers (3 available, 2 installed, 0 staged)",
+		"  Instructions (1 available, 0 installed, 0 staged)",
 	}
 	for _, line := range want {
 		if !strings.Contains(view, line) {
@@ -108,8 +108,129 @@ func TestPickPickerInitialTypeStartsOnMCP(t *testing.T) {
 	}, LibraryTypeMCP, false, "")
 
 	view := model.View()
-	if !strings.Contains(view, "▶ MCP Servers (1 available, 0 installed)") {
+	if !strings.Contains(view, "▶ MCP Servers (1 available, 0 installed, 0 staged)") {
 		t.Fatalf("view = %q, want MCP row focused", view)
+	}
+}
+
+func TestPickRefreshDeltasShowsRefChangeForKeptSelection(t *testing.T) {
+	t.Parallel()
+
+	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRefreshedRemoteSHA}
+	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: otherRemoteSHA}}}}}
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	got, ok := deltas[entry.Name]
+	if !ok {
+		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
+	}
+	requireEqual(t, "ref "+otherRemoteSHA+" -> "+otherRefreshedRemoteSHA, got)
+}
+
+func TestPickRefreshDeltasOmitsUnchangedKeptGitSelection(t *testing.T) {
+	t.Parallel()
+
+	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
+	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref}}}}}
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	if _, ok := deltas[entry.Name]; ok {
+		t.Fatalf("deltas = %#v, want no entry for unchanged %q", deltas, entry.Name)
+	}
+}
+
+func TestPickRefreshDeltasShowsTargetsChangeForKeptGitSelection(t *testing.T) {
+	t.Parallel()
+
+	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
+	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref, Targets: []string{"claude-code"}}}}}}
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	got, ok := deltas[entry.Name]
+	if !ok {
+		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
+	}
+	requireEqual(t, "targets claude-code -> ", got)
+}
+
+func TestPickRefreshDeltasShowsAliasChangeForKeptGitSelection(t *testing.T) {
+	t.Parallel()
+
+	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
+	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref, Alias: "renamed"}}}}}
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	got, ok := deltas[entry.Name]
+	if !ok {
+		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
+	}
+	requireEqual(t, "alias renamed -> ", got)
+}
+
+func TestPickRefreshDeltasShowsExtraChangeForKeptGitSelection(t *testing.T) {
+	t.Parallel()
+
+	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
+	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref, Extra: map[string]any{"custom": "value"}}}}}}
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	got, ok := deltas[entry.Name]
+	if !ok {
+		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
+	}
+	requireEqual(t, "extra custom=value -> ", got)
+}
+
+func TestAPMDependencyDeltaShowsTargetsChangeForLocalOptions(t *testing.T) {
+	t.Parallel()
+
+	have := APMDependency{Local: "/library/skills/repo", LocalOptions: &LocalDependencyOptions{Targets: []string{"claude-code"}}}
+	want := APMDependency{Local: "/library/skills/repo", LocalOptions: &LocalDependencyOptions{}}
+	requireEqual(t, "targets claude-code -> ", apmDependencyDelta(have, want))
+}
+
+func TestAPMDependencyDeltaReturnsEmptyWhenOnlyUnrenderedFieldsDiffer(t *testing.T) {
+	t.Parallel()
+
+	have := APMDependency{Git: &GitDependency{Repository: "https://github.com/owner/repo.git", Path: "skills/repo", Ref: otherRemoteSHA}}
+	want := APMDependency{Git: &GitDependency{Repository: "https://github.com/owner/repo.git", Path: "skills/repo", Ref: otherRemoteSHA}}
+	requireEqual(t, "", apmDependencyDelta(have, want))
+}
+
+func TestPickRefreshDeltasShowsURLChangeForKeptMCPSelection(t *testing.T) {
+	t.Parallel()
+
+	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "github", Transport: "http", URL: "https://new.example.com/mcp"}
+	manifest := APMManifest{Dependencies: APMDependencies{MCP: []MCPDependency{{Name: entry.Name, Transport: entry.Transport, URL: "https://old.example.com/mcp"}}}}
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeMCP, manifest, []CatalogEntry{entry})
+	got, ok := deltas[entry.Name]
+	if !ok {
+		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
+	}
+	requireEqual(t, "url https://old.example.com/mcp -> https://new.example.com/mcp", got)
+}
+
+func TestPickRefreshDeltasShowsTransportChangeForKeptMCPSelection(t *testing.T) {
+	t.Parallel()
+
+	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "github", Transport: "http", Command: "github-mcp", Args: []string{"--stdio"}}
+	manifest := APMManifest{Dependencies: APMDependencies{MCP: []MCPDependency{{Name: entry.Name, Transport: "stdio", Command: entry.Command, Args: entry.Args}}}}
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeMCP, manifest, []CatalogEntry{entry})
+	got, ok := deltas[entry.Name]
+	if !ok {
+		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
+	}
+	requireEqual(t, "transport stdio -> http", got)
+}
+
+func TestPickPickerPressingPFocusesPluginTab(t *testing.T) {
+	t.Parallel()
+
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"docker"}},
+		{typ: LibraryTypePlugin, available: []string{"shortcuts-playground/claude"}},
+		{typ: LibraryTypeMCP, available: []string{"github"}},
+		{typ: LibraryTypeInstruction, available: []string{"architecture"}},
+	}, LibraryTypeSkill, false, "")
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+	model = updated.(pickPickerModel)
+	if view := model.View(); !strings.Contains(view, "▶ Plugins (1 available, 0 installed, 0 staged)") {
+		t.Fatalf("view = %q, want Plugins row focused after p", view)
 	}
 }
 
@@ -177,6 +298,14 @@ func TestPickPickerOverwriteRetainsSelectionsAcrossTypesAndAppliesAll(t *testing
 		t.Fatalf("reopened Skills selection = %#v, want [skill-b]", got)
 	}
 	update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.active || model.confirmed {
+		t.Fatalf("after Enter active = %v confirmed = %v, want menu without applying", model.active, model.confirmed)
+	}
+	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	if !model.review || model.confirmed {
+		t.Fatalf("after a review = %v confirmed = %v, want review screen", model.review, model.confirmed)
+	}
+	update(tea.KeyMsg{Type: tea.KeyEnter})
 	if !model.confirmed || model.cancelled {
 		t.Fatalf("confirmed = %v cancelled = %v, want apply only", model.confirmed, model.cancelled)
 	}
@@ -201,7 +330,11 @@ func TestPickPickerOverwriteCancelDoesNotConfirmEditedSelection(t *testing.T) {
 	model = updated.(pickPickerModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
 	model = updated.(pickPickerModel)
-
+	if !model.confirmDiscard || model.cancelled || model.confirmed {
+		t.Fatalf("confirmDiscard = %v cancelled = %v confirmed = %v, want discard prompt for staged edits", model.confirmDiscard, model.cancelled, model.confirmed)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	model = updated.(pickPickerModel)
 	if !model.cancelled || model.confirmed {
 		t.Fatalf("cancelled = %v confirmed = %v, want cancel without applying edits", model.cancelled, model.confirmed)
 	}
@@ -232,8 +365,8 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 		t.Fatalf("after first Escape active=%v search=%v cancelled=%v confirmed=%v, want browse without cancel", model.active, model.items.searchMode, model.cancelled, model.confirmed)
 	}
 	update(tea.KeyMsg{Type: tea.KeyEsc})
-	if !model.cancelled || model.confirmed {
-		t.Fatalf("after second Escape cancelled=%v confirmed=%v, want cancel only", model.cancelled, model.confirmed)
+	if model.active || !model.cancelled || model.confirmed {
+		t.Fatalf("after second Escape active=%v cancelled=%v confirmed=%v, want menu then cancel on clean exit", model.active, model.cancelled, model.confirmed)
 	}
 
 	model = newPickPickerModel(states, LibraryTypeSkill, true, "")
@@ -244,15 +377,24 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 	}
 	update(tea.KeyMsg{Type: tea.KeyEnter})
 	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	if !model.review || model.confirmed || model.cancelled {
+		t.Fatalf("checklist a review=%v confirmed=%v cancelled=%v, want review screen", model.review, model.confirmed, model.cancelled)
+	}
+	update(tea.KeyMsg{Type: tea.KeyEnter})
 	if !model.confirmed || model.cancelled {
-		t.Fatalf("checklist a confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
+		t.Fatalf("checklist a+Enter confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
 	}
 
 	model = newPickPickerModel(states, LibraryTypeSkill, true, "")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
 	model = updated.(pickPickerModel)
+	if !model.review || model.confirmed || model.cancelled {
+		t.Fatalf("type-menu a review=%v confirmed=%v cancelled=%v, want review screen", model.review, model.confirmed, model.cancelled)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(pickPickerModel)
 	if !model.confirmed || model.cancelled {
-		t.Fatalf("type-menu a confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
+		t.Fatalf("type-menu a+Enter confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
 	}
 }
 
@@ -1152,5 +1294,146 @@ func TestRunPickSkillsTUINonTTYExitsTwoWithoutManifestChanges(t *testing.T) {
 	}
 	if got := strings.Join(manifest.Skills, ","); got != "docker" {
 		t.Fatalf("manifest skills = %q, want unchanged docker", got)
+	}
+}
+
+func TestPickPickerStagedEditsSurviveTypeSwitch(t *testing.T) {
+	t.Parallel()
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"skill-a", "skill-b"}, selected: []string{"skill-a"}},
+		{typ: LibraryTypeMCP, available: []string{"db"}, selected: []string{}},
+	}, LibraryTypeSkill, false, "/project")
+	update := func(msg tea.Msg) {
+		updated, _ := model.Update(msg)
+		model = updated.(pickPickerModel)
+	}
+	update(tea.KeyMsg{Type: tea.KeyEnter})
+	update(tea.KeyMsg{Type: tea.KeySpace})
+	update(tea.KeyMsg{Type: tea.KeyDown})
+	update(tea.KeyMsg{Type: tea.KeySpace})
+	update(tea.KeyMsg{Type: tea.KeyTab})
+	update(tea.KeyMsg{Type: tea.KeyDown})
+	update(tea.KeyMsg{Type: tea.KeyDown})
+	update(tea.KeyMsg{Type: tea.KeyEnter})
+	update(tea.KeyMsg{Type: tea.KeySpace})
+	update(tea.KeyMsg{Type: tea.KeyTab})
+	if got := model.types[0].selected; !slices.Equal(got, []string{"skill-b"}) {
+		t.Fatalf("skill staged = %v, want [skill-b]", got)
+	}
+	if got := model.types[2].selected; !slices.Equal(got, []string{"db"}) {
+		t.Fatalf("mcp staged = %v, want [db]", got)
+	}
+	if model.stagedChangeCount() != 3 {
+		t.Fatalf("stagedChangeCount = %d, want 3", model.stagedChangeCount())
+	}
+}
+
+func TestPickPickerReviewShowsCanonicalChangesAndDeltas(t *testing.T) {
+	t.Parallel()
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"docker", "golang-cli"}, selected: []string{"docker"}, deltas: map[string]string{"docker": "old -> new"}},
+		{typ: LibraryTypeMCP, available: []string{"local-db"}, selected: []string{"local-db"}},
+	}, LibraryTypeSkill, false, "/project")
+	update := func(msg tea.Msg) {
+		updated, _ := model.Update(msg)
+		model = updated.(pickPickerModel)
+	}
+	update(tea.KeyMsg{Type: tea.KeyEnter})
+	update(tea.KeyMsg{Type: tea.KeyDown})
+	update(tea.KeyMsg{Type: tea.KeySpace})
+	update(tea.KeyMsg{Type: tea.KeyTab})
+	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	if !model.review {
+		t.Fatal("review not open")
+	}
+	view := model.View()
+	for _, want := range []string{"Project: /project", "Review changes", "+ skill:golang-cli", "Auto-refresh kept Library selections:", "~ skill:docker old -> new"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("review view missing %q:\n%s", want, view)
+		}
+	}
+	update(tea.KeyMsg{Type: tea.KeyEsc})
+	if model.review || model.confirmed || model.cancelled {
+		t.Fatalf("Esc from review: review=%v confirmed=%v cancelled=%v, want editing", model.review, model.confirmed, model.cancelled)
+	}
+	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	if !model.confirmed {
+		t.Fatal("y in review did not confirm")
+	}
+}
+
+func TestPickPickerDirtyCancelRequiresConfirmation(t *testing.T) {
+	t.Parallel()
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"skill-a"}, selected: []string{}},
+	}, LibraryTypeSkill, false, "")
+	update := func(msg tea.Msg) {
+		updated, _ := model.Update(msg)
+		model = updated.(pickPickerModel)
+	}
+	update(tea.KeyMsg{Type: tea.KeyEnter})
+	update(tea.KeyMsg{Type: tea.KeySpace})
+	update(tea.KeyMsg{Type: tea.KeyTab})
+	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	if !model.confirmDiscard || model.cancelled {
+		t.Fatalf("dirty q: confirmDiscard=%v cancelled=%v, want discard prompt", model.confirmDiscard, model.cancelled)
+	}
+	if !strings.Contains(model.View(), "Discard 1 staged changes? [y/N]") {
+		t.Fatalf("discard view = %q", model.View())
+	}
+	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	if model.confirmDiscard || model.cancelled {
+		t.Fatalf("n: confirmDiscard=%v cancelled=%v, want back to editing", model.confirmDiscard, model.cancelled)
+	}
+	update(tea.KeyMsg{Type: tea.KeyEsc})
+	if !model.confirmDiscard {
+		t.Fatal("dirty Esc did not prompt")
+	}
+	update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !model.cancelled {
+		t.Fatal("Ctrl+C in discard prompt did not exit")
+	}
+}
+
+func TestPickPickerCleanCancelExitsImmediately(t *testing.T) {
+	t.Parallel()
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"skill-a"}, selected: []string{}},
+	}, LibraryTypeSkill, false, "")
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	model = updated.(pickPickerModel)
+	if !model.cancelled || model.confirmDiscard {
+		t.Fatalf("clean q: cancelled=%v confirmDiscard=%v, want immediate exit", model.cancelled, model.confirmDiscard)
+	}
+}
+
+func TestSkillPickerMissingEntriesArePreselectedAndUnselectable(t *testing.T) {
+	t.Parallel()
+	model := newSkillPickerModelWithMeta([]string{"docker"}, []string{"docker", "gone"}, []string{"gone"}, nil)
+	if !model.selected["gone"] {
+		t.Fatal("missing entry not pre-selected")
+	}
+	if !strings.Contains(model.View(), "gone [missing from library]") {
+		t.Fatalf("view missing badge:\n%s", model.View())
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(skillPickerModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
+	model = updated.(skillPickerModel)
+	if !model.selected["gone"] {
+		t.Fatal("missing entry was unselected")
+	}
+}
+
+func TestSkillPickerBadgesRenderForLocalOnlyAndMachineBound(t *testing.T) {
+	t.Parallel()
+	model := newSkillPickerModelWithMeta([]string{"local-skill"}, []string{}, nil, map[string]string{"local-skill": "local-only"})
+	if !strings.Contains(model.View(), "local-skill (local-only)") {
+		t.Fatalf("view missing local-only badge:\n%s", model.View())
+	}
+	mcp := newSkillPickerModelWithMeta([]string{"local-db"}, []string{}, nil, map[string]string{"local-db": "machine-bound"})
+	if !strings.Contains(mcp.View(), "local-db (machine-bound)") {
+		t.Fatalf("view missing machine-bound badge:\n%s", mcp.View())
 	}
 }

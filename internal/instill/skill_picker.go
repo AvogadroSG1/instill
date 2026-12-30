@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -76,7 +78,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 	if !opts.Overwrite {
 		originalStates = normalizePickTypeStates(states)
 	}
-	states, typ, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Project.Root, opts.Stdin, output)
+	states, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Project.Root, opts.Stdin, output)
 	if err != nil {
 		return NewExitError(ExitGeneral, "error: pick TUI failed: "+err.Error())
 	}
@@ -108,17 +110,33 @@ func RunPickTUI(opts PickTUIOptions) error {
 		})
 	}
 
-	state, ok := pickStateByType(states, typ)
-	if !ok {
-		return NewExitError(ExitGeneral, "error: invalid library type: "+string(typ))
+	var entries []PickEntry
+	for _, state := range states {
+		previous, ok := pickStateByType(originalStates, state.typ)
+		if !ok {
+			return NewExitError(ExitGeneral, "error: invalid library type: "+string(state.typ))
+		}
+		selected := preserveHiddenSelections(previous.available, previous.selected, state.selected)
+		add, remove := selectionDiff(previous.selected, selected)
+		for _, name := range add {
+			entries = append(entries, PickEntry{Type: state.typ, Name: name})
+		}
+		for _, name := range remove {
+			entries = append(entries, PickEntry{Type: state.typ, Name: name, Remove: true})
+		}
+		// Kept Library selections are auto-refreshed on every interactive
+		// Apply, across all types, even with zero adds/removes.
+		for _, name := range selected {
+			if !slices.Contains(previous.selected, name) {
+				continue
+			}
+			if !slices.Contains(state.available, name) {
+				continue
+			}
+			entries = append(entries, PickEntry{Type: state.typ, Name: name})
+		}
 	}
-	previous, ok := pickStateByType(originalStates, typ)
-	if !ok {
-		return NewExitError(ExitGeneral, "error: invalid library type: "+string(typ))
-	}
-	selected := preserveHiddenSelections(previous.available, previous.selected, state.selected)
-	add, remove := selectionDiff(previous.selected, selected)
-	if len(add) == 0 && len(remove) == 0 {
+	if len(entries) == 0 {
 		return nil
 	}
 	if _, statErr := os.Stat(opts.Project.ManifestPath); os.IsNotExist(statErr) && !opts.TargetsSet && len(opts.Targets) == 0 {
@@ -148,9 +166,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 	return Pick(PickOptions{
 		Project:     opts.Project,
 		LibraryPath: opts.LibraryPath,
-		Add:         add,
-		Remove:      remove,
-		Type:        typ,
+		Entries:     entries,
 		Targets:     opts.Targets,
 		TargetsSet:  opts.TargetsSet,
 		Runner:      opts.Runner,
@@ -209,17 +225,25 @@ type pickTypeState struct {
 	typ       LibraryType
 	available []string
 	selected  []string
+	entries   []CatalogEntry
+	missing   []string
+	badges    map[string]string
+	deltas    map[string]string
 }
 
 type pickPickerModel struct {
-	root       string
-	types      []pickTypeState
-	typeCursor int
-	active     bool
-	overwrite  bool
-	items      skillPickerModel
-	confirmed  bool
-	cancelled  bool
+	root           string
+	types          []pickTypeState
+	initial        []pickTypeState
+	typeCursor     int
+	active         bool
+	review         bool
+	confirmDiscard bool
+	ctrlCOnce      bool
+	overwrite      bool
+	items          skillPickerModel
+	confirmed      bool
+	cancelled      bool
 }
 
 func runSkillPickerProgram(available []string, selected []string, stdin *os.File, output io.Writer) ([]string, bool, error) {
@@ -240,7 +264,7 @@ func runSkillPickerProgram(available []string, selected []string, stdin *os.File
 	return model.selectedSkills(), true, nil
 }
 
-func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, root string, stdin *os.File, output io.Writer) ([]pickTypeState, LibraryType, bool, error) {
+func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, root string, stdin *os.File, output io.Writer) ([]pickTypeState, bool, error) {
 	program := tea.NewProgram(
 		newPickPickerModel(states, initialType, overwrite, root),
 		tea.WithInput(stdin),
@@ -248,15 +272,15 @@ func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overw
 	)
 	finalModel, err := program.Run()
 	if err != nil {
-		return nil, "", false, err
+		return nil, false, err
 	}
 
 	model, ok := finalModel.(pickPickerModel)
 	if !ok || !model.confirmed {
-		return nil, "", false, nil
+		return nil, false, nil
 	}
 	model.saveCurrentItems()
-	return model.types, model.currentType(), true, nil
+	return model.types, true, nil
 }
 
 func loadPickTypeStates(project Project, libraryPath string) ([]pickTypeState, error) {
@@ -292,13 +316,235 @@ func loadPickTypeStates(project Project, libraryPath string) ([]pickTypeState, e
 		if err != nil {
 			return nil, err
 		}
-		states = append(states, pickTypeState{
+		state := pickTypeState{
 			typ:       typ,
 			available: available,
 			selected:  selected,
-		})
+			entries:   entries,
+			badges:    pickBadges(typ, entries),
+			deltas:    pickRefreshDeltas(project.Root, libraryPath, typ, manifest, entries),
+		}
+		state.missing = missingSelections(state.available, state.selected)
+		states = append(states, state)
 	}
 	return states, nil
+}
+
+func missingSelections(available []string, selected []string) []string {
+	availableSet := make(map[string]struct{}, len(available))
+	for _, name := range available {
+		availableSet[name] = struct{}{}
+	}
+	var missing []string
+	for _, name := range normalizeStringSlice(selected) {
+		if _, ok := availableSet[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
+func pickBadges(typ LibraryType, entries []CatalogEntry) map[string]string {
+	badges := make(map[string]string)
+	for _, entry := range entries {
+		switch typ {
+		case LibraryTypeSkill, LibraryTypePlugin:
+			if entry.Source == localExternalSource {
+				badges[entry.Name] = "local-only"
+			}
+		case LibraryTypeMCP:
+			if entry.Transport == "stdio" {
+				badges[entry.Name] = "machine-bound"
+			}
+		}
+	}
+	return badges
+}
+
+func pickRefreshDeltas(root string, libraryPath string, typ LibraryType, manifest APMManifest, entries []CatalogEntry) map[string]string {
+	deltas := make(map[string]string)
+	for _, entry := range entries {
+		switch typ {
+		case LibraryTypeSkill, LibraryTypePlugin:
+			var want APMDependency
+			if typ == LibraryTypeSkill {
+				want = skillDependencyFromCatalog(libraryPath, entry)
+			} else {
+				want = pluginDependencyFromCatalog(libraryPath, entry)
+			}
+			for _, have := range manifest.Dependencies.APM {
+				if apmDependenciesEqual(have, want) {
+					continue
+				}
+				if have.stableIdentity() == want.stableIdentity() {
+					if delta := apmDependencyDelta(have, want); delta != "" {
+						deltas[entry.Name] = delta
+					}
+					break
+				}
+				if have.Git == nil && want.Git == nil {
+					if matched, ok := matchCatalogEntryForLocalDependency(libraryPath, typ, have.Local, entries); ok && matched.Name == entry.Name {
+						deltas[entry.Name] = "local " + have.Local + " -> " + want.Local
+						break
+					}
+				}
+			}
+		case LibraryTypeMCP:
+			want := mcpDependencyFromCatalog(entry)
+			for _, have := range manifest.Dependencies.MCP {
+				if have.Name != entry.Name {
+					continue
+				}
+				if delta := mcpDependencyDelta(have, want); delta != "" {
+					deltas[entry.Name] = delta
+				}
+				break
+			}
+		case LibraryTypeInstruction:
+			source := filepath.Join(libraryPath, libraryTypeDir(typ), entry.Path)
+			destination := projectContentPath(root, typ, entry.Name)
+			if destination == "" {
+				continue
+			}
+			oldSHA, oldErr := fileSHA256(destination)
+			newSHA, newErr := fileSHA256(source)
+			if oldErr == nil && newErr == nil && oldSHA != newSHA {
+				deltas[entry.Name] = "sha256 " + shortSHA(oldSHA) + " -> " + shortSHA(newSHA)
+			}
+		}
+	}
+	return deltas
+}
+
+// apmDependencyDelta renders the field that actually differs between two
+// dependencies with the same stable identity (repository and path for Git
+// dependencies, cleaned local path otherwise). The identity itself is
+// equal by construction, so rendering it would show a meaningless "X -> X".
+// It returns "" when no rendered field differs, so the caller emits no
+// delta instead of an identical-identity rendering.
+func apmDependencyDelta(have, want APMDependency) string {
+	if have.Git != nil && want.Git != nil {
+		if have.Git.Ref != want.Git.Ref {
+			return "ref " + have.Git.Ref + " -> " + want.Git.Ref
+		}
+		if have.Git.Repository != want.Git.Repository {
+			return "git " + have.Git.Repository + " -> " + want.Git.Repository
+		}
+		if have.Git.Path != want.Git.Path {
+			return "git path " + have.Git.Path + " -> " + want.Git.Path
+		}
+		if have.Git.Alias != want.Git.Alias {
+			return "alias " + have.Git.Alias + " -> " + want.Git.Alias
+		}
+		if !slices.Equal(have.Git.Targets, want.Git.Targets) {
+			return "targets " + strings.Join(have.Git.Targets, ",") + " -> " + strings.Join(want.Git.Targets, ",")
+		}
+		if !reflect.DeepEqual(have.Git.Extra, want.Git.Extra) {
+			return "extra " + formatExtraMap(have.Git.Extra) + " -> " + formatExtraMap(want.Git.Extra)
+		}
+	}
+	if have.Local != want.Local {
+		return "local " + have.Local + " -> " + want.Local
+	}
+	if (have.LocalOptions == nil) != (want.LocalOptions == nil) {
+		return "local options " + formatLocalOptions(have.LocalOptions) + " -> " + formatLocalOptions(want.LocalOptions)
+	}
+	if have.LocalOptions != nil && want.LocalOptions != nil {
+		if have.LocalOptions.Alias != want.LocalOptions.Alias {
+			return "alias " + have.LocalOptions.Alias + " -> " + want.LocalOptions.Alias
+		}
+		if !slices.Equal(have.LocalOptions.Skills, want.LocalOptions.Skills) {
+			return "skills " + strings.Join(have.LocalOptions.Skills, ",") + " -> " + strings.Join(want.LocalOptions.Skills, ",")
+		}
+		if !slices.Equal(have.LocalOptions.Targets, want.LocalOptions.Targets) {
+			return "targets " + strings.Join(have.LocalOptions.Targets, ",") + " -> " + strings.Join(want.LocalOptions.Targets, ",")
+		}
+		if !reflect.DeepEqual(have.LocalOptions.Extra, want.LocalOptions.Extra) {
+			return "extra " + formatExtraMap(have.LocalOptions.Extra) + " -> " + formatExtraMap(want.LocalOptions.Extra)
+		}
+	}
+	return ""
+}
+
+// mcpDependencyDelta renders the field that actually differs between the
+// manifest entry and the catalog-built dependency. It returns "" when no
+// rendered field differs, so the caller emits no delta instead of an
+// identical "command args -> command args" rendering.
+func mcpDependencyDelta(have, want MCPDependency) string {
+	if have.Command != want.Command || !slices.Equal(have.Args, want.Args) {
+		return fmt.Sprintf("%s %s -> %s %s", have.Command, strings.Join(have.Args, " "), want.Command, strings.Join(want.Args, " "))
+	}
+	if have.URL != want.URL {
+		return "url " + have.URL + " -> " + want.URL
+	}
+	if have.Transport != want.Transport {
+		return "transport " + have.Transport + " -> " + want.Transport
+	}
+	return ""
+}
+
+// formatExtraMap renders an inline Extra map deterministically (sorted
+// keys) so delta strings are stable across runs.
+func formatExtraMap(extra map[string]any) string {
+	if len(extra) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(extra))
+	for key := range extra {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+"="+fmt.Sprintf("%v", extra[key]))
+	}
+	return strings.Join(parts, ",")
+}
+
+// formatLocalOptions renders a LocalDependencyOptions for the nil-vs-set
+// delta case; nil renders as "".
+func formatLocalOptions(options *LocalDependencyOptions) string {
+	if options == nil {
+		return ""
+	}
+	parts := []string{
+		"alias=" + options.Alias,
+		"skills=" + strings.Join(options.Skills, ","),
+		"targets=" + strings.Join(options.Targets, ","),
+		"extra=" + formatExtraMap(options.Extra),
+	}
+	return strings.Join(parts, " ")
+}
+
+// apmDependenciesEqual compares dependencies by value, dereferencing the
+// Git and LocalOptions pointers, so a manifest entry parsed from disk
+// compares equal to a freshly built catalog dependency with the same
+// fields. Struct == would always report inequality for pointer-bearing
+// dependencies even when every field matches.
+func apmDependenciesEqual(have, want APMDependency) bool {
+	if have.Local != want.Local {
+		return false
+	}
+	if (have.Git == nil) != (want.Git == nil) {
+		return false
+	}
+	if have.Git != nil && !reflect.DeepEqual(*have.Git, *want.Git) {
+		return false
+	}
+	if (have.LocalOptions == nil) != (want.LocalOptions == nil) {
+		return false
+	}
+	if have.LocalOptions != nil && !reflect.DeepEqual(*have.LocalOptions, *want.LocalOptions) {
+		return false
+	}
+	return true
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
 }
 
 func currentProjectTypeSelection(project Project, libraryPath string, typ LibraryType, manifest APMManifest, entries []CatalogEntry) ([]string, error) {
@@ -348,11 +594,23 @@ func newPickPickerModel(states []pickTypeState, initialType LibraryType, overwri
 	model := pickPickerModel{
 		root:       root,
 		types:      normalized,
+		initial:    clonePickTypeStates(normalized),
 		typeCursor: cursor,
 		overwrite:  overwrite,
 	}
 	model.items = model.itemModel()
 	return model
+}
+
+func clonePickTypeStates(states []pickTypeState) []pickTypeState {
+	cloned := make([]pickTypeState, len(states))
+	for i, state := range states {
+		state.available = slices.Clone(state.available)
+		state.selected = slices.Clone(state.selected)
+		state.missing = slices.Clone(state.missing)
+		cloned[i] = state
+	}
+	return cloned
 }
 
 func normalizePickTypeStates(states []pickTypeState) []pickTypeState {
@@ -381,39 +639,104 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-
+	if m.confirmDiscard {
+		switch {
+		case key.Type == tea.KeyCtrlC:
+			m.cancelled = true
+			return m, tea.Quit
+		case key.Type == tea.KeyRunes && (key.String() == "y" || key.String() == "Y"):
+			m.cancelled = true
+			return m, tea.Quit
+		case key.Type == tea.KeyRunes && key.String() == "n":
+			m.confirmDiscard = false
+		case key.Type == tea.KeyEsc:
+			m.confirmDiscard = false
+		}
+		return m, nil
+	}
+	if m.review {
+		switch key.Type {
+		case tea.KeyCtrlC:
+			if m.ctrlCOnce {
+				m.cancelled = true
+				return m, tea.Quit
+			}
+			m.ctrlCOnce = true
+			return m, nil
+		case tea.KeyEnter:
+			m.confirmed = true
+			return m, tea.Quit
+		case tea.KeyEsc:
+			m.review = false
+			return m, nil
+		case tea.KeyRunes:
+			switch key.String() {
+			case "y", "Y":
+				m.confirmed = true
+				return m, tea.Quit
+			case "q":
+				if m.stagedChangeCount() > 0 {
+					m.confirmDiscard = true
+					return m, nil
+				}
+				m.cancelled = true
+				return m, tea.Quit
+			}
+		}
+		return m, nil
+	}
 	if m.active {
 		switch key.Type {
 		case tea.KeyCtrlC:
-			m.cancelled = true
-			return m, tea.Quit
-		case tea.KeyTab:
-			if m.overwrite {
-				m.saveCurrentItems()
-				m.active = false
-				return m, nil
-			}
-		case tea.KeyRunes:
-			if m.overwrite && !m.items.searchMode && key.String() == "a" {
-				m.saveCurrentItems()
-				m.confirmed = true
+			if m.ctrlCOnce {
+				m.cancelled = true
 				return m, tea.Quit
+			}
+			m.ctrlCOnce = true
+			return m, nil
+		case tea.KeyTab:
+			m.saveCurrentItems()
+			m.active = false
+			return m, nil
+		case tea.KeyRunes:
+			if !m.items.searchMode && key.String() == "a" {
+				m.saveCurrentItems()
+				m.review = true
+				return m, nil
 			}
 		}
 		updated, cmd := m.items.Update(msg)
 		m.items = updated.(skillPickerModel)
 		if m.items.confirmed {
 			m.saveCurrentItems()
-			m.confirmed = true
+			m.active = false
+			return m, nil
 		}
 		if m.items.cancelled {
+			m.saveCurrentItems()
+			m.active = false
+			if m.stagedChangeCount() > 0 {
+				m.confirmDiscard = true
+				return m, nil
+			}
 			m.cancelled = true
+			return m, tea.Quit
 		}
 		return m, cmd
 	}
 
 	switch key.Type {
-	case tea.KeyCtrlC, tea.KeyEsc:
+	case tea.KeyCtrlC:
+		if m.ctrlCOnce {
+			m.cancelled = true
+			return m, tea.Quit
+		}
+		m.ctrlCOnce = true
+	case tea.KeyEsc:
+		if m.stagedChangeCount() > 0 {
+			m.confirmDiscard = true
+			return m, nil
+		}
 		m.cancelled = true
 		return m, tea.Quit
 	case tea.KeyEnter, tea.KeyRight:
@@ -426,13 +749,14 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyRunes:
 		switch key.String() {
 		case "q":
+			if m.stagedChangeCount() > 0 {
+				m.confirmDiscard = true
+				return m, nil
+			}
 			m.cancelled = true
 			return m, tea.Quit
-		case "a":
-			if m.overwrite {
-				m.confirmed = true
-				return m, tea.Quit
-			}
+		case "a", "r":
+			m.review = true
 		case "j":
 			m.moveType(1)
 		case "k":
@@ -445,10 +769,69 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.focusType(LibraryTypeMCP)
 		case "i":
 			m.focusType(LibraryTypeInstruction)
+		case "p":
+			m.focusType(LibraryTypePlugin)
 		}
 	}
 
 	return m, nil
+}
+
+func (m pickPickerModel) stagedChangeCount() int {
+	count := 0
+	for i, state := range m.types {
+		if i >= len(m.initial) {
+			continue
+		}
+		add, remove := selectionDiff(m.initial[i].selected, state.selected)
+		count += len(add) + len(remove)
+	}
+	return count
+}
+
+func (m pickPickerModel) stagedChanges() (adds []string, removes []string) {
+	for i, state := range m.types {
+		if i >= len(m.initial) {
+			continue
+		}
+		add, remove := selectionDiff(m.initial[i].selected, state.selected)
+		for _, name := range add {
+			adds = append(adds, string(state.typ)+":"+name)
+		}
+		for _, name := range remove {
+			removes = append(removes, string(state.typ)+":"+name)
+		}
+	}
+	return adds, removes
+}
+
+func (m pickPickerModel) keptRefreshDeltas() []string {
+	var lines []string
+	for i, state := range m.types {
+		if i >= len(m.initial) {
+			continue
+		}
+		initialSet := make(map[string]struct{}, len(m.initial[i].selected))
+		for _, name := range m.initial[i].selected {
+			initialSet[name] = struct{}{}
+		}
+		availableSet := make(map[string]struct{}, len(state.available))
+		for _, name := range state.available {
+			availableSet[name] = struct{}{}
+		}
+		for _, name := range state.selected {
+			if _, was := initialSet[name]; !was {
+				continue
+			}
+			if _, ok := availableSet[name]; !ok {
+				continue
+			}
+			if delta, ok := state.deltas[name]; ok {
+				lines = append(lines, string(state.typ)+":"+name+" "+delta)
+			}
+		}
+	}
+	return lines
 }
 
 func (m pickPickerModel) View() string {
@@ -459,13 +842,36 @@ func (m pickPickerModel) View() string {
 	if m.overwrite {
 		builder.WriteString("WARNING: overwrite replaces the complete project selection. Package/MCP declarations and project Skill/Plugin/MCP/agent/command/rule/hook content not represented by the selection will be removed.\n")
 	}
+	if m.confirmDiscard {
+		_, _ = fmt.Fprintf(&builder, "Discard %d staged changes? [y/N]\n", m.stagedChangeCount())
+		return builder.String()
+	}
+	if m.review {
+		builder.WriteString("Review changes\n")
+		adds, removes := m.stagedChanges()
+		if len(adds) == 0 && len(removes) == 0 {
+			builder.WriteString("No staged changes\n")
+		} else {
+			for _, add := range adds {
+				builder.WriteString("+ " + add + "\n")
+			}
+			for _, remove := range removes {
+				builder.WriteString("- " + remove + "\n")
+			}
+		}
+		if deltas := m.keptRefreshDeltas(); len(deltas) > 0 {
+			builder.WriteString("Auto-refresh kept Library selections:\n")
+			for _, delta := range deltas {
+				builder.WriteString("~ " + delta + "\n")
+			}
+		}
+		builder.WriteString("Enter/y applies, Esc returns to editing\n")
+		return builder.String()
+	}
 	if m.active {
 		builder.WriteString(pickTypeLabel(m.currentType()) + "\n")
 		builder.WriteString(m.items.View())
-		builder.WriteString("a applies selection\n")
-		if m.overwrite {
-			builder.WriteString("Tab saves this type and returns to the type menu\n")
-		}
+		builder.WriteString("a opens review, Enter/Tab/Esc saves this type and returns to the type menu\n")
 		return builder.String()
 	}
 
@@ -475,12 +881,14 @@ func (m pickPickerModel) View() string {
 		if i == m.typeCursor {
 			prefix = "▶ "
 		}
-		_, _ = fmt.Fprintf(&builder, "%s%s (%d available, %d installed)\n", prefix, pickTypeLabel(state.typ), len(state.available), len(state.selected))
+		staged := 0
+		if i < len(m.initial) {
+			add, remove := selectionDiff(m.initial[i].selected, state.selected)
+			staged = len(add) + len(remove)
+		}
+		_, _ = fmt.Fprintf(&builder, "%s%s (%d available, %d installed, %d staged)\n", prefix, pickTypeLabel(state.typ), len(state.available), len(state.selected), staged)
 	}
-	builder.WriteString("Enter selects type, s/m/i/p jumps, q/Esc cancels\n")
-	if m.overwrite {
-		builder.WriteString("a applies the complete selection\n")
-	}
+	builder.WriteString("Enter selects type, a/r opens review, s/m/i/p jumps, q/Esc cancels\n")
 	return builder.String()
 }
 
@@ -520,7 +928,7 @@ func (m *pickPickerModel) saveCurrentItems() {
 
 func (m pickPickerModel) itemModel() skillPickerModel {
 	state := m.currentState()
-	return newSkillPickerModel(state.available, state.selected)
+	return newSkillPickerModelWithMeta(state.available, state.selected, state.missing, state.badges)
 }
 
 func pickTypeIndex(states []pickTypeState, typ LibraryType) int {
@@ -611,6 +1019,8 @@ func pickTypeLabel(typ LibraryType) string {
 type skillPickerModel struct {
 	skills         []string
 	selected       map[string]bool
+	missing        map[string]bool
+	badges         map[string]string
 	categories     []string
 	tree           *categoryNode
 	categoryPath   []string
@@ -692,9 +1102,26 @@ func (n *categoryNode) immediateSkills(path []string) []string {
 }
 
 func newSkillPickerModel(skills []string, selected []string) skillPickerModel {
+	return newSkillPickerModelWithMeta(skills, selected, nil, nil)
+}
+
+func newSkillPickerModelWithMeta(skills []string, selected []string, missing []string, badges map[string]string) skillPickerModel {
 	available := make(map[string]struct{}, len(skills))
 	for _, skill := range skills {
 		available[skill] = struct{}{}
+	}
+	missingSet := make(map[string]bool, len(missing))
+	for _, name := range missing {
+		missingSet[name] = true
+		if _, ok := available[name]; !ok {
+			available[name] = struct{}{}
+		}
+	}
+	all := append([]string{}, skills...)
+	for _, name := range missing {
+		if !slices.Contains(all, name) {
+			all = append(all, name)
+		}
 	}
 	selection := make(map[string]bool, len(selected))
 	for _, skill := range selected {
@@ -702,10 +1129,12 @@ func newSkillPickerModel(skills []string, selected []string) skillPickerModel {
 			selection[skill] = true
 		}
 	}
-	tree := buildCategoryTree(skills)
+	tree := buildCategoryTree(all)
 	return skillPickerModel{
-		skills:      append([]string{}, skills...),
+		skills:      all,
 		selected:    selection,
+		missing:     missingSet,
+		badges:      badges,
 		tree:        tree,
 		categories:  categoryPaneEntries(tree.subcategoryNames(nil)),
 		focusedPane: skillPickerSkillsPane,
@@ -941,6 +1370,11 @@ func (m *skillPickerModel) toggleCurrent() {
 		cursor = m.searchCursor
 	}
 	skill := visible[cursor]
+	if m.missing[skill] {
+		// Library-owned selections missing from the Library stay pre-selected
+		// and cannot be unselected here; they are kept on Apply.
+		return
+	}
 	m.selected[skill] = !m.selected[skill]
 	if !m.selected[skill] {
 		delete(m.selected, skill)
@@ -983,7 +1417,13 @@ func (m skillPickerModel) skillPaneLines(visible []string) []string {
 		if m.selected[visible[i]] {
 			marker = "[✓]"
 		}
-		lines = append(lines, prefix+marker+" "+visible[i])
+		label := visible[i]
+		if m.missing[visible[i]] {
+			label += " [missing from library]"
+		} else if badge, ok := m.badges[visible[i]]; ok {
+			label += " (" + badge + ")"
+		}
+		lines = append(lines, prefix+marker+" "+label)
 	}
 	return lines
 }
@@ -992,7 +1432,6 @@ func (m skillPickerModel) searchPaneLines(visible []string) []string {
 	if len(visible) == 0 {
 		return []string{"No matching skills"}
 	}
-
 	start := 0
 	if m.searchCursor >= skillPickerPageSize {
 		start = m.searchCursor - skillPickerPageSize + 1
@@ -1001,7 +1440,6 @@ func (m skillPickerModel) searchPaneLines(visible []string) []string {
 	if end > len(visible) {
 		end = len(visible)
 	}
-
 	lines := make([]string, 0, end-start)
 	for i := start; i < end; i++ {
 		prefix := "  "
@@ -1012,7 +1450,13 @@ func (m skillPickerModel) searchPaneLines(visible []string) []string {
 		if m.selected[visible[i]] {
 			marker = "[✓]"
 		}
-		lines = append(lines, prefix+marker+" "+visible[i])
+		label := visible[i]
+		if m.missing[visible[i]] {
+			label += " [missing from library]"
+		} else if badge, ok := m.badges[visible[i]]; ok {
+			label += " (" + badge + ")"
+		}
+		lines = append(lines, prefix+marker+" "+label)
 	}
 	return lines
 }
