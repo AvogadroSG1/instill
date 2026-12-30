@@ -30,6 +30,7 @@ func AddRemoteSkillWithOptions(ctx context.Context, root, repository string, run
 	if err != nil {
 		return err
 	}
+	entry.RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
 	if err := boundedContextError(boundedCtx, entry.Repository); err != nil {
 		return err
 	}
@@ -192,7 +193,12 @@ func isCanonicalRemoteSkill(entry CatalogEntry) bool {
 		return false
 	}
 	parsed, err := parseGitRepository(entry.Repository)
-	if err != nil || parsed.repoPath == "" || lastPathSegment(parsed.repoPath) != entry.Name {
+	if err != nil || parsed.repoPath == "" {
+		return false
+	}
+	// Namespaced names belong to skill repositories only; a standalone
+	// remote skill is identified by a single-segment name.
+	if strings.Contains(entry.Name, "/") {
 		return false
 	}
 	packagePath := normalizedGitPath(entry.Path)

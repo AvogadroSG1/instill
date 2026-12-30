@@ -1,6 +1,11 @@
 package cli
 
 import (
+	"bufio"
+	"fmt"
+	"io"
+	"strings"
+
 	"github.com/AvogadroSG1/instill/internal/instill"
 	"github.com/spf13/cobra"
 )
@@ -120,7 +125,8 @@ func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 
 func newLibraryUpdateCommand(cfg commandConfig) *cobra.Command {
 	var typ instill.LibraryType
-	var name string
+	var name, ref string
+	var all, dryRun, yes, acceptMove bool
 	command := &cobra.Command{
 		Use:   "update",
 		Short: "Refresh a remote skill or plugin default-branch commit pin",
@@ -130,11 +136,25 @@ func newLibraryUpdateCommand(cfg commandConfig) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			options := instill.UpdateOptions{Ref: ref, DryRun: dryRun, Yes: yes, AcceptMove: acceptMove}
+			confirm, err := updateConfirm(cfg, options)
+			if err != nil {
+				return err
+			}
+			if all {
+				return instill.UpdateAllLibrary(cmd.Context(), libraryPath, cfg.runner, options, confirm)
+			}
+			if typ == "" {
+				return instill.NewExitError(instill.ExitGeneral, "error: required flag(s) \"type\" not set")
+			}
+			if name == "" {
+				return instill.NewExitError(instill.ExitGeneral, "error: required flag(s) \"name\" not set")
+			}
 			switch typ {
 			case instill.LibraryTypeSkill:
-				return instill.UpdateRemoteSkill(cmd.Context(), libraryPath, name, cfg.runner)
+				return instill.UpdateRemoteSkillWithOptions(cmd.Context(), libraryPath, name, cfg.runner, options, confirm)
 			case instill.LibraryTypePlugin:
-				return instill.UpdateRemotePlugin(cmd.Context(), libraryPath, name, cfg.runner)
+				return instill.UpdateRemotePluginWithOptions(cmd.Context(), libraryPath, name, cfg.runner, options, confirm)
 			default:
 				return instill.NewExitError(instill.ExitGeneral, "error: update --type is only supported for skills and plugins; refresh plugin marketplaces with 'instill library update plugin-marketplace <name>'")
 			}
@@ -142,10 +162,55 @@ func newLibraryUpdateCommand(cfg commandConfig) *cobra.Command {
 	}
 	command.Flags().Var(newLibraryTypeValue(&typ), "type", "catalog type: skill or plugin")
 	command.Flags().StringVar(&name, "name", "", "remote skill or plugin name")
-	_ = command.MarkFlagRequired("type")
-	_ = command.MarkFlagRequired("name")
+	command.Flags().StringVar(&ref, "ref", "", "branch, tag, or 40-character commit SHA to resolve instead of the default branch")
+	command.Flags().BoolVar(&all, "all", false, "refresh every eligible remote source")
+	command.Flags().BoolVar(&dryRun, "dry-run", false, "show the diff-review summary without changing the catalog")
+	command.Flags().BoolVar(&yes, "yes", false, "accept pin changes without prompting")
+	command.Flags().BoolVar(&acceptMove, "accept-move", false, "accept a package subpath move")
+	// --type/--name are validated in RunE only when --all is absent, so
+	// `library update --all` reaches UpdateAllLibrary.
 	command.AddCommand(newLibraryUpdatePluginMarketplaceCommand(cfg))
+	command.AddCommand(newLibraryUpdateSkillRepoCommand(cfg))
 	return command
+}
+
+// updateConfirm builds the confirmation callback for a gated update.
+// --yes accepts unconditionally; a TTY prompts "Update Library pin? [y/N]"
+// after printing the summary; a non-TTY without --yes returns a nil
+// confirm so the library fails cleanly naming --yes. When neither stdin
+// nor an isTTY probe is configured (legacy callers), accept unprompted.
+func updateConfirm(cfg commandConfig, options instill.UpdateOptions) (instill.ConfirmUpdate, error) {
+	if options.Yes {
+		return func(string) (bool, error) { return true, nil }, nil
+	}
+	if cfg.stdin == nil && cfg.isTTY == nil {
+		return func(string) (bool, error) { return true, nil }, nil
+	}
+	isTTY := cfg.isTTY
+	if isTTY == nil {
+		isTTY = instill.IsTerminal
+	}
+	if cfg.stdin == nil || !isTTY(cfg.stdin) {
+		return nil, nil
+	}
+	return func(summary string) (bool, error) {
+		if _, err := fmt.Fprintln(cfg.stdout, summary); err != nil {
+			return false, instill.NewExitError(instill.ExitFilesystem, "error: cannot write output: "+err.Error())
+		}
+		if _, err := fmt.Fprint(cfg.stdout, "Update Library pin? [y/N] "); err != nil {
+			return false, instill.NewExitError(instill.ExitFilesystem, "error: cannot write output: "+err.Error())
+		}
+		line, err := bufio.NewReader(cfg.stdin).ReadString('\n')
+		if err != nil && err != io.EOF {
+			return false, instill.NewExitError(instill.ExitGeneral, "error: cannot read confirmation: "+err.Error())
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+			return true, nil
+		default:
+			return false, nil
+		}
+	}, nil
 }
 
 func newLibraryAddPluginMarketplaceCommand(cfg commandConfig) *cobra.Command {
@@ -199,7 +264,9 @@ func newLibraryAddSkillRepoCommand(cfg commandConfig) *cobra.Command {
 }
 
 func newLibraryUpdatePluginMarketplaceCommand(cfg commandConfig) *cobra.Command {
-	return &cobra.Command{
+	var ref string
+	var dryRun, yes, acceptMove bool
+	command := &cobra.Command{
 		Use:   "plugin-marketplace <name>",
 		Short: "Download the latest commit of a library plugin marketplace",
 		Args:  cobra.ExactArgs(1),
@@ -208,9 +275,46 @@ func newLibraryUpdatePluginMarketplaceCommand(cfg commandConfig) *cobra.Command 
 			if err != nil {
 				return err
 			}
-			return instill.UpdatePluginMarketplace(cmd.Context(), libraryPath, args[0], cfg.runner, cfg.stdout)
+			options := instill.UpdateOptions{Ref: ref, DryRun: dryRun, Yes: yes, AcceptMove: acceptMove}
+			confirm, err := updateConfirm(cfg, options)
+			if err != nil {
+				return err
+			}
+			return instill.UpdatePluginMarketplaceWithOptions(cmd.Context(), libraryPath, args[0], cfg.runner, options, confirm)
 		},
 	}
+	command.Flags().StringVar(&ref, "ref", "", "branch, tag, or 40-character commit SHA to resolve instead of the default branch")
+	command.Flags().BoolVar(&dryRun, "dry-run", false, "show the diff-review summary without changing the catalog")
+	command.Flags().BoolVar(&yes, "yes", false, "accept pin changes without prompting")
+	command.Flags().BoolVar(&acceptMove, "accept-move", false, "accept a package subpath move")
+	return command
+}
+
+func newLibraryUpdateSkillRepoCommand(cfg commandConfig) *cobra.Command {
+	var ref string
+	var dryRun, yes, acceptMove bool
+	command := &cobra.Command{
+		Use:   "skill-repo <name>",
+		Short: "Refresh every skill from a library skill repository",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			libraryPath, err := instill.ResolveLibraryPath(instill.ConfigResolverOptions{Stdin: cfg.stdin, Stderr: cfg.stderr})
+			if err != nil {
+				return err
+			}
+			options := instill.UpdateOptions{Ref: ref, DryRun: dryRun, Yes: yes, AcceptMove: acceptMove}
+			confirm, err := updateConfirm(cfg, options)
+			if err != nil {
+				return err
+			}
+			return instill.UpdateSkillRepo(cmd.Context(), libraryPath, args[0], cfg.runner, options, confirm)
+		},
+	}
+	command.Flags().StringVar(&ref, "ref", "", "branch, tag, or 40-character commit SHA to resolve instead of the default branch")
+	command.Flags().BoolVar(&dryRun, "dry-run", false, "show the diff-review summary without changing the catalog")
+	command.Flags().BoolVar(&yes, "yes", false, "accept pin changes without prompting")
+	command.Flags().BoolVar(&acceptMove, "accept-move", false, "accept a package subpath move")
+	return command
 }
 
 func newLibraryShowCommand(cfg commandConfig) *cobra.Command {

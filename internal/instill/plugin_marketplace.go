@@ -67,6 +67,7 @@ type codexMarketplaceSource struct {
 type pluginMarketplaceSourceRef struct {
 	repository string
 	format     PluginMarketplaceFormat
+	ref        string
 }
 
 // marketplaceDownload is the result of resolving a marketplace repository
@@ -183,15 +184,16 @@ func UpdatePluginMarketplace(ctx context.Context, root, name string, runner Comm
 	return writeMarketplaceReport(stdout, append(dl.skipped, fmt.Sprintf("updated plugin marketplace %s to %s: %d plugins", name, dl.sha[:12], len(dl.entries))))
 }
 
-// downloadPluginMarketplace checks out the default-branch commit of
-// repository into an ephemeral temporary directory outside the library,
-// resolves its plugins, and removes the checkout. Reachability validation
-// is skipped: the marketplace index is read from the pinned snapshot.
+// downloadPluginMarketplace checks out the commit for source.ref (or the
+// default-branch HEAD when ref is empty) into an ephemeral temporary
+// directory outside the library, resolves its plugins, and removes the
+// checkout. Reachability validation is skipped: the marketplace index is
+// read from the pinned snapshot.
 func downloadPluginMarketplace(ctx context.Context, source pluginMarketplaceSourceRef, runner CommandRunner) (*marketplaceDownload, error) {
 	if source.format != "" && source.format != PluginMarketplaceFormatClaude && source.format != PluginMarketplaceFormatCodex {
 		return nil, NewExitError(ExitGeneral, "error: unsupported plugin marketplace format: "+string(source.format))
 	}
-	snapshot, url, err := openGitSnapshotWithOptions(ctx, source.repository, "", runner, false)
+	snapshot, url, err := openGitSnapshotWithOptions(ctx, source.repository, source.ref, runner, false)
 	if err != nil {
 		return nil, err
 	}

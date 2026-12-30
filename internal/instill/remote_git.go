@@ -275,25 +275,77 @@ func openGitSnapshotWithOptions(ctx context.Context, repository, ref string, run
 			}
 		}
 	}
-	dir, err := os.MkdirTemp("", "instill-git-")
+	snapshot, err := initGitSnapshot(ctx, executor, runner, parsed, sha)
 	if err != nil {
-		return nil, "", NewExitError(ExitFilesystem, "error: cannot create temporary git directory: "+err.Error())
+		return nil, "", err
 	}
-	snapshot := &gitSnapshot{ctx: ctx, dir: dir, sha: sha, url: url, runner: runner, executor: executor, parsed: parsed}
 	var output []byte
-	if output, err = runGitBounded(ctx, executor, runner, "git", "init", dir); err != nil {
-		snapshot.close()
-		return nil, "", classifyGitError(err, output, url)
-	}
-	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", dir, "remote", "add", "origin", url); err != nil {
-		snapshot.close()
-		return nil, "", classifyGitError(err, output, url)
-	}
-	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", dir, "fetch", "--depth", "1", "origin", sha); err != nil {
+	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--depth", "1", "origin", sha); err != nil {
 		snapshot.close()
 		return nil, "", classifyGitError(err, output, url)
 	}
 	return snapshot, url, nil
+}
+
+// openGitSnapshotWithSHAs opens one snapshot fetching every given SHA with
+// its own shallow fetch, so range queries (rev-list/log/diff old..new) have
+// both endpoints present. snapshot.sha is the last SHA. Use this for
+// diff-review paths; single-pin resolution keeps openGitSnapshotWithOptions.
+func openGitSnapshotWithSHAs(ctx context.Context, repository string, shas []string, runner CommandRunner) (*gitSnapshot, string, error) {
+	parsed, err := parseGitRepository(repository)
+	if err != nil {
+		return nil, "", err
+	}
+	url := parsed.cloneURL
+	var executor *boundedGitExecutor
+	if runner == nil {
+		executor = newBoundedGitExecutor(ctx)
+		runner = executor.run
+	}
+	var unique []string
+	seen := make(map[string]bool, len(shas))
+	for _, sha := range shas {
+		if sha == "" || seen[sha] {
+			continue
+		}
+		seen[sha] = true
+		unique = append(unique, sha)
+	}
+	if len(unique) == 0 {
+		return nil, "", NewExitError(ExitGeneral, "error: no commit SHA to fetch for repository "+url)
+	}
+	snapshot, err := initGitSnapshot(ctx, executor, runner, parsed, unique[len(unique)-1])
+	if err != nil {
+		return nil, "", err
+	}
+	for _, sha := range unique {
+		var output []byte
+		if output, err = runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--depth", "1", "origin", sha); err != nil {
+			snapshot.close()
+			return nil, "", classifyGitError(err, output, url)
+		}
+	}
+	return snapshot, url, nil
+}
+
+// initGitSnapshot creates a temporary directory with origin added, ready
+// for shallow fetches. The caller owns fetching and closing it.
+func initGitSnapshot(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, parsed parsedGitRepository, sha string) (*gitSnapshot, error) {
+	dir, err := os.MkdirTemp("", "instill-git-")
+	if err != nil {
+		return nil, NewExitError(ExitFilesystem, "error: cannot create temporary git directory: "+err.Error())
+	}
+	snapshot := &gitSnapshot{ctx: ctx, dir: dir, sha: sha, url: parsed.cloneURL, runner: runner, executor: executor, parsed: parsed}
+	var output []byte
+	if output, err = runGitBounded(ctx, executor, runner, "git", "init", dir); err != nil {
+		snapshot.close()
+		return nil, classifyGitError(err, output, parsed.cloneURL)
+	}
+	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", dir, "remote", "add", "origin", parsed.cloneURL); err != nil {
+		snapshot.close()
+		return nil, classifyGitError(err, output, parsed.cloneURL)
+	}
+	return snapshot, nil
 }
 
 // validateSHAReachable requires sha to appear on a refs/heads/* or
@@ -447,6 +499,64 @@ func (s *gitSnapshot) fileExists(file string) bool {
 		return false
 	}
 	return strings.TrimSpace(string(output)) != ""
+}
+
+// commitCount returns the number of commits in oldSHA..newSHA.
+func (s *gitSnapshot) commitCount(oldSHA, newSHA string) (int, error) {
+	output, err := s.run("-C", s.dir, "rev-list", "--count", oldSHA+".."+newSHA)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return 0, err
+		}
+		return 0, NewExitError(ExitGeneral, "error: cannot count commits between "+oldSHA+" and "+newSHA+": "+strings.TrimSpace(string(output)))
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil || count < 0 {
+		return 0, NewExitError(ExitGeneral, "error: cannot count commits between "+oldSHA+" and "+newSHA)
+	}
+	return count, nil
+}
+
+// commitSubjects returns the commit subjects in oldSHA..newSHA, oldest first.
+func (s *gitSnapshot) commitSubjects(oldSHA, newSHA string) ([]string, error) {
+	output, err := s.run("-C", s.dir, "log", "--format=%s", "--reverse", oldSHA+".."+newSHA)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return nil, err
+		}
+		return nil, NewExitError(ExitGeneral, "error: cannot list commits between "+oldSHA+" and "+newSHA+": "+strings.TrimSpace(string(output)))
+	}
+	var subjects []string
+	for _, line := range strings.Split(string(output), "\n") {
+		if line != "" {
+			subjects = append(subjects, line)
+		}
+	}
+	return subjects, nil
+}
+
+// changedFiles returns the files changed between oldSHA and newSHA, scoped
+// to subpath when it is not "." or empty (repo scope otherwise).
+func (s *gitSnapshot) changedFiles(oldSHA, newSHA, subpath string) ([]string, error) {
+	args := []string{"-C", s.dir, "diff", "--name-only", oldSHA, newSHA}
+	if subpath != "" && subpath != "." {
+		args = append(args, "--", subpath)
+	}
+	output, err := s.run(args...)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return nil, err
+		}
+		return nil, NewExitError(ExitGeneral, "error: cannot diff "+oldSHA+" and "+newSHA+": "+strings.TrimSpace(string(output)))
+	}
+	var files []string
+	for _, line := range strings.Split(string(output), "\n") {
+		if line != "" {
+			files = append(files, line)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
 }
 
 func remoteHeadSHA(output string) (string, error) {

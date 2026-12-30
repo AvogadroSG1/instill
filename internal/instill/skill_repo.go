@@ -108,6 +108,9 @@ func AddSkillRepo(ctx context.Context, root, repository string, runner CommandRu
 	if err != nil {
 		return err
 	}
+	for i := range entries {
+		entries[i].RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
+	}
 	// A SKILL.md at the scan root has no path below it, so a non-basename
 	// prefix would produce a single-segment name that no catalog validator
 	// accepts. Reject it here, before any catalog or sidecar write, instead

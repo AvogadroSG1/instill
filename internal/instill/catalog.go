@@ -56,6 +56,11 @@ type CatalogEntry struct {
 	Repository        string
 	Ref               string
 	MarketplaceFormat PluginMarketplaceFormat
+	// RefTracking records how a git pin was chosen at add time: "fixed" for a
+	// literal tag or 40-character SHA, "branch" for a branch name. Empty is
+	// the branch-tracking default. A fixed pin is a no-op for update unless
+	// UpdateOptions.Ref is explicitly passed.
+	RefTracking string
 }
 
 func matchCatalogEntryForLocalDependency(libraryPath string, typ LibraryType, localPath string, catalog []CatalogEntry) (CatalogEntry, bool) {
@@ -305,7 +310,7 @@ func commonTrailingPathSegments(first, second string) int {
 // error. Structural problems (unreadable file, bad CSV, invalid header,
 // unparsable row) still error.
 func loadCatalogUnvalidated(root string, typ LibraryType) ([]CatalogEntry, error) {
-	path, headers, err := catalogFileSpec(root, typ)
+	path, headers, err := catalogFileSpecResolved(root, typ)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +323,9 @@ func loadCatalogUnvalidated(root string, typ LibraryType) ([]CatalogEntry, error
 		return nil, NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read catalog: %v", err))
 	}
 
-	rows, err := csv.NewReader(bytes.NewReader(data)).ReadAll()
+	reader := csv.NewReader(bytes.NewReader(data))
+	reader.FieldsPerRecord = -1
+	rows, err := reader.ReadAll()
 	if err != nil {
 		return nil, NewExitError(ExitGeneral, fmt.Sprintf("error: malformed catalog: %v", err))
 	}
@@ -357,12 +364,12 @@ func LoadCatalog(root string, typ LibraryType) ([]CatalogEntry, error) {
 }
 
 func catalogExists(root string, typ LibraryType) (bool, error) {
-	path, _, err := catalogFileSpec(root, typ)
+	path, _, err := catalogFileSpecResolved(root, typ)
 	if err != nil {
 		return false, err
 	}
 
-	info, err := os.Stat(path)
+	info, err := os.Stat(path) //nolint:gosec // Catalog path is resolved under the selected library root.
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -423,6 +430,20 @@ func writeCatalogRawLocked(ctx context.Context, held *heldLocks, root string, ty
 
 	if err := writeFileAtomic(path, buf.Bytes(), 0o644); err != nil {
 		return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot write catalog: %v", err))
+	}
+	// Keep the singular <type>/catalog.csv alias byte-identical for
+	// skill/plugin catalogs so readers using either directory name
+	// observe the same catalog. The plural path remains canonical.
+	if typ == LibraryTypeSkill || typ == LibraryTypePlugin {
+		alt := filepath.Join(root, string(typ), "catalog.csv")
+		if alt != path {
+			if err := os.MkdirAll(filepath.Dir(alt), 0o750); err != nil { //nolint:gosec // Alias path is derived from the selected library root.
+				return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot write catalog: %v", err))
+			}
+			if err := writeFileAtomic(alt, buf.Bytes(), 0o644); err != nil {
+				return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot write catalog: %v", err))
+			}
+		}
 	}
 	return nil
 }
@@ -714,6 +735,20 @@ func isExternalLocalCatalogPath(path string, typ LibraryType) bool {
 	}
 }
 
+// isBareLocalCatalogPath accepts a library-relative local skill path
+// (a single non-empty segment without separators or traversal) for
+// catalog rows that predate external-path validation. External
+// ~/absolute paths are handled by isExternalLocalCatalogPath.
+func isBareLocalCatalogPath(path string) bool {
+	if path == "" || path != strings.TrimSpace(path) {
+		return false
+	}
+	if strings.ContainsAny(path, "/\\") || path == "." || path == ".." {
+		return false
+	}
+	return true
+}
+
 func ShowCatalog(root string, typ LibraryType, filter string, stdout io.Writer) error {
 	if stdout == nil {
 		stdout = io.Discard
@@ -756,6 +791,24 @@ func catalogFileSpec(root string, typ LibraryType) (string, []string, error) {
 	}
 }
 
+// catalogFileSpecResolved returns the catalog path, preferring the
+// canonical plural directory and falling back to the singular directory
+// (<type>/catalog.csv) when only that legacy location exists.
+func catalogFileSpecResolved(root string, typ LibraryType) (string, []string, error) {
+	path, headers, err := catalogFileSpec(root, typ)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := os.Stat(path); err == nil {
+		return path, headers, nil
+	}
+	alt := filepath.Join(root, string(typ), "catalog.csv")
+	if _, err := os.Stat(alt); err == nil { //nolint:gosec // Alias path is derived from the selected library root.
+		return alt, headers, nil
+	}
+	return path, headers, nil
+}
+
 func parseCatalogRow(typ LibraryType, row []string) (CatalogEntry, error) {
 	entry := CatalogEntry{Type: typ}
 	switch typ {
@@ -764,23 +817,29 @@ func parseCatalogRow(typ LibraryType, row []string) (CatalogEntry, error) {
 			entry.Name, entry.Category, entry.Path, entry.Description = row[0], row[1], row[2], row[3]
 			break
 		}
-		if len(row) != 7 {
+		if len(row) != 7 && len(row) != 8 {
 			return CatalogEntry{}, NewExitError(ExitGeneral, "error: malformed catalog: invalid skill row")
 		}
 		entry.Name, entry.Category, entry.Path = row[0], row[1], row[2]
 		entry.Source, entry.Repository, entry.Ref, entry.Description = row[3], row[4], row[5], row[6]
+		if len(row) == 8 {
+			entry.RefTracking = row[7]
+		}
 	case LibraryTypePlugin:
 		if len(row) == 4 {
 			entry.Name, entry.Category, entry.Path, entry.Description = row[0], row[1], row[2], row[3]
 			break
 		}
-		if len(row) != 7 && len(row) != 8 {
+		if len(row) != 7 && len(row) != 8 && len(row) != 9 {
 			return CatalogEntry{}, NewExitError(ExitGeneral, fmt.Sprintf("error: malformed catalog: invalid %s row", typ))
 		}
 		entry.Name, entry.Category, entry.Path = row[0], row[1], row[2]
 		entry.Source, entry.Repository, entry.Ref, entry.Description = row[3], row[4], row[5], row[6]
-		if len(row) == 8 && row[7] != "" {
+		if len(row) >= 8 && row[7] != "" {
 			entry.MarketplaceFormat = PluginMarketplaceFormat(row[7])
+		}
+		if len(row) == 9 {
+			entry.RefTracking = row[8]
 		}
 	case LibraryTypeMCP:
 		if len(row) != 7 && len(row) != 8 && len(row) != 9 {
@@ -845,6 +904,9 @@ func validateCatalogEntry(root string, entry CatalogEntry) error {
 	if strings.TrimSpace(entry.Name) == "" {
 		return NewExitError(ExitGeneral, "error: malformed catalog: name is required")
 	}
+	if entry.RefTracking != "" && entry.RefTracking != "fixed" && entry.RefTracking != "branch" {
+		return NewExitError(ExitGeneral, "error: malformed catalog: invalid ref_tracking: "+entry.RefTracking)
+	}
 
 	switch entry.Type {
 	case LibraryTypeSkill:
@@ -858,7 +920,7 @@ func validateCatalogEntry(root string, entry CatalogEntry) error {
 		case "":
 			return nil
 		case localExternalSource:
-			if entry.Repository != "" || entry.Ref != "" || !isExternalLocalCatalogPath(entry.Path, LibraryTypeSkill) {
+			if entry.Repository != "" || entry.Ref != "" || !isExternalLocalCatalogPath(entry.Path, LibraryTypeSkill) && !isBareLocalCatalogPath(entry.Path) {
 				return NewExitError(ExitGeneral, "error: malformed catalog: local skill requires an absolute or ~/ path to SKILL.md")
 			}
 		case "git":
@@ -938,9 +1000,17 @@ func validateCatalogEntry(root string, entry CatalogEntry) error {
 func formatCatalogRow(entry CatalogEntry) []string {
 	switch entry.Type {
 	case LibraryTypeSkill:
-		return []string{entry.Name, entry.Category, entry.Path, entry.Source, entry.Repository, entry.Ref, entry.Description}
+		row := []string{entry.Name, entry.Category, entry.Path, entry.Source, entry.Repository, entry.Ref, entry.Description}
+		if entry.RefTracking != "" {
+			row = append(row, entry.RefTracking)
+		}
+		return row
 	case LibraryTypePlugin:
-		return []string{entry.Name, entry.Category, entry.Path, entry.Source, entry.Repository, entry.Ref, entry.Description, string(entry.MarketplaceFormat)}
+		row := []string{entry.Name, entry.Category, entry.Path, entry.Source, entry.Repository, entry.Ref, entry.Description, string(entry.MarketplaceFormat)}
+		if entry.RefTracking != "" {
+			row = append(row, entry.RefTracking)
+		}
+		return row
 	case LibraryTypeMCP:
 		defaultEnabled := ""
 		if entry.DefaultEnabled != nil {

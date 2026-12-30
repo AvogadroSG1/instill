@@ -34,6 +34,7 @@ func AddRemotePluginWithOptions(ctx context.Context, root, repository string, ru
 	if err != nil {
 		return err
 	}
+	entry.RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
 	if err := boundedContextError(boundedCtx, entry.Repository); err != nil {
 		return err
 	}

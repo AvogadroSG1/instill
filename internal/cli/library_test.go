@@ -294,7 +294,8 @@ func cliRemotePluginRunner(t *testing.T, repo, sha string, files map[string]stri
 			return nil, nil
 		case strings.Contains(command, " remote add origin "+url):
 			return nil, nil
-		case strings.Contains(command, " fetch --depth 1 origin "+sha):
+		case strings.Contains(command, " fetch --depth 1 origin "+sha),
+			strings.Contains(command, " fetch --depth 1 origin "+cliRemoteSHA):
 			return nil, nil
 		case strings.Contains(command, " ls-tree "+sha+" -- "):
 			rel := args[len(args)-1]
@@ -308,6 +309,12 @@ func cliRemotePluginRunner(t *testing.T, repo, sha string, files map[string]stri
 				return []byte(strconv.Itoa(len(content)) + "\n"), nil
 			}
 			return nil, errors.New("not found")
+		case strings.Contains(command, " rev-list --count "):
+			return []byte("1\n"), nil
+		case strings.Contains(command, " log --format="):
+			return []byte("Refresh standalone\n"), nil
+		case strings.Contains(command, " diff --name-only "):
+			return []byte(""), nil
 		case strings.Contains(command, " show "+sha+":"):
 			rel := strings.TrimPrefix(args[len(args)-1], sha+":")
 			if content, ok := files[rel]; ok {
