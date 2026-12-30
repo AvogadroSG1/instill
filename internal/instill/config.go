@@ -24,8 +24,8 @@ type ConfigResolverOptions struct {
 }
 
 type configFile struct {
-	LibraryPath string `json:"library_path"`
 	LibraryPath    string   `json:"library_path"`
+	DefaultTargets []string `json:"default_targets,omitempty"`
 }
 
 // ResolveLibraryPath resolves and validates the configured skill library path.
