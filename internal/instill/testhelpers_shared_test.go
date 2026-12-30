@@ -33,7 +33,7 @@ func createProject(t *testing.T, skills []string) Project {
 	root := t.TempDir()
 	project := Project{
 		Root:             root,
-		ManifestPath:     filepath.Join(root, claudeDirName, manifestFileName),
+		ManifestPath:     filepath.Join(root, claudeDirName, "skill-manifest.json"),
 		SymlinkDir:       filepath.Join(root, claudeDirName, skillsDirName),
 		AgentsSymlinkDir: filepath.Join(root, agentsDirName, skillsDirName),
 	}
@@ -44,18 +44,4 @@ func createProject(t *testing.T, skills []string) Project {
 		t.Fatalf("WriteManifestAtomic() error = %v", err)
 	}
 	return project
-}
-
-// writeSettingsLocalForTest writes raw content to a project's
-// .claude/settings.local.json file, for use by tests across the package.
-func writeSettingsLocalForTest(t *testing.T, project Project, content string) {
-	t.Helper()
-
-	path := filepath.Join(project.Root, claudeDirName, settingsLocalFileName)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll(.claude) error = %v", err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("WriteFile(settings.local) error = %v", err)
-	}
 }

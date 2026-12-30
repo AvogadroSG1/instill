@@ -3,6 +3,7 @@ package instill
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,7 +27,7 @@ func TestBuildProjectSelectionPlanResolvesCompleteCatalogSelection(t *testing.T)
 	if err := os.WriteFile(filepath.Join(project.Root, ".apm", "instructions", "keep.txt"), []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	selection := ProjectSelection{Skills: []string{"one"}, Plugins: []string{"plug"}, MCPs: []string{"zeta", "alpha"}, Instructions: []string{"rules/api"}, Prompts: []string{"review"}}
+	selection := ProjectSelection{Skills: []string{"one"}, Plugins: []string{"plug"}, MCPs: []string{"zeta", "alpha"}, Instructions: []string{"rules/api"}}
 
 	plan, err := buildProjectSelectionPlan(ProjectSelectionOptions{Project: project, LibraryPath: library, Selection: selection})
 	requireNoError(t, err)
@@ -35,8 +36,8 @@ func TestBuildProjectSelectionPlanResolvesCompleteCatalogSelection(t *testing.T)
 	}
 	requireEqual(t, "alpha", plan.MCP[0].Name)
 	requireEqual(t, "zeta", plan.MCP[1].Name)
-	if len(plan.Content) != 2 {
-		t.Fatalf("content snapshots = %d, want 2", len(plan.Content))
+	if len(plan.Content) != 1 {
+		t.Fatalf("content snapshots = %d, want 1", len(plan.Content))
 	}
 
 	// Mutations to the Library after capture do not change the bytes eventually published.
@@ -60,8 +61,8 @@ func TestBuildProjectSelectionPlanRejectsUnknownSelectionAcrossTypes(t *testing.
 	library := createCatalogLibrary(t, catalogLibrarySeed{skills: []CatalogEntry{{Type: LibraryTypeSkill, Name: "known", Path: "known/SKILL.md"}}})
 	project := createAPMProject(t, APMManifest{})
 	_, err := buildProjectSelectionPlan(ProjectSelectionOptions{Project: project, LibraryPath: library, Selection: ProjectSelection{Skills: []string{"known"}, Prompts: []string{"missing"}}})
-	if err == nil || ErrorMessage(err) == "" {
-		t.Fatalf("expected unknown selected prompt error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "prompt has been retired") {
+		t.Fatalf("expected prompt retirement error, got %v", err)
 	}
 }
 
@@ -82,24 +83,24 @@ func TestCaptureProjectContentRejectsSanitizedDestinationCollision(t *testing.T)
 
 func TestEmptyProjectContentSnapshotRemovesOnlyMatchingFiles(t *testing.T) {
 	project := createAPMProject(t, APMManifest{})
-	dir := filepath.Join(project.Root, ".apm", "prompts")
+	dir := filepath.Join(project.Root, ".apm", "instructions")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"old.prompt.md", "manual.prompt.md", "keep.json"} {
+	for _, name := range []string{"old.instructions.md", "manual.instructions.md", "keep.json"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	before, err := snapshotProjectContentOutputs(project.Root, LibraryTypePrompt)
+	before, err := snapshotProjectContentOutputs(project.Root, LibraryTypeInstruction)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := projectContentSnapshot{typ: LibraryTypePrompt, root: project.Root, destinations: map[string][]byte{}, before: before}
+	snapshot := projectContentSnapshot{typ: LibraryTypeInstruction, root: project.Root, destinations: map[string][]byte{}, before: before}
 	if err := snapshot.publish(); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"old.prompt.md", "manual.prompt.md"} {
+	for _, name := range []string{"old.instructions.md", "manual.instructions.md"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s remains: %v", name, err)
 		}

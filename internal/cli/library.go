@@ -94,7 +94,7 @@ func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 		},
 	}
 
-	command.Flags().Var(newLibraryTypeValue(&entry.Type), "type", "catalog type: skill, plugin, mcp, instruction, or prompt")
+	command.Flags().Var(newLibraryTypeValue(&entry.Type), "type", "catalog type: skill, plugin, mcp, or instruction")
 	command.Flags().StringVar(&entry.Name, "name", "", "entry name")
 	command.Flags().StringVar(&entry.Category, "category", "", "skill or plugin category")
 	command.Flags().StringVar(&entry.Path, "path", "", "relative content path")
@@ -210,7 +210,7 @@ func newLibraryShowCommand(cfg commandConfig) *cobra.Command {
 		},
 	}
 
-	command.Flags().Var(newLibraryTypeValue(&typ), "type", "catalog type: skill, plugin, mcp, instruction, or prompt")
+	command.Flags().Var(newLibraryTypeValue(&typ), "type", "catalog type: skill, plugin, mcp, or instruction")
 	command.Flags().StringVar(&filter, "filter", "", "case-insensitive name substring")
 	_ = command.MarkFlagRequired("type")
 
@@ -234,13 +234,11 @@ func (value *libraryTypeValue) String() string {
 
 func (value *libraryTypeValue) Set(raw string) error {
 	typ := instill.LibraryType(raw)
-	switch typ {
-	case instill.LibraryTypeSkill, instill.LibraryTypePlugin, instill.LibraryTypeMCP, instill.LibraryTypeInstruction, instill.LibraryTypePrompt:
-		*value.target = typ
-		return nil
-	default:
-		return instill.NewExitError(instill.ExitGeneral, "error: invalid library type: "+raw)
+	if err := instill.ValidateLibraryType(typ); err != nil {
+		return err
 	}
+	*value.target = typ
+	return nil
 }
 
 func (value *libraryTypeValue) Type() string {

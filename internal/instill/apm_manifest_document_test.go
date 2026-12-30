@@ -700,90 +700,49 @@ func TestManifestNoOpAndIdentityRepairTruthTable(t *testing.T) {
 			return Pick(PickOptions{Project: project, LibraryPath: library, Type: LibraryTypeSkill, Remove: []string{"docker"}, Runner: recordingRunner(nil, nil), manifestMetrics: metrics})
 		})
 	})
-	t.Run("already merged old import does not write and missing identity repairs", func(t *testing.T) {
-		for _, identity := range []bool{true, false} {
-			t.Run(fmt.Sprintf("identity=%t", identity), func(t *testing.T) {
-				library := createTypedLibrary(t)
-				root := t.TempDir()
-				requireNoError(t, os.MkdirAll(filepath.Dir(ProjectManifestPath(root)), 0o755))
-				requireNoError(t, WriteManifestAtomic(ProjectManifestPath(root), Manifest{Skills: []string{"cloud/azure/azure-cli"}}))
-				dependency := filepath.Join(library, "skills", "cloud", "azure", "azure-cli")
-				prefix := ""
-				if identity {
-					prefix = "name: project\nversion: 1.0.0\n"
-				}
-				path := ProjectAPMPath(root)
-				requireNoError(t, os.WriteFile(path, []byte(prefix+"dependencies:\n  apm:\n    - "+dependency+"\n"), 0o644))
-				project := Project{Root: root, ManifestPath: path}
-				metrics := &manifestIOMetrics{}
-				operation := func() error {
-					return ImportOldInstill(ImportOptions{Project: project, LibraryPath: library, manifestMetrics: metrics})
-				}
-				if identity {
-					assertManifestUnchangedBy(t, path, operation)
-					requireEqual(t, 0, metrics.rawDigestRereads)
-					requireEqual(t, 0, metrics.atomicReplacements)
-				} else {
-					assertSingleManifestRepairBy(t, path, metrics, operation)
-				}
-			})
-		}
+}
+
+func TestInstructionOperationsDoNotWriteManifest(t *testing.T) {
+	entry := CatalogEntry{Type: LibraryTypeInstruction, Name: "content", Path: "content/INSTRUCTION.md"}
+	library := createCatalogLibrary(t, catalogLibrarySeed{instructions: []CatalogEntry{entry}})
+	path := writeManifestFixture(t, "dependencies: {}\n")
+	project := Project{Root: filepath.Dir(path), ManifestPath: path}
+	assertManifestUnchangedBy(t, path, func() error {
+		return Pick(PickOptions{Project: project, LibraryPath: library, Type: LibraryTypeInstruction, Add: []string{"content"}, Runner: recordingRunner(nil, nil)})
 	})
-	t.Run("already merged Graft import with and without identity", func(t *testing.T) {
-		for _, identity := range []bool{true, false} {
-			t.Run(fmt.Sprintf("identity=%t", identity), func(t *testing.T) {
-				library := t.TempDir()
-				root := t.TempDir()
-				requireNoError(t, os.WriteFile(filepath.Join(root, "graft.lock"), []byte("servers:\n  - server\n"), 0o644))
-				requireNoError(t, os.WriteFile(filepath.Join(root, ".mcp.json"), []byte(`{"mcpServers":{"server":{"command":"server-mcp"}}}`), 0o644))
-				prefix := ""
-				if identity {
-					prefix = "name: project\nversion: 1.0.0\n"
-				}
-				path := ProjectAPMPath(root)
-				requireNoError(t, os.WriteFile(path, []byte(prefix+"dependencies:\n  mcp:\n    - {name: server, transport: stdio, registry: false, command: server-mcp}\n"), 0o644))
-				project := Project{Root: root, ManifestPath: path}
-				metrics := &manifestIOMetrics{}
-				operation := func() error {
-					return ImportGraft(ImportOptions{Project: project, LibraryPath: library, manifestMetrics: metrics})
-				}
-				if identity {
-					assertManifestUnchangedBy(t, path, operation)
-					requireEqual(t, 0, metrics.rawDigestRereads)
-					requireEqual(t, 0, metrics.atomicReplacements)
-				} else {
-					assertSingleManifestRepairBy(t, path, metrics, operation)
-				}
-			})
-		}
+	assertManifestUnchangedBy(t, path, func() error {
+		return ProjectStatus(StatusOptions{Project: project, LibraryPath: library, Runner: recordingRunner(nil, nil), Stdout: ioDiscard()})
+	})
+	assertManifestUnchangedBy(t, path, func() error {
+		return Pick(PickOptions{Project: project, LibraryPath: library, Type: LibraryTypeInstruction, Remove: []string{"content"}, Runner: recordingRunner(nil, nil)})
 	})
 }
 
-func TestInstructionAndPromptOperationsDoNotWriteManifest(t *testing.T) {
-	for _, typ := range []LibraryType{LibraryTypeInstruction, LibraryTypePrompt} {
-		t.Run(string(typ), func(t *testing.T) {
-			entry := CatalogEntry{Type: typ, Name: "content"}
-			seed := catalogLibrarySeed{}
-			if typ == LibraryTypeInstruction {
-				entry.Path = "content/INSTRUCTION.md"
-				seed.instructions = []CatalogEntry{entry}
-			} else {
-				entry.Path = "content/PROMPT.md"
-				seed.prompts = []CatalogEntry{entry}
-			}
-			library := createCatalogLibrary(t, seed)
-			path := writeManifestFixture(t, "dependencies: {}\n")
-			project := Project{Root: filepath.Dir(path), ManifestPath: path}
-			assertManifestUnchangedBy(t, path, func() error {
-				return Pick(PickOptions{Project: project, LibraryPath: library, Type: typ, Add: []string{"content"}, Runner: recordingRunner(nil, nil)})
-			})
-			assertManifestUnchangedBy(t, path, func() error {
-				return ProjectStatus(StatusOptions{Project: project, LibraryPath: library, Runner: recordingRunner(nil, nil), Stdout: ioDiscard()})
-			})
-			assertManifestUnchangedBy(t, path, func() error {
-				return Pick(PickOptions{Project: project, LibraryPath: library, Type: typ, Remove: []string{"content"}, Runner: recordingRunner(nil, nil)})
-			})
-		})
+func TestPromptOperationsDoNotWriteManifest(t *testing.T) {
+	entry := CatalogEntry{Type: LibraryTypePrompt, Name: "content", Path: "content/PROMPT.md"}
+	library := createCatalogLibrary(t, catalogLibrarySeed{prompts: []CatalogEntry{entry}})
+	path := writeManifestFixture(t, "dependencies: {}\n")
+	project := Project{Root: filepath.Dir(path), ManifestPath: path}
+	for _, operation := range []func() error{
+		func() error {
+			return Pick(PickOptions{Project: project, LibraryPath: library, Type: LibraryTypePrompt, Add: []string{"content"}, Runner: recordingRunner(nil, nil)})
+		},
+		func() error {
+			return Pick(PickOptions{Project: project, LibraryPath: library, Type: LibraryTypePrompt, Remove: []string{"content"}, Runner: recordingRunner(nil, nil)})
+		},
+	} {
+		beforeBytes := readFile(t, path)
+		beforeInfo, err := os.Stat(path)
+		requireNoError(t, err)
+		time.Sleep(10 * time.Millisecond)
+		err = operation()
+		if err == nil || !strings.Contains(err.Error(), "prompt has been retired") {
+			t.Fatalf("prompt operation error = %v, want retirement error", err)
+		}
+		afterInfo, err := os.Stat(path)
+		requireNoError(t, err)
+		requireEqual(t, beforeBytes, readFile(t, path))
+		requireEqual(t, beforeInfo.ModTime(), afterInfo.ModTime())
 	}
 }
 

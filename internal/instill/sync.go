@@ -99,14 +99,6 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions, m
 	if err := releaseMCPLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
 		return err
 	}
-	// Stale symlinks from legacy (pre-APM) instill would let apm install copy
-	// skill content through them into the library, so remove them first.
-	if err := removeLegacyLibrarySymlinks(opts.Project.SymlinkDir, opts.LibraryPath); err != nil {
-		return err
-	}
-	if err := removeLegacyLibrarySymlinks(opts.Project.AgentsSymlinkDir, opts.LibraryPath); err != nil {
-		return err
-	}
 	policy := newMCPInstallPolicy(mcpCatalog, dependencies, true)
 	policy.Targets = targets
 	if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, policy, nil); err != nil {
@@ -287,13 +279,8 @@ func ProjectStatus(opts StatusOptions) error {
 	if err := reportContentStatus(opts.Stdout, opts.Project.Root, opts.LibraryPath, LibraryTypeInstruction, instructionCatalog); err != nil {
 		return err
 	}
-	promptCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypePrompt)
-	if err != nil {
-		return err
-	}
-	return reportContentStatus(opts.Stdout, opts.Project.Root, opts.LibraryPath, LibraryTypePrompt, promptCatalog)
+	return nil
 }
-
 func countProjectContent(dir string, pattern string) (int, error) {
 	matches, err := filepath.Glob(filepath.Join(dir, pattern))
 	if err != nil {
@@ -567,77 +554,6 @@ func reportPluginStatus(stdout io.Writer, libraryPath string, dependencies []APM
 	return nil
 }
 
-func removeLegacyLibrarySymlinks(dir string, libraryPath string) error {
-	skillsRoot := filepath.Join(libraryPath, "skills")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read symlink directory: %v", err))
-	}
-	for _, entry := range entries {
-		entryPath := filepath.Join(dir, entry.Name())
-		info, err := os.Lstat(entryPath)
-		if err != nil {
-			return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read symlink: %v", err))
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if err := removeIfLegacyLibrarySymlink(entryPath, skillsRoot); err != nil {
-				return err
-			}
-			continue
-		}
-		if info.IsDir() {
-			if err := removeLegacyLibrarySymlinksOneLevel(entryPath, skillsRoot); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func removeLegacyLibrarySymlinksOneLevel(dir string, skillsRoot string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read symlink directory: %v", err))
-	}
-	for _, entry := range entries {
-		entryPath := filepath.Join(dir, entry.Name())
-		info, err := os.Lstat(entryPath)
-		if err != nil {
-			return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read symlink: %v", err))
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if err := removeIfLegacyLibrarySymlink(entryPath, skillsRoot); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func removeIfLegacyLibrarySymlink(linkPath string, skillsRoot string) error {
-	target, err := os.Readlink(linkPath)
-	if err != nil {
-		return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read symlink: %v", err))
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(linkPath), target)
-	}
-	target = filepath.Clean(target)
-	if target != filepath.Clean(skillsRoot) && !isUnderDir(skillsRoot, target) {
-		return nil
-	}
-	if err := os.Remove(linkPath); err != nil {
-		return NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot remove legacy symlink: %v", err))
-	}
-	return nil
-}
-
 func isUnderDir(parent string, child string) bool {
 	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(child))
 	if err != nil {
@@ -762,23 +678,15 @@ func listProjectContentNames(projectRoot string, typ LibraryType, catalogBySanit
 }
 
 func projectContentGlob(projectRoot string, typ LibraryType) string {
-	switch typ {
-	case LibraryTypeInstruction:
+	if typ == LibraryTypeInstruction {
 		return filepath.Join(projectRoot, ".apm", "instructions", "*.instructions.md")
-	case LibraryTypePrompt:
-		return filepath.Join(projectRoot, ".apm", "prompts", "*.prompt.md")
-	default:
-		return ""
 	}
+	return ""
 }
 
 func projectContentSuffix(typ LibraryType) string {
-	switch typ {
-	case LibraryTypeInstruction:
+	if typ == LibraryTypeInstruction {
 		return ".instructions.md"
-	case LibraryTypePrompt:
-		return ".prompt.md"
-	default:
-		return ""
 	}
+	return ""
 }

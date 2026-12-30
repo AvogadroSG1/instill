@@ -180,7 +180,7 @@ dependencies:
 		command := strings.TrimSpace(name + " " + strings.Join(args, " "))
 		calls = append(calls, command)
 		if command == "apm --version" {
-			return []byte("apm 0.28.0\n"), nil
+			return []byte("apm 1.0.2\n"), nil
 		}
 		if command == "apm install --root "+project.Root {
 			data, err := os.ReadFile(project.ManifestPath)
@@ -476,59 +476,6 @@ func dirNames(t *testing.T, dir string) []string {
 		names = append(names, entry.Name())
 	}
 	return names
-}
-
-func TestSyncRemovesLegacyLibrarySymlinksBeforeAPMInstall(t *testing.T) {
-	t.Parallel()
-
-	library := createCatalogLibrary(t, catalogLibrarySeed{
-		skills: []CatalogEntry{{Type: LibraryTypeSkill, Name: "docker", Path: "docker/SKILL.md"}},
-	})
-	project := createAPMProject(t, APMManifest{
-		Dependencies: APMDependencies{
-			APM: localDependencies(filepath.Join(library, "skills", "docker")),
-		},
-	})
-	librarySkill := filepath.Join(library, "skills", "docker")
-	groupDir := filepath.Join(project.AgentsSymlinkDir, "workflow")
-	requireNoError(t, os.MkdirAll(project.SymlinkDir, 0o755))
-	requireNoError(t, os.MkdirAll(groupDir, 0o755))
-	requireNoError(t, os.Symlink(librarySkill, filepath.Join(project.SymlinkDir, "docker")))
-	requireNoError(t, os.Symlink(librarySkill, filepath.Join(project.AgentsSymlinkDir, "docker")))
-	requireNoError(t, os.Symlink(librarySkill, filepath.Join(groupDir, "docker")))
-	foreignTarget := filepath.Join(project.Root, "foreign")
-	requireNoError(t, os.MkdirAll(foreignTarget, 0o755))
-	requireNoError(t, os.Symlink(foreignTarget, filepath.Join(project.AgentsSymlinkDir, "foreign")))
-
-	calls := []string{}
-	err := SyncProject(SyncOptions{
-		Project:     project,
-		LibraryPath: library,
-		Runner:      recordingRunner(&calls, nil),
-		Stdout:      ioDiscard(),
-	})
-
-	requireNoError(t, err)
-	for _, link := range []string{
-		filepath.Join(project.SymlinkDir, "docker"),
-		filepath.Join(project.AgentsSymlinkDir, "docker"),
-		filepath.Join(groupDir, "docker"),
-	} {
-		if _, lerr := os.Lstat(link); !os.IsNotExist(lerr) {
-			t.Fatalf("legacy library symlink %s should be removed before apm install, lstat err = %v", link, lerr)
-		}
-	}
-	if _, lerr := os.Lstat(filepath.Join(project.AgentsSymlinkDir, "foreign")); lerr != nil {
-		t.Fatalf("user-owned symlink should be preserved: %v", lerr)
-	}
-	if _, serr := os.Stat(filepath.Join(librarySkill, "SKILL.md")); serr != nil {
-		t.Fatalf("library skill content must be untouched: %v", serr)
-	}
-	assertCommands(t, calls, []string{
-		"apm --version",
-		"apm install --root " + project.Root,
-		"apm compile --root " + project.Root,
-	})
 }
 
 func TestSyncProjectRepairsCatalogMCPAndPreservesRegistryDependency(t *testing.T) {
@@ -846,8 +793,11 @@ func TestProjectStatusSupportsNestedSkillsAndMultiTypeDrift(t *testing.T) {
 	requireContains(t, got, "available in library: mcp available-mcp")
 	requireContains(t, got, "available in library: instruction available-instruction")
 	requireContains(t, got, "hash mismatch: instruction python-rules")
-	requireContains(t, got, "available in library: prompt available-prompt")
-	requireContains(t, got, "hash mismatch: prompt debug")
+	requireNotContains(t, got, "prompt debug")
+	requireNotContains(t, got, "prompt available-prompt")
+	requireNotContains(t, got, "removed from library: prompt")
+	requireNotContains(t, got, "available in library: prompt")
+	requireNotContains(t, got, "hash mismatch: prompt")
 }
 
 func TestProjectStatusStaleLockDoesNotSuppressAvailableCopiedContent(t *testing.T) {
@@ -1144,7 +1094,7 @@ func recordingRunner(calls *[]string, responses map[string][]byte) CommandRunner
 			}
 		}
 		if command == "apm --version" {
-			return []byte("apm 0.28.0\n"), nil
+			return []byte("apm 1.0.2\n"), nil
 		}
 		return []byte("ok\n"), nil
 	}

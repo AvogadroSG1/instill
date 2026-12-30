@@ -10,128 +10,38 @@ import (
 	"testing"
 )
 
-func TestEnsureAPMInstallsWithBrewWhenMissing(t *testing.T) {
+func TestEnsureAPMRejectsMissingWithoutBrew(t *testing.T) {
 	calls := []string{}
 	runner := func(name string, args ...string) ([]byte, error) {
-		command := strings.TrimSpace(name + " " + strings.Join(args, " "))
-		calls = append(calls, command)
-
-		switch command {
-		case "apm --version":
-			if len(calls) == 1 {
-				return nil, exec.ErrNotFound
-			}
-			return []byte("apm 0.28.0\n"), nil
-		case "brew --version", "brew install apm":
-			return []byte("ok\n"), nil
-		default:
-			t.Fatalf("unexpected command: %s", command)
-			return nil, nil
-		}
+		calls = append(calls, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+		return nil, exec.ErrNotFound
 	}
-
 	err := EnsureAPM(runner)
-
-	requireNoError(t, err)
-	requireEqual(t, []string{"apm --version", "brew --version", "brew install apm", "apm --version"}, calls)
-}
-
-func TestEnsureAPMReturnsExitEnvironmentWhenBrewMissing(t *testing.T) {
-	runner := func(name string, args ...string) ([]byte, error) {
-		command := strings.TrimSpace(name + " " + strings.Join(args, " "))
-		switch command {
-		case "apm --version", "brew --version":
-			return nil, exec.ErrNotFound
-		default:
-			t.Fatalf("unexpected command: %s", command)
-			return nil, nil
-		}
-	}
-
-	err := EnsureAPM(runner)
-
 	if err == nil {
-		t.Fatal("EnsureAPM() error = nil, want missing brew error")
-	}
-	requireEqual(t, ExitEnvironment, ExitCode(err))
-	requireEqual(t, "error: brew required to install apm; install from https://brew.sh", ErrorMessage(err))
-}
-
-func TestEnsureAPMUpgradesWhenVersionOutdated(t *testing.T) {
-	calls := []string{}
-	runner := func(name string, args ...string) ([]byte, error) {
-		command := strings.TrimSpace(name + " " + strings.Join(args, " "))
-		calls = append(calls, command)
-
-		switch command {
-		case "apm --version":
-			if len(calls) == 1 {
-				return []byte("apm 0.0.9\n"), nil
-			}
-			return []byte("apm 0.28.0\n"), nil
-		case "brew upgrade apm":
-			return []byte("ok\n"), nil
-		default:
-			t.Fatalf("unexpected command: %s", command)
-			return nil, nil
-		}
-	}
-
-	err := EnsureAPM(runner)
-
-	requireNoError(t, err)
-	requireEqual(t, []string{"apm --version", "brew upgrade apm", "apm --version"}, calls)
-}
-
-func TestEnsureAPMRequiresConvergedSkillDeploymentVersion(t *testing.T) {
-	calls := []string{}
-	runner := func(name string, args ...string) ([]byte, error) {
-		command := strings.TrimSpace(name + " " + strings.Join(args, " "))
-		calls = append(calls, command)
-
-		switch command {
-		case "apm --version":
-			if len(calls) == 1 {
-				return []byte("apm 0.21.0\n"), nil
-			}
-			return []byte("apm 0.28.0\n"), nil
-		case "brew upgrade apm":
-			return []byte("ok\n"), nil
-		default:
-			t.Fatalf("unexpected command: %s", command)
-			return nil, nil
-		}
-	}
-
-	err := EnsureAPM(runner)
-
-	requireNoError(t, err)
-	requireEqual(t, []string{"apm --version", "brew upgrade apm", "apm --version"}, calls)
-}
-
-func TestEnsureAPMFailsWhenUpgradeDoesNotReachMinimum(t *testing.T) {
-	runner := func(name string, args ...string) ([]byte, error) {
-		command := strings.TrimSpace(name + " " + strings.Join(args, " "))
-		switch command {
-		case "apm --version":
-			return []byte("apm 0.0.9\n"), nil
-		case "brew upgrade apm":
-			return []byte("ok\n"), nil
-		default:
-			t.Fatalf("unexpected command: %s", command)
-			return nil, nil
-		}
-	}
-
-	err := EnsureAPM(runner)
-
-	if err == nil {
-		t.Fatal("EnsureAPM() error = nil, want below-minimum version error")
+		t.Fatal("EnsureAPM() error = nil, want missing apm error")
 	}
 	requireEqual(t, ExitEnvironment, ExitCode(err))
 	if msg := ErrorMessage(err); !strings.Contains(msg, MinAPMVersion) {
 		t.Fatalf("error message %q does not name required minimum %q", msg, MinAPMVersion)
 	}
+	requireEqual(t, []string{"apm --version"}, calls)
+}
+
+func TestEnsureAPMRejectsBelowFloorWithoutBrew(t *testing.T) {
+	calls := []string{}
+	runner := func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+		return []byte("apm 1.0.1\n"), nil
+	}
+	err := EnsureAPM(runner)
+	if err == nil {
+		t.Fatal("EnsureAPM() error = nil, want below-floor error")
+	}
+	requireEqual(t, ExitEnvironment, ExitCode(err))
+	if msg := ErrorMessage(err); !strings.Contains(msg, "1.0.1") || !strings.Contains(msg, MinAPMVersion) {
+		t.Fatalf("error message %q does not name detected and required versions", msg)
+	}
+	requireEqual(t, []string{"apm --version"}, calls)
 }
 
 func TestEnsureAPMAcceptsDescriptiveVersionOutput(t *testing.T) {
@@ -142,7 +52,7 @@ func TestEnsureAPMAcceptsDescriptiveVersionOutput(t *testing.T) {
 		if command != "apm --version" {
 			t.Fatalf("unexpected command: %s", command)
 		}
-		return []byte("Agent Package Manager (APM) CLI version 0.26.0 (64a7fb5)\n"), nil
+		return []byte("Agent Package Manager (APM) CLI version 1.0.2 (64a7fb5)\n"), nil
 	}
 
 	err := EnsureAPM(runner)

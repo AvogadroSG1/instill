@@ -129,7 +129,7 @@ func TestApplyProjectSelectionRejectsUnsupportedSSEBeforeReset(t *testing.T) {
 				Selection: ProjectSelection{MCPs: []string{"sse-probe"}},
 				Runner: func(name string, args ...string) ([]byte, error) {
 					if name == "apm" && len(args) == 1 && args[0] == "--version" {
-						return []byte("apm 0.39.0\n"), nil
+						return []byte("apm 1.0.2\n"), nil
 					}
 					t.Errorf("APM called after version check: %s %v", name, args)
 					return nil, nil
@@ -338,7 +338,7 @@ dependencies:
 				Selection: tt.selection,
 				Runner: func(name string, args ...string) ([]byte, error) {
 					if name == "apm" && len(args) == 1 && args[0] == "--version" {
-						return []byte("apm 0.39.0\n"), nil
+						return []byte("apm 1.0.2\n"), nil
 					}
 					if allowInstall && name == "apm" && len(args) > 0 && args[0] == "install" {
 						return []byte(reachedInstall), os.ErrPermission

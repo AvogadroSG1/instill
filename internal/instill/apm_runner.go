@@ -9,10 +9,7 @@ import (
 	"strings"
 )
 
-const (
-	APMBrewFormula = "apm"
-	MinAPMVersion  = "0.22.0"
-)
+const MinAPMVersion = "1.0.2"
 
 type CommandRunner func(name string, args ...string) ([]byte, error)
 
@@ -22,34 +19,16 @@ func EnsureAPM(runner CommandRunner) error {
 	}
 
 	version, err := apmVersion(runner)
-	if err == nil {
-		if versionAtLeast(version, MinAPMVersion) {
-			return nil
+	if err != nil {
+		if isCommandMissing(err) {
+			return NewExitError(ExitEnvironment, fmt.Sprintf("error: apm %s or newer is required but apm was not found; install APM %s or newer from https://github.com/microsoft/apm/releases and ensure apm is on PATH", MinAPMVersion, MinAPMVersion))
 		}
-		if err := runCommand(runner, "brew", "upgrade", APMBrewFormula); err != nil {
-			return wrapCommandError("brew", err)
-		}
-		version, err = apmVersion(runner)
-		if err != nil {
-			return wrapAPMEnvironmentError(err)
-		}
-		if !versionAtLeast(version, MinAPMVersion) {
-			return NewExitError(ExitEnvironment, fmt.Sprintf("error: apm %s is below required minimum %s; upgrade apm manually", version, MinAPMVersion))
-		}
-		return nil
-	}
-	if !isCommandMissing(err) {
 		return wrapAPMEnvironmentError(err)
 	}
-
-	if err := ensureBrew(runner); err != nil {
-		return err
+	if !versionAtLeast(version, MinAPMVersion) {
+		return NewExitError(ExitEnvironment, fmt.Sprintf("error: apm %s is below required minimum %s; upgrade apm to %s or newer from https://github.com/microsoft/apm/releases", version, MinAPMVersion, MinAPMVersion))
 	}
-	if err := runCommand(runner, "brew", "install", APMBrewFormula); err != nil {
-		return wrapCommandError("brew", err)
-	}
-	_, err = apmVersion(runner)
-	return wrapAPMEnvironmentError(err)
+	return nil
 }
 
 func RunAPMInstall(runner CommandRunner, root string) error {
@@ -172,16 +151,6 @@ func runCommandInDir(root string, name string, args ...string) error {
 	return nil
 }
 
-func ensureBrew(runner CommandRunner) error {
-	if err := runCommand(runner, "brew", "--version"); err != nil {
-		if isCommandMissing(err) {
-			return NewExitError(ExitEnvironment, "error: brew required to install apm; install from https://brew.sh")
-		}
-		return wrapCommandError("brew", err)
-	}
-	return nil
-}
-
 func apmVersion(runner CommandRunner) (string, error) {
 	output, err := runner("apm", "--version")
 	if err != nil {
@@ -236,9 +205,6 @@ func (e *commandError) Unwrap() error { return e.err }
 func wrapCommandError(name string, err error) error {
 	if err == nil {
 		return nil
-	}
-	if isCommandMissing(err) && name == "brew" {
-		return NewExitError(ExitEnvironment, "error: brew required to install apm; install from https://brew.sh")
 	}
 	msg := fmt.Sprintf("error: %s command failed: %v", name, err)
 	if cmdErr, ok := errors.AsType[*commandError](err); ok {

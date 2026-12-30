@@ -14,7 +14,6 @@ import (
 const (
 	claudeDirName         = ".claude"
 	agentsDirName         = ".agents"
-	manifestFileName      = "skill-manifest.json"
 	settingsLocalFileName = "settings.local.json"
 	skillsDirName         = "skills"
 )
@@ -61,15 +60,6 @@ type Project struct {
 // FindProject walks up from start until it finds a project manifest.
 func FindProject(start string) (Project, bool, error) {
 	return findProject(start, ProjectAPMPath)
-}
-
-// FindLegacyProject walks up from start until it finds a legacy JSON manifest.
-func FindLegacyProject(start string) (Project, bool, error) {
-	return findProject(start, ProjectManifestPath)
-}
-
-func ProjectManifestPath(root string) string {
-	return filepath.Join(root, claudeDirName, manifestFileName)
 }
 
 func findProject(start string, manifestPathForRoot func(string) string) (Project, bool, error) {

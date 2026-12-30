@@ -57,7 +57,7 @@ func TestTargetsLegacyPiMigration(t *testing.T) {
 			}
 			runner := func(name string, args ...string) ([]byte, error) {
 				if len(args) > 0 && args[0] == "--version" {
-					return []byte("0.32.0"), nil
+					return []byte("1.0.2"), nil
 				}
 				current, err := ReadAPMManifest(project.ManifestPath)
 				requireNoError(t, err)

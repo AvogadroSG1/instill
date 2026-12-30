@@ -23,6 +23,19 @@ const (
 	LibraryTypePrompt      LibraryType = "prompt"
 )
 
+// ValidateLibraryType reports whether typ is a supported library type.
+// Prompt was retired: model prompts as skills instead.
+func ValidateLibraryType(typ LibraryType) error {
+	switch typ {
+	case LibraryTypeSkill, LibraryTypePlugin, LibraryTypeMCP, LibraryTypeInstruction:
+		return nil
+	case LibraryTypePrompt:
+		return NewExitError(ExitGeneral, "error: library type prompt has been retired; model prompts as skills instead")
+	default:
+		return NewExitError(ExitGeneral, "error: invalid library type: "+string(typ))
+	}
+}
+
 const localExternalSource = "local"
 
 type CatalogEntry struct {
@@ -399,7 +412,7 @@ func writeCatalogRawLocked(ctx context.Context, held *heldLocks, root string, ty
 
 func ScanLibrary(root string, stdout io.Writer) error {
 	return withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
-		return scanLibraryTypesLocked(ctx, held, root, stdout, []LibraryType{LibraryTypeSkill, LibraryTypePlugin, LibraryTypeMCP, LibraryTypeInstruction, LibraryTypePrompt})
+		return scanLibraryTypesLocked(ctx, held, root, stdout, []LibraryType{LibraryTypeSkill, LibraryTypePlugin, LibraryTypeMCP, LibraryTypeInstruction})
 	})
 }
 

@@ -21,6 +21,9 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 		if typ == "" {
 			typ = instill.LibraryTypeSkill
 		}
+		if err := instill.ValidateLibraryType(typ); err != nil {
+			return err
+		}
 		depTargetsChanged := cmd.Flags().Changed("dep-targets")
 		if depTargetsChanged {
 			if typ != instill.LibraryTypePlugin || len(args) == 0 || removeMode || overwriteMode {

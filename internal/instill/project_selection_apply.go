@@ -16,22 +16,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const overwriteAPMVersion = "0.35.0"
-
 // ApplyProjectSelection replaces the complete typed project selection and reconciles project-local outputs.
-// It requires APM 0.35.0 or later, resets managed target namespaces including manual entries, and never
+// It requires APM 1.0.2 or later, resets managed target namespaces including manual entries, and never
 // writes user-global MCP configuration. It rejects targets whose MCP integration requires global writes.
 func ApplyProjectSelection(opts ProjectSelectionOptions) error {
-	versionRunner := opts.Runner
-	if versionRunner == nil {
-		versionRunner = defaultCommandRunner
-	}
-	version, err := apmVersion(versionRunner)
-	if err != nil {
-		return wrapAPMEnvironmentError(err)
-	}
-	if !versionAtLeast(version, overwriteAPMVersion) {
-		return NewExitError(ExitEnvironment, "error: pick --overwrite requires apm 0.35.0 or newer")
+	if err := EnsureAPM(opts.Runner); err != nil {
+		return err
 	}
 
 	return withRootLocks(context.Background(), []string{opts.LibraryPath, opts.Project.Root}, func(ctx context.Context, held *heldLocks) error {

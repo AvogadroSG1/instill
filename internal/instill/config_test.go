@@ -12,7 +12,6 @@ import (
 func TestResolveLibraryPathUsesEnvironmentFirst(t *testing.T) {
 	library := createLibrary(t, "docker")
 	t.Setenv(envLibraryPath, library)
-	t.Setenv(legacyEnvLibraryPath, "")
 
 	got, err := ResolveLibraryPath(ConfigResolverOptions{})
 	if err != nil {
@@ -23,23 +22,23 @@ func TestResolveLibraryPathUsesEnvironmentFirst(t *testing.T) {
 	}
 }
 
-func TestResolveLibraryPathUsesLegacyEnvironmentFallback(t *testing.T) {
+func TestResolveLibraryPathIgnoresLegacyEnvironmentFallback(t *testing.T) {
 	library := createLibrary(t, "docker")
 	t.Setenv(envLibraryPath, "")
-	t.Setenv(legacyEnvLibraryPath, library)
+	t.Setenv("SKILL_LIBRARY_PATH", library)
+	t.Setenv("HOME", t.TempDir())
 
-	got, err := ResolveLibraryPath(ConfigResolverOptions{})
-	if err != nil {
-		t.Fatalf("ResolveLibraryPath() error = %v", err)
+	_, err := ResolveLibraryPath(ConfigResolverOptions{})
+	if err == nil {
+		t.Fatal("ResolveLibraryPath() error = nil, want error ignoring SKILL_LIBRARY_PATH")
 	}
-	if got != library {
-		t.Fatalf("ResolveLibraryPath() = %q, want %q", got, library)
+	if !strings.Contains(err.Error(), "INSTILL_LIBRARY_PATH") {
+		t.Fatalf("ResolveLibraryPath() error = %q, want INSTILL_LIBRARY_PATH guidance", err.Error())
 	}
 }
 
 func TestResolveLibraryPathFailsWithoutTTYOrConfig(t *testing.T) {
 	t.Setenv(envLibraryPath, "")
-	t.Setenv(legacyEnvLibraryPath, "")
 	t.Setenv("HOME", t.TempDir())
 
 	_, err := ResolveLibraryPath(ConfigResolverOptions{})
@@ -55,7 +54,6 @@ func TestResolveLibraryPathReadsConfig(t *testing.T) {
 	library := createLibrary(t, "docker")
 	home := t.TempDir()
 	t.Setenv(envLibraryPath, "")
-	t.Setenv(legacyEnvLibraryPath, "")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir() reads USERPROFILE, not HOME
 

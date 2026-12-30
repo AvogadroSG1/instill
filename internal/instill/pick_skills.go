@@ -9,8 +9,6 @@ import (
 	"strings"
 )
 
-const dependencyTargetsAPMVersion = "0.35.0"
-
 // PickOptions configures additive and removal changes for one library type.
 type PickOptions struct {
 	Project           Project
@@ -44,6 +42,9 @@ type SkillSelectionOptions struct {
 
 // Pick applies additive and removal changes for a single library type.
 func Pick(opts PickOptions) error {
+	if err := ValidateLibraryType(opts.Type); err != nil {
+		return err
+	}
 	if opts.DependencyTargets != nil {
 		if opts.Type != LibraryTypePlugin || len(normalizeSkills(opts.Add)) == 0 || len(normalizeSkills(opts.Remove)) > 0 {
 			return NewExitError(ExitGeneral, "error: --dep-targets requires a named plugin add (use --type plugin)")
@@ -57,19 +58,7 @@ func Pick(opts PickOptions) error {
 	if len(opts.Add) == 0 && len(opts.Remove) == 0 {
 		return NewExitError(ExitGeneral, "error: no items specified")
 	}
-	if opts.DependencyTargets != nil {
-		versionRunner := opts.Runner
-		if versionRunner == nil {
-			versionRunner = defaultCommandRunner
-		}
-		version, err := apmVersion(versionRunner)
-		if err != nil {
-			return wrapAPMEnvironmentError(err)
-		}
-		if !versionAtLeast(version, dependencyTargetsAPMVersion) {
-			return NewExitError(ExitEnvironment, "error: --dep-targets requires apm 0.35.0 or newer")
-		}
-	} else if err := EnsureAPM(opts.Runner); err != nil {
+	if err := EnsureAPM(opts.Runner); err != nil {
 		return err
 	}
 	return withMCPMutationLocks(context.Background(), opts.LibraryPath, opts.Project.Root, func(ctx context.Context, held *heldLocks, mcpCatalog []CatalogEntry) error {
@@ -99,6 +88,9 @@ func normalizeDependencyTargets(values []string) ([]string, error) {
 }
 
 func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatalog []CatalogEntry) error {
+	if err := ValidateLibraryType(opts.Type); err != nil {
+		return err
+	}
 	if err := held.requireContext(ctx, opts.LibraryPath); err != nil {
 		return err
 	}
@@ -137,7 +129,7 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 	}
 	policy := newMCPInstallPolicy(mcpCatalog, document.projection.Dependencies.MCP, true)
 	policy.Targets = targets
-	if opts.Type == LibraryTypeInstruction || opts.Type == LibraryTypePrompt {
+	if opts.Type == LibraryTypeInstruction {
 		if err := applyContentPick(opts.Project.Root, opts.LibraryPath, entriesByName, opts.Add, opts.Remove, opts.Type); err != nil {
 			return err
 		}
@@ -746,14 +738,10 @@ func skillDependencyName(libraryPath string, dependency string) string {
 }
 
 func projectContentPath(projectRoot string, typ LibraryType, name string) string {
-	switch typ {
-	case LibraryTypeInstruction:
+	if typ == LibraryTypeInstruction {
 		return filepath.Join(projectRoot, ".apm", "instructions", sanitizeContentName(name)+".instructions.md")
-	case LibraryTypePrompt:
-		return filepath.Join(projectRoot, ".apm", "prompts", sanitizeContentName(name)+".prompt.md")
-	default:
-		return ""
 	}
+	return ""
 }
 
 func sanitizeContentName(name string) string {

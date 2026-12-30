@@ -78,13 +78,14 @@ func SelectInitialSkillsTUI(opts PickSkillsTUIOptions) (InitialSkillSelectionPla
 
 // RunPickTUI lets a user choose project library entries interactively.
 func RunPickTUI(opts PickTUIOptions) error {
+	if err := ValidateLibraryType(opts.InitialType); err != nil {
+		return err
+	}
 	if opts.Stdin == nil || !IsTerminal(opts.Stdin) {
 		return NewExitError(ExitEnvironment, "error: pick TUI requires a terminal")
 	}
-	if !opts.Overwrite {
-		if err := EnsureAPM(opts.Runner); err != nil {
-			return err
-		}
+	if err := EnsureAPM(opts.Runner); err != nil {
+		return err
 	}
 
 	states, err := loadPickTypeStates(opts.Project, opts.LibraryPath)
@@ -120,8 +121,6 @@ func RunPickTUI(opts PickTUIOptions) error {
 				selection.MCPs = state.selected
 			case LibraryTypeInstruction:
 				selection.Instructions = state.selected
-			case LibraryTypePrompt:
-				selection.Prompts = state.selected
 			}
 		}
 		return ApplyProjectSelection(ProjectSelectionOptions{
@@ -307,7 +306,7 @@ func currentProjectTypeSelection(project Project, libraryPath string, typ Librar
 			selected = append(selected, dependency.Name)
 		}
 		return normalizeStringSlice(selected), nil
-	case LibraryTypeInstruction, LibraryTypePrompt:
+	case LibraryTypeInstruction:
 		namesBySanitized := make(map[string]string, len(entries))
 		for _, entry := range entries {
 			namesBySanitized[sanitizeContentName(entry.Name)] = entry.Name
@@ -438,8 +437,6 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.focusType(LibraryTypeMCP)
 		case "i":
 			m.focusType(LibraryTypeInstruction)
-		case "p":
-			m.focusType(LibraryTypePrompt)
 		}
 	}
 
@@ -582,7 +579,7 @@ func catalogEntryNames(entries []CatalogEntry) []string {
 }
 
 func pickLibraryTypes() []LibraryType {
-	return []LibraryType{LibraryTypeSkill, LibraryTypePlugin, LibraryTypeMCP, LibraryTypeInstruction, LibraryTypePrompt}
+	return []LibraryType{LibraryTypeSkill, LibraryTypePlugin, LibraryTypeMCP, LibraryTypeInstruction}
 }
 
 func pickTypeLabel(typ LibraryType) string {
@@ -595,8 +592,6 @@ func pickTypeLabel(typ LibraryType) string {
 		return "MCP Servers"
 	case LibraryTypeInstruction:
 		return "Instructions"
-	case LibraryTypePrompt:
-		return "Prompts"
 	default:
 		return string(typ)
 	}

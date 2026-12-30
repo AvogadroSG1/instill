@@ -38,7 +38,7 @@ func rewritingMCPRunner(t *testing.T, root string) CommandRunner {
 			return nil, fmt.Errorf("unexpected executable %s", name)
 		}
 		if len(args) > 0 && args[0] == "--version" {
-			return []byte("0.32.0"), nil
+			return []byte("1.0.2"), nil
 		}
 		if len(args) == 0 || args[0] != "install" {
 			return nil, nil
@@ -250,7 +250,7 @@ func TestMCPEnableMalformedInputPreventsInstall(t *testing.T) {
 			started := false
 			runner := func(name string, args ...string) ([]byte, error) {
 				if len(args) > 0 && args[0] == "--version" {
-					return []byte("0.32.0"), nil
+					return []byte("1.0.2"), nil
 				}
 				started = true
 				return nil, nil
@@ -265,7 +265,7 @@ func TestMCPEnableMalformedInputPreventsInstall(t *testing.T) {
 }
 
 func TestMCPEnableInstallEntrypoints(t *testing.T) {
-	for _, operation := range []string{"standalone", "sync", "skill", "plugin", "instruction", "prompt", "selection", "init"} {
+	for _, operation := range []string{"standalone", "sync", "skill", "plugin", "instruction", "selection", "init"} {
 		t.Run(operation, func(t *testing.T) {
 			isolateMCPEnvironment(t)
 			foreign := CatalogEntry{Type: LibraryTypeMCP, Name: "foreign", Transport: "stdio", Command: "old"}
@@ -316,7 +316,7 @@ func TestPiMCPExclusivePreflightAndRemovalOnlyInit(t *testing.T) {
 	started := false
 	runner := func(name string, args ...string) ([]byte, error) {
 		if len(args) > 0 && args[0] == "--version" {
-			return []byte("0.32.0"), nil
+			return []byte("1.0.2"), nil
 		}
 		started = true
 		return nil, nil

@@ -80,9 +80,6 @@ func newRootCommand(cfg commandConfig) *cobra.Command {
 
 	root.AddCommand(newAddHooksCommand(cfg))
 	root.AddCommand(newBootstrapCommand(cfg))
-	categorize := newCategorizeCommand(cfg)
-	categorize.Hidden = true
-	root.AddCommand(categorize)
 	root.AddCommand(newImportCommand(cfg))
 	root.AddCommand(newInitProjectCommand(cfg))
 	root.AddCommand(newLibraryCommand(cfg))
@@ -90,11 +87,5 @@ func newRootCommand(cfg commandConfig) *cobra.Command {
 	root.AddCommand(newSyncCommand(cfg))
 	root.AddCommand(newStatusCommand(cfg))
 	root.AddCommand(newTargetsCommand(cfg))
-	checkSkills := newCheckSkillsCommand(cfg)
-	checkSkills.Hidden = true
-	root.AddCommand(checkSkills)
-	showLibrary := newShowLibraryCommand(cfg)
-	showLibrary.Hidden = true
-	root.AddCommand(showLibrary)
 	return root
 }

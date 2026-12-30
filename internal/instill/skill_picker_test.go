@@ -66,7 +66,6 @@ func TestPickPickerTopLevelShowsLibraryTypesWithCounts(t *testing.T) {
 		{typ: LibraryTypePlugin, available: []string{"shortcuts-playground/claude"}, selected: []string{}},
 		{typ: LibraryTypeMCP, available: []string{"filesystem", "github", "slack"}, selected: []string{"github", "slack"}},
 		{typ: LibraryTypeInstruction, available: []string{"architecture"}, selected: []string{}},
-		{typ: LibraryTypePrompt, available: []string{"daily", "retro"}, selected: []string{"daily"}},
 	}, LibraryTypeSkill, false)
 
 	view := model.View()
@@ -75,7 +74,6 @@ func TestPickPickerTopLevelShowsLibraryTypesWithCounts(t *testing.T) {
 		"  Plugins (1 available, 0 installed)",
 		"  MCP Servers (3 available, 2 installed)",
 		"  Instructions (1 available, 0 installed)",
-		"  Prompts (2 available, 1 installed)",
 	}
 	for _, line := range want {
 		if !strings.Contains(view, line) {
@@ -91,7 +89,6 @@ func TestPickPickerInitialTypeStartsOnMCP(t *testing.T) {
 		{typ: LibraryTypeSkill, available: []string{"docker"}},
 		{typ: LibraryTypeMCP, available: []string{"github"}},
 		{typ: LibraryTypeInstruction, available: []string{"architecture"}},
-		{typ: LibraryTypePrompt, available: []string{"daily"}},
 	}, LibraryTypeMCP, false)
 
 	view := model.View()

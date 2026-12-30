@@ -203,14 +203,10 @@ func TestHelperProcessesPreserveCatalogAndProjectFinalStates(t *testing.T) {
 		writeTypedLibraryMarker(t, filepath.Join(library, "skills", "golang-testing", "SKILL.md"), "# test\n")
 		runMutationProcesses(t,
 			startMutationProcess(t, "scan", "", library, ""),
-			startMutationProcess(t, "categorize", "", library, ""),
 		)
 		entries, err := LoadCatalog(library, LibraryTypeSkill)
 		requireNoError(t, err)
 		requireEqual(t, []string{"golang-testing"}, catalogEntryNames(entries))
-		if !CategoryRegistryExists(library) {
-			t.Fatal("category registry missing after concurrent scan/categorize")
-		}
 	})
 
 	t.Run("init", func(t *testing.T) {
@@ -224,24 +220,6 @@ func TestHelperProcessesPreserveCatalogAndProjectFinalStates(t *testing.T) {
 		requireEqual(t, localDependencies(filepath.Join(library, "skills", "one")), manifest.Dependencies.APM)
 	})
 
-	t.Run("old instill import", func(t *testing.T) {
-		library := t.TempDir()
-		writeTypedLibraryMarker(t, filepath.Join(library, "skills", "one", "SKILL.md"), "# one\n")
-		project := createAPMProject(t, APMManifest{Name: "project", Version: "0.1.0"})
-		requireNoError(t, os.MkdirAll(filepath.Join(project.Root, claudeDirName), 0o750))
-		requireNoError(t, WriteManifestAtomic(ProjectManifestPath(project.Root), Manifest{Skills: []string{"one"}}))
-		runMutationProcesses(t, startMutationProcess(t, "import-old", project.Root, library, ""))
-		assertPathMissing(t, ProjectManifestPath(project.Root))
-	})
-
-	t.Run("graft import", func(t *testing.T) {
-		library := t.TempDir()
-		project := createAPMProject(t, APMManifest{Name: "project", Version: "0.1.0"})
-		requireNoError(t, os.WriteFile(filepath.Join(project.Root, "graft.lock"), []byte("servers:\n  - local\n"), 0o600))
-		requireNoError(t, os.WriteFile(filepath.Join(project.Root, ".mcp.json"), []byte(`{"mcpServers":{"local":{"command":"server"}}}`), 0o600))
-		runMutationProcesses(t, startMutationProcess(t, "import-graft", project.Root, library, ""))
-		assertPathMissing(t, filepath.Join(project.Root, "graft.lock"))
-	})
 }
 
 func TestContendedMutationProcessProtocol(t *testing.T) {
@@ -313,10 +291,7 @@ func TestContendedMutationProcessProtocol(t *testing.T) {
 	t.Run("scan and categories", func(t *testing.T) {
 		library := t.TempDir()
 		writeTypedLibraryMarker(t, filepath.Join(library, "skills", "golang-testing", "SKILL.md"), "# test\n")
-		pair(t, "scan", "categorize", "", library, "", "")
-		if !CategoryRegistryExists(library) {
-			t.Fatal("category registry missing")
-		}
+		pair(t, "scan", "scan", "", library, "", "")
 	})
 
 	t.Run("init and targets", func(t *testing.T) {
@@ -330,24 +305,6 @@ func TestContendedMutationProcessProtocol(t *testing.T) {
 		requireEqual(t, []string{"claude"}, manifest.Targets)
 	})
 
-	t.Run("old instill import scope", func(t *testing.T) {
-		library := t.TempDir()
-		writeTypedLibraryMarker(t, filepath.Join(library, "skills", "one", "SKILL.md"), "# one\n")
-		project := createAPMProject(t, APMManifest{Name: "project", Version: "0.1.0"})
-		requireNoError(t, os.MkdirAll(filepath.Join(project.Root, claudeDirName), 0o750))
-		requireNoError(t, WriteManifestAtomic(ProjectManifestPath(project.Root), Manifest{Skills: []string{"one"}}))
-		pair(t, "import-old", "catalog-add", project.Root, library, "", "two")
-		assertPathMissing(t, ProjectManifestPath(project.Root))
-	})
-
-	t.Run("graft import scope", func(t *testing.T) {
-		library := t.TempDir()
-		project := createAPMProject(t, APMManifest{Name: "project", Version: "0.1.0"})
-		requireNoError(t, os.WriteFile(filepath.Join(project.Root, "graft.lock"), []byte("servers:\n  - local\n"), 0o600))
-		requireNoError(t, os.WriteFile(filepath.Join(project.Root, ".mcp.json"), []byte(`{"mcpServers":{"local":{"command":"server"}}}`), 0o600))
-		pair(t, "import-graft", "catalog-add", project.Root, library, "", "two")
-		assertPathMissing(t, filepath.Join(project.Root, "graft.lock"))
-	})
 }
 
 func TestInitTUISelectionDoesNotHoldRootLocksAcrossProcesses(t *testing.T) {
@@ -467,8 +424,6 @@ func TestMutationHelperProcess(t *testing.T) {
 		err = ImportDirectory(ImportDirectoryOptions{LibraryPath: library, Path: name})
 	case "scan":
 		err = ScanLibrary(library, nil)
-	case "categorize":
-		err = CategorizeLibrary(CategorizeOptions{LibraryPath: library})
 	case "hooks":
 		err = AddHooks(project, nil)
 	case "init":
@@ -483,10 +438,6 @@ func TestMutationHelperProcess(t *testing.T) {
 				return InitialSkillSelectionPlan{Skills: []string{name}}, true, nil
 			},
 		})
-	case "import-old":
-		err = ImportOldInstill(ImportOptions{Project: project, LibraryPath: library})
-	case "import-graft":
-		err = ImportGraft(ImportOptions{Project: project, LibraryPath: library})
 	case "update-skill":
 		skillBase := remoteSkillRunner(t, refreshedRemoteSkillSHA)
 		err = UpdateRemoteSkill(context.Background(), library, name, func(command string, args ...string) ([]byte, error) {
@@ -754,7 +705,7 @@ func TestPickReleasesLibraryButRetainsProjectDuringAPM(t *testing.T) {
 	releaseAPM := make(chan struct{})
 	runner := func(name string, args ...string) ([]byte, error) {
 		if name == "apm" && len(args) == 1 && args[0] == "--version" {
-			return []byte("apm 0.28.0"), nil
+			return []byte("apm 1.0.2"), nil
 		}
 		if err := os.WriteFile(filepath.Join(project.Root, "apm-first-mutation"), []byte("install"), 0o600); err != nil {
 			return nil, err
@@ -831,7 +782,7 @@ func concurrentPickOptions(project Project, library string, name string) PickOpt
 
 func successfulAPMRunner(name string, args ...string) ([]byte, error) {
 	if name == "apm" && len(args) == 1 && args[0] == "--version" {
-		return []byte("apm 0.28.0"), nil
+		return []byte("apm 1.0.2"), nil
 	}
 	if name != "apm" {
 		return nil, errors.New("unexpected command: " + name)
@@ -842,7 +793,7 @@ func successfulAPMRunner(name string, args ...string) ([]byte, error) {
 func renderingAPMRunner(projectRoot string) CommandRunner {
 	return func(name string, args ...string) ([]byte, error) {
 		if name == "apm" && len(args) == 1 && args[0] == "--version" {
-			return []byte("apm 0.28.0"), nil
+			return []byte("apm 1.0.2"), nil
 		}
 		if name != "apm" {
 			return nil, errors.New("unexpected command: " + name)

@@ -65,18 +65,3 @@ func TestDetectHarnessTargetsIgnoresFiles(t *testing.T) {
 
 	requireEqual(t, 0, len(targets))
 }
-
-func TestFindLegacyProjectFindsJSONManifestAtProjectRoot(t *testing.T) {
-	root := t.TempDir()
-	nested := filepath.Join(root, "pkg", "feature")
-	requireNoError(t, os.MkdirAll(filepath.Join(root, ".claude"), 0o755))
-	requireNoError(t, os.MkdirAll(nested, 0o755))
-	requireNoError(t, os.WriteFile(filepath.Join(root, ".claude", "skill-manifest.json"), []byte("{\"skills\":[]}\n"), 0o644))
-
-	project, found, err := FindLegacyProject(nested)
-
-	requireNoError(t, err)
-	requireEqual(t, true, found)
-	requireEqual(t, root, project.Root)
-	requireEqual(t, filepath.Join(root, ".claude", "skill-manifest.json"), project.ManifestPath)
-}

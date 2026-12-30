@@ -619,25 +619,18 @@ func TestScanLibraryIgnoresNestedPluginMarkerInsidePluginDirectory(t *testing.T)
 	requireEqual(t, []string{"flat", "foo"}, names)
 }
 
-func TestScanLibraryIgnoresNestedInstructionAndPromptMarkers(t *testing.T) {
+func TestScanLibraryIgnoresNestedInstructionMarkers(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	mustWriteCatalogMarker(t, filepath.Join(root, "instructions", "x", "INSTRUCTION.md"))
 	mustWriteCatalogMarker(t, filepath.Join(root, "instructions", "x", "sub", "INSTRUCTION.md"))
-	mustWriteCatalogMarker(t, filepath.Join(root, "prompts", "y", "PROMPT.md"))
-	mustWriteCatalogMarker(t, filepath.Join(root, "prompts", "y", "sub", "PROMPT.md"))
-
 	var stdout bytes.Buffer
 	requireNoError(t, ScanLibrary(root, &stdout))
 
 	instructions, err := LoadCatalog(root, LibraryTypeInstruction)
 	requireNoError(t, err)
 	requireEqual(t, []CatalogEntry{{Type: LibraryTypeInstruction, Name: "x", Path: "x/INSTRUCTION.md"}}, instructions)
-
-	prompts, err := LoadCatalog(root, LibraryTypePrompt)
-	requireNoError(t, err)
-	requireEqual(t, []CatalogEntry{{Type: LibraryTypePrompt, Name: "y", Path: "y/PROMPT.md"}}, prompts)
 }
 
 func TestScanLibraryIgnoresNestedMCPConfigInsideServerDirectory(t *testing.T) {
@@ -736,13 +729,6 @@ func TestScanLibraryWritesCatalogsAndPreservesManualMetadata(t *testing.T) {
 		Description: "Shortcuts description",
 	}}, plugins)
 
-	prompts, err := LoadCatalog(root, LibraryTypePrompt)
-	requireNoError(t, err)
-	requireEqual(t, []CatalogEntry{{
-		Type: LibraryTypePrompt,
-		Name: "debug",
-		Path: "debug/PROMPT.md",
-	}}, prompts)
 }
 
 func TestScanLibraryIgnoresPersistentInstillLock(t *testing.T) {
@@ -768,18 +754,18 @@ func TestScanLibraryRemovesEntriesWhoseContentIsMissing(t *testing.T) {
 	t.Parallel()
 
 	root := createTypedLibrary(t)
-	requireNoError(t, WriteCatalog(root, LibraryTypePrompt, []CatalogEntry{
+	requireNoError(t, WriteCatalog(root, LibraryTypeInstruction, []CatalogEntry{
 		{
-			Type:        LibraryTypePrompt,
-			Name:        "debug",
-			Path:        "debug/PROMPT.md",
-			Description: "Debug helper",
+			Type:        LibraryTypeInstruction,
+			Name:        "python-rules",
+			Path:        "python-rules/INSTRUCTION.md",
+			Description: "Python rules",
 		},
 		{
-			Type:        LibraryTypePrompt,
+			Type:        LibraryTypeInstruction,
 			Name:        "stale",
-			Path:        "stale/PROMPT.md",
-			Description: "Old helper",
+			Path:        "stale/INSTRUCTION.md",
+			Description: "Old rules",
 		},
 	}))
 
@@ -789,14 +775,14 @@ func TestScanLibraryRemovesEntriesWhoseContentIsMissing(t *testing.T) {
 	requireNoError(t, err)
 	requireEqual(t, "removed: stale (content not found)\n", stdout.String())
 
-	prompts, err := LoadCatalog(root, LibraryTypePrompt)
+	instructions, err := LoadCatalog(root, LibraryTypeInstruction)
 	requireNoError(t, err)
 	requireEqual(t, []CatalogEntry{{
-		Type:        LibraryTypePrompt,
-		Name:        "debug",
-		Path:        "debug/PROMPT.md",
-		Description: "Debug helper",
-	}}, prompts)
+		Type:        LibraryTypeInstruction,
+		Name:        "python-rules",
+		Path:        "python-rules/INSTRUCTION.md",
+		Description: "Python rules",
+	}}, instructions)
 }
 
 func TestScanLibraryPreservesExistingEntryWhenPathMatchesDiscoveredContent(t *testing.T) {

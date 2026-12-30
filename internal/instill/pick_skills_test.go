@@ -361,7 +361,7 @@ func TestPickCopiesInstructionAndRunsAPMInstall(t *testing.T) {
 	})
 }
 
-func TestPickCopiesPromptAndRunsAPMInstall(t *testing.T) {
+func TestPickRejectsPromptAdd(t *testing.T) {
 	t.Parallel()
 
 	library := createCatalogLibrary(t, catalogLibrarySeed{
@@ -383,13 +383,11 @@ func TestPickCopiesPromptAndRunsAPMInstall(t *testing.T) {
 		Stdout:      &bytes.Buffer{},
 	})
 
-	requireNoError(t, err)
-	got := readFile(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md"))
-	requireContains(t, got, "# prompt debug")
-	assertCommands(t, calls, []string{
-		"apm --version",
-		"apm install --root " + project.Root,
-	})
+	if err == nil || !strings.Contains(err.Error(), "prompt has been retired") {
+		t.Fatalf("Pick(prompt add) error = %v, want retirement error", err)
+	}
+	assertPathMissing(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md"))
+	assertCommands(t, calls, []string{})
 }
 
 func TestPickRemovalUpdatesManifestAndCallsAPMPrune(t *testing.T) {
@@ -665,7 +663,7 @@ func TestPickRemovalDeletesCopiedInstructionMissingFromCatalog(t *testing.T) {
 	})
 }
 
-func TestPickRemovalDeletesCopiedPromptMissingFromCatalog(t *testing.T) {
+func TestPickRejectsPromptRemoval(t *testing.T) {
 	t.Parallel()
 
 	library := createCatalogLibrary(t, catalogLibrarySeed{})
@@ -687,12 +685,13 @@ func TestPickRemovalDeletesCopiedPromptMissingFromCatalog(t *testing.T) {
 		Stdout:      &bytes.Buffer{},
 	})
 
-	requireNoError(t, err)
-	assertPathMissing(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md"))
-	assertCommands(t, calls, []string{
-		"apm --version",
-		"apm prune",
-	})
+	if err == nil || !strings.Contains(err.Error(), "prompt has been retired") {
+		t.Fatalf("Pick(prompt removal) error = %v, want retirement error", err)
+	}
+	if got := readFile(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md")); got != "old" {
+		t.Fatalf("prompt file = %q, want unchanged %q", got, "old")
+	}
+	assertCommands(t, calls, []string{})
 }
 
 func TestPickInstallManifestRollback(t *testing.T) {
@@ -721,7 +720,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 				*calls = append(*calls, cmd)
 			}
 			if cmd == "apm --version" {
-				return []byte("apm 0.40.0\n"), nil
+				return []byte("apm 1.0.2\n"), nil
 			}
 			if len(args) > 0 && args[0] == "install" {
 				if onInstall != nil {
@@ -944,7 +943,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		project := Project{Root: root, ManifestPath: manifestPath}
 		runner := func(name string, args ...string) ([]byte, error) {
 			if len(args) == 1 && args[0] == "--version" {
-				return []byte("apm 0.40.0\n"), nil
+				return []byte("apm 1.0.2\n"), nil
 			}
 			if len(args) > 0 && args[0] == "install" {
 				// Write invalid OpenCode JSON during successful install so post-install MCP reconciliation fails.
@@ -980,7 +979,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 			cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
 			calls = append(calls, cmd)
 			if cmd == "apm --version" {
-				return []byte("apm 0.40.0\n"), nil
+				return []byte("apm 1.0.2\n"), nil
 			}
 			if len(args) > 0 && args[0] == "prune" {
 				return []byte("prune boom\n"), sentinelErr

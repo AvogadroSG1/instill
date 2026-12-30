@@ -13,10 +13,9 @@ import (
 )
 
 const (
-	envLibraryPath       = "INSTILL_LIBRARY_PATH"
-	legacyEnvLibraryPath = "SKILL_LIBRARY_PATH"
-	configDirName        = "instill"
-	configFileName       = "config.json"
+	envLibraryPath = "INSTILL_LIBRARY_PATH"
+	configDirName  = "instill"
+	configFileName = "config.json"
 )
 
 type ConfigResolverOptions struct {
@@ -31,9 +30,6 @@ type configFile struct {
 // ResolveLibraryPath resolves and validates the configured skill library path.
 func ResolveLibraryPath(opts ConfigResolverOptions) (string, error) {
 	if value := strings.TrimSpace(os.Getenv(envLibraryPath)); value != "" {
-		return requireLibrary(value)
-	}
-	if value := strings.TrimSpace(os.Getenv(legacyEnvLibraryPath)); value != "" {
 		return requireLibrary(value)
 	}
 

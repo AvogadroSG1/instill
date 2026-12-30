@@ -76,7 +76,7 @@ func TestMCPEnableClaudeDirectoryMaterializedByAPM(t *testing.T) {
 	assertPathMissing(t, filepath.Join(project.Root, ".claude"))
 	runner := func(name string, args ...string) ([]byte, error) {
 		if len(args) > 0 && args[0] == "--version" {
-			return []byte("0.32.0"), nil
+			return []byte("1.0.2"), nil
 		}
 		if len(args) > 0 && args[0] == "install" {
 			requireNoError(t, os.Mkdir(filepath.Join(project.Root, ".claude"), 0700))
