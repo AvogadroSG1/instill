@@ -27,6 +27,7 @@ type StatusOptions struct {
 	LibraryPath string
 	Runner      CommandRunner
 	Stdout      io.Writer
+	Portable    bool
 }
 
 // SyncProject refreshes a project from its manifest without mutating it.
@@ -256,6 +257,11 @@ func ProjectStatus(opts StatusOptions) error {
 	if err != nil {
 		return err
 	}
+	if opts.Portable {
+		if err := checkPortable(manifest, opts.Project.Root); err != nil {
+			return err
+		}
+	}
 	skillCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeSkill)
 	if err != nil {
 		return err
@@ -264,31 +270,42 @@ func ProjectStatus(opts StatusOptions) error {
 	if err != nil {
 		return err
 	}
+	mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
+	if err != nil {
+		return err
+	}
+	instructionCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeInstruction)
+	if err != nil {
+		return err
+	}
+	if err := writeLine(opts.Stdout, statusSectionLibrary); err != nil {
+		return err
+	}
 	if err := reportSkillStatus(opts.Stdout, opts.LibraryPath, manifest.Dependencies.APM, skillCatalog, pluginCatalog); err != nil {
 		return err
 	}
 	if err := reportPluginStatus(opts.Stdout, opts.LibraryPath, manifest.Dependencies.APM, pluginCatalog); err != nil {
 		return err
 	}
-	mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
-	if err != nil {
-		return err
-	}
 	if err := reportMCPStatus(opts.Stdout, manifest.Dependencies.MCP, mcpCatalog); err != nil {
-		return err
-	}
-
-	instructionCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeInstruction)
-	if err != nil {
 		return err
 	}
 	if err := reportContentStatus(opts.Stdout, opts.Project.Root, opts.LibraryPath, LibraryTypeInstruction, instructionCatalog); err != nil {
 		return err
 	}
-	if err := SiblingMCPWarnings(opts.Project.Root, manifest, opts.Stdout); err != nil {
+	if err := reportPortableFlags(opts.Stdout, opts.Project.Root, opts.LibraryPath, manifest); err != nil {
 		return err
 	}
-	return nil
+	if err := writeLine(opts.Stdout, statusSectionInstall); err != nil {
+		return err
+	}
+	if err := reportStatusAudit(opts.Stdout, opts.Runner, opts.Project.Root, manifest, opts.LibraryPath); err != nil {
+		return err
+	}
+	if err := writeLine(opts.Stdout, statusSectionOverlays); err != nil {
+		return err
+	}
+	return reportStatusOverlays(opts.Stdout, opts.Runner, opts.Project.Root, manifest)
 }
 
 func fileSHA256(path string) (string, error) {

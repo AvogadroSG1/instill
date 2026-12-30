@@ -133,7 +133,7 @@ func TestContractStatusGroupedSectionsAndPreservedFindings(t *testing.T) {
 	first := strings.Index(got, "## Library vs. manifest")
 	second := strings.Index(got, "## Install & lock state")
 	third := strings.Index(got, "## Pi/OMP overlays & runtime checks")
-	if first < 0 || second < 0 || third < 0 || !(first < second && second < third) {
+	if first < 0 || second < 0 || third < 0 || first >= second || second >= third {
 		t.Fatalf("stdout = %q, want three grouped section headers in order", got)
 	}
 	removed := strings.Index(got, "removed from library: skill missing")

@@ -3,6 +3,7 @@ package instill
 import (
 	"encoding/json"
 	"fmt"
+	"os/exec"
 )
 
 // APMAuditReport is the parsed subset of `apm audit -f json` output.
@@ -40,15 +41,22 @@ func RunAPMAudit(runner CommandRunner, root string) (APMAuditReport, error) {
 	var out []byte
 	var err error
 	if runner == nil {
-		out, err = runCommandInDir(root, "apm", args...)
+		// Capture stdout only: apm writes human-readable check lines to
+		// stderr alongside the JSON report.
+		command := exec.Command("apm", args...) //nolint:gosec // Command names are fixed and args are controlled by the caller.
+		command.Dir = root
+		out, err = command.Output()
+		if err != nil && len(out) == 0 {
+			return APMAuditReport{}, wrapCommandError("apm", err)
+		}
 	} else {
 		out, err = runner("apm", args...)
-	}
-	if err != nil {
-		// A runner error may still carry stdout (e.g. exit 1 with JSON).
-		// Parse whatever was returned; only fail if there is no JSON.
-		if len(out) == 0 {
-			return APMAuditReport{}, wrapCommandError("apm", err)
+		if err != nil {
+			// A runner error may still carry stdout (e.g. exit 1 with JSON).
+			// Parse whatever was returned; only fail if there is no JSON.
+			if len(out) == 0 {
+				return APMAuditReport{}, wrapCommandError("apm", err)
+			}
 		}
 	}
 	var report APMAuditReport

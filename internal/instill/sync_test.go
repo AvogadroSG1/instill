@@ -199,7 +199,7 @@ func TestProjectStatusReportsRemovedAvailableAndHashMismatch(t *testing.T) {
 	})
 
 	requireNoError(t, err)
-	assertCommands(t, calls, []string{"apm --version"})
+	assertCommands(t, calls, []string{"apm --version", "apm audit --ci --no-policy --no-drift --no-fail-fast -f json"})
 	got := stdout.String()
 	requireContains(t, got, "removed from library: skill missing")
 	requireContains(t, got, "available in library: skill golang-cli")
@@ -316,7 +316,7 @@ func TestProjectStatusSupportsNestedSkillsAndMultiTypeDrift(t *testing.T) {
 	})
 
 	requireNoError(t, err)
-	assertCommands(t, calls, []string{"apm --version"})
+	assertCommands(t, calls, []string{"apm --version", "apm audit --ci --no-policy --no-drift --no-fail-fast -f json"})
 	got := stdout.String()
 	requireNotContains(t, got, "available in library: skill cloud/azure/azure-cli")
 	requireContains(t, got, "removed from library: skill missing/skill")
@@ -365,7 +365,7 @@ func TestProjectStatusStaleLockDoesNotSuppressAvailableCopiedContent(t *testing.
 	})
 
 	requireNoError(t, err)
-	assertCommands(t, calls, []string{"apm --version"})
+	assertCommands(t, calls, []string{"apm --version", "apm audit --ci --no-policy --no-drift --no-fail-fast -f json"})
 	got := stdout.String()
 	requireContains(t, got, "available in library: instruction python-rules")
 	requireNotContains(t, got, "hash mismatch: instruction python-rules")
@@ -393,7 +393,7 @@ func TestProjectStatusReportsOrphanedCopiedContentWithoutLockData(t *testing.T) 
 	})
 
 	requireNoError(t, err)
-	assertCommands(t, calls, []string{"apm --version"})
+	assertCommands(t, calls, []string{"apm --version", "apm audit --ci --no-policy --no-drift --no-fail-fast -f json"})
 	requireContains(t, stdout.String(), "removed from library: instruction orphaned")
 }
 
@@ -493,6 +493,9 @@ func recordingRunner(calls *[]string, responses map[string][]byte) CommandRunner
 		}
 		if command == "apm --version" {
 			return []byte("apm 1.0.2\n"), nil
+		}
+		if name == "apm" && len(args) > 0 && args[0] == "audit" {
+			return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
 		}
 		return []byte("ok\n"), nil
 	}

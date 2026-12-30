@@ -84,6 +84,9 @@ func recordingRunner(calls *[]string) instill.CommandRunner {
 		if command == "apm --version" {
 			return []byte("apm 1.0.2\n"), nil
 		}
+		if name == "apm" && len(args) > 0 && args[0] == "audit" {
+			return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
+		}
 		return []byte("ok\n"), nil
 	}
 }
