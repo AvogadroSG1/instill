@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -34,9 +35,15 @@ func ahq6GitRunner(t *testing.T, url, headSHA string, files map[string]string) C
 			strings.Contains(command, " remote add origin "+url),
 			strings.Contains(command, " fetch --depth 1 origin "+headSHA):
 			return nil, nil
+		case strings.Contains(command, " ls-tree -r --name-only "+headSHA):
+			// Recursive enumeration: list every file in the fake tree.
+			var names []string
+			for name := range files {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			return []byte(strings.Join(names, "\n") + "\n"), nil
 		case strings.Contains(command, " ls-tree "+headSHA+" -- "):
-			file := strings.TrimPrefix(command, "")
-			_ = file
 			parts := strings.Split(command, " -- ")
 			if len(parts) == 2 {
 				if _, ok := files[parts[1]]; ok {
