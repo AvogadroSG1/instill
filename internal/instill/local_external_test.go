@@ -352,7 +352,7 @@ func TestValidateCatalogEntryLocalExternalRejectsMalformed(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := validateCatalogEntry(tc.entry); err == nil {
+			if err := validateCatalogEntry(t.TempDir(), tc.entry); err == nil {
 				t.Fatalf("validateCatalogEntry(%+v) = nil, want error", tc.entry)
 			}
 		})

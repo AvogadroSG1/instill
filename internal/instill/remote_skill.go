@@ -102,6 +102,7 @@ func UpdateRemoteSkill(ctx context.Context, root, name string, runner CommandRun
 					if !catalogRowSnapshotEqual(snapshot, locked) {
 						return concurrentCatalogConflict("skill", name)
 					}
+					updated.Name = locked.Name
 					updated.Category = locked.Category
 					updated.Description = locked.Description
 					break

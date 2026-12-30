@@ -112,6 +112,7 @@ func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 	command.Flags().StringVar(&ref, "ref", "", "branch, tag, or 40-character commit SHA to pin (default: repository HEAD)")
 	command.Flags().StringVar(&localPath, "local-path", "", "external local directory path for a skill or plugin")
 	_ = command.MarkFlagRequired("type")
+	command.AddCommand(newLibraryAddSkillRepoCommand(cfg))
 	command.AddCommand(newLibraryAddPluginMarketplaceCommand(cfg))
 
 	return command
@@ -173,6 +174,27 @@ func newLibraryAddPluginMarketplaceCommand(cfg commandConfig) *cobra.Command {
 		"",
 		"marketplace format: claude or codex; required if both are present",
 	)
+	return command
+}
+
+func newLibraryAddSkillRepoCommand(cfg commandConfig) *cobra.Command {
+	var options instill.SkillRepoOptions
+	command := &cobra.Command{
+		Use:   "skill-repo <repository>",
+		Short: "Discover every skill in a Git repository and add them to the library",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			libraryPath, err := instill.ResolveLibraryPath(instill.ConfigResolverOptions{Stdin: cfg.stdin, Stderr: cfg.stderr})
+			if err != nil {
+				return err
+			}
+			return instill.AddSkillRepo(cmd.Context(), libraryPath, args[0], cfg.runner, options)
+		},
+	}
+	command.Flags().StringVar(&options.Name, "name", "", "namespace prefix for discovered skills (default: repository name)")
+	command.Flags().StringVar(&options.Ref, "ref", "", "branch, tag, or 40-character commit SHA to pin (default: repository HEAD)")
+	command.Flags().StringVar(&options.Root, "root", "", "subtree to scan (default: skills/ when present, else the repository root)")
+	command.Flags().StringSliceVar(&options.Exclude, "exclude", nil, "repo-relative glob to exclude from discovery (repeatable)")
 	return command
 }
 

@@ -272,10 +272,10 @@ func TestContractSkillRepoUnreachableSHARejected(t *testing.T) {
 	url := "https://github.com/owner/dangling.git"
 	runner := func(name string, args ...string) ([]byte, error) {
 		command := name + " " + strings.Join(args, " ")
-		switch {
-		case command == "git ls-remote --symref "+url+" HEAD":
+		switch command {
+		case "git ls-remote --symref " + url + " HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + ahq7SHA + "\tHEAD\n"), nil
-		case command == "git ls-remote "+url:
+		case "git ls-remote " + url:
 			// HEAD SHA is not reachable from any branch or tag.
 			return []byte("9999999999999999999999999999999999999999\trefs/heads/main\n"), nil
 		default:

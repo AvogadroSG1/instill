@@ -349,7 +349,7 @@ func LoadCatalog(root string, typ LibraryType) ([]CatalogEntry, error) {
 		return nil, err
 	}
 	for _, entry := range entries {
-		if err := validateCatalogEntry(entry); err != nil {
+		if err := validateCatalogEntry(root, entry); err != nil {
 			return nil, err
 		}
 	}
@@ -400,7 +400,7 @@ func writeCatalogRawLocked(ctx context.Context, held *heldLocks, root string, ty
 	normalized := append([]CatalogEntry{}, entries...)
 	for i := range normalized {
 		normalized[i].Type = typ
-		if err := validateCatalogEntry(normalized[i]); err != nil {
+		if err := validateCatalogEntry(root, normalized[i]); err != nil {
 			return err
 		}
 	}
@@ -503,7 +503,7 @@ func scanLibraryTypesLocked(ctx context.Context, held *heldLocks, root string, s
 					}
 				}
 			}
-			if err := validateCatalogEntry(entry); err != nil {
+			if err := validateCatalogEntry(root, entry); err != nil {
 				if typ == LibraryTypeMCP && !ok {
 					return NewExitError(ExitGeneral, fmt.Sprintf(
 						"error: malformed mcp config: %s: %s",
@@ -549,7 +549,7 @@ func scanLibraryTypesLocked(ctx context.Context, held *heldLocks, root string, s
 
 func AddCatalogEntry(root string, entry CatalogEntry) error {
 	return withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
-		if err := validateCatalogEntry(entry); err != nil {
+		if err := validateCatalogEntry(root, entry); err != nil {
 			return err
 		}
 		entries, err := LoadCatalog(root, entry.Type)
@@ -641,7 +641,7 @@ func AddLocalCatalogEntry(ctx context.Context, root string, entry CatalogEntry, 
 	}
 	entry.Source = localExternalSource
 
-	if err := validateCatalogEntry(entry); err != nil {
+	if err := validateCatalogEntry(root, entry); err != nil {
 		return err
 	}
 
@@ -838,7 +838,7 @@ func parseCatalogRow(typ LibraryType, row []string) (CatalogEntry, error) {
 	return entry, nil
 }
 
-func validateCatalogEntry(entry CatalogEntry) error {
+func validateCatalogEntry(root string, entry CatalogEntry) error {
 	if entry.DefaultEnabled != nil && entry.Type != LibraryTypeMCP {
 		return NewExitError(ExitGeneral, "error: malformed catalog: default_enabled is only supported for mcp")
 	}
@@ -865,7 +865,7 @@ func validateCatalogEntry(entry CatalogEntry) error {
 			if pathHasSegment(entry.Path, "marketplaces") {
 				return NewExitError(ExitGeneral, "error: malformed catalog: skill path references a retired marketplaces path")
 			}
-			if !isCanonicalRemoteSkill(entry) || !isFullGitSHA(entry.Ref) {
+			if (!isCanonicalRemoteSkill(entry) && !isSkillRepoRemoteSkill(root, entry)) || !isFullGitSHA(entry.Ref) {
 				return NewExitError(ExitGeneral, "error: malformed catalog: remote skill requires git repository and full commit SHA")
 			}
 		default:
