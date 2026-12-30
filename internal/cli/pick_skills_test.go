@@ -140,6 +140,7 @@ func TestPickCLIOverwriteRoutesToCompleteInteractivePicker(t *testing.T) {
 		args:   []string{"pick", "--type", "plugin", "--overwrite"},
 		cwd:    root,
 		runner: recordingRunner(&calls),
+		isTTY:  func(*os.File) bool { return true },
 		pickTUI: func(opts instill.PickTUIOptions) error {
 			captured = opts
 			return nil

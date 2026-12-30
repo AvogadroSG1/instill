@@ -78,7 +78,19 @@ func RunPickTUI(opts PickTUIOptions) error {
 	if !opts.Overwrite {
 		originalStates = normalizePickTypeStates(states)
 	}
-	states, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Project.Root, opts.Stdin, output)
+	var wipePaths []string
+	if opts.Overwrite {
+		manifest, err := ReadAPMManifest(opts.Project.ManifestPath)
+		if err != nil {
+			if _, statErr := os.Stat(opts.Project.ManifestPath); statErr != nil && os.IsNotExist(statErr) {
+				manifest = APMManifest{}
+			} else {
+				return err
+			}
+		}
+		wipePaths = overwriteWipePaths(opts.Project.Root, manifest)
+	}
+	states, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Project.Root, wipePaths, opts.Stdin, output)
 	if err != nil {
 		return NewExitError(ExitGeneral, "error: pick TUI failed: "+err.Error())
 	}
@@ -243,9 +255,64 @@ type pickPickerModel struct {
 	confirmDiscard bool
 	ctrlCOnce      bool
 	overwrite      bool
+	wipePaths      []string
 	items          skillPickerModel
 	confirmed      bool
 	cancelled      bool
+	confirmBuffer  string
+}
+
+// overwriteWipePaths computes the concrete project paths an overwrite reset
+// wipes for this project, mirroring prepareProjectOverwrite: every audited
+// primitive directory and legacy skills namespace, the Pi/OMP MCP files,
+// ledger-tracked extension/hook entries, and the declarative hook indexes.
+// It is best-effort: unreadable ledgers or unresolvable targets fall back
+// to the always-managed Pi/OMP paths so the review never hides a wipe.
+func overwriteWipePaths(root string, manifest APMManifest) []string {
+	set := map[string]struct{}{}
+	add := func(rel string) {
+		if rel = filepath.ToSlash(filepath.Clean(rel)); rel != "." && rel != "" {
+			set[rel] = struct{}{}
+		}
+	}
+	for _, paths := range overwritePrimitiveDirectories {
+		for _, rel := range paths {
+			add(rel)
+		}
+	}
+	for _, rel := range overwriteLegacySkills {
+		add(rel)
+	}
+	for _, rel := range []string{".pi/mcp.json", ".omp/mcp.json", ".omp/.instill-mcp.json", ".pi/extensions", ".omp/extensions", ".omp/hooks"} {
+		add(rel)
+	}
+	for _, harness := range []string{"pi", "omp"} {
+		if ledger, err := loadLedger(ledgerPath(root, harness)); err == nil {
+			for _, entry := range ledger.Entries {
+				rel := filepath.ToSlash(filepath.Clean(entry.Path))
+				if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
+					continue
+				}
+				if strings.HasPrefix(rel, "."+harness+"/") {
+					add(rel)
+				}
+			}
+		}
+		add("." + harness + "/.instill-hooks.json")
+	}
+	if targets, err := resolveOverwriteTargets(root, overwriteAPMTargets(manifest.Targets)); err == nil {
+		for _, target := range targets {
+			for _, rel := range overwritePrimitiveDirectories[target] {
+				add(rel)
+			}
+		}
+	}
+	paths := make([]string, 0, len(set))
+	for rel := range set {
+		paths = append(paths, rel)
+	}
+	sort.Strings(paths)
+	return paths
 }
 
 func runSkillPickerProgram(available []string, selected []string, stdin *os.File, output io.Writer) ([]string, bool, error) {
@@ -266,10 +333,9 @@ func runSkillPickerProgram(available []string, selected []string, stdin *os.File
 	return model.selectedSkills(), true, nil
 }
 
-func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, root string, stdin *os.File, output io.Writer) ([]pickTypeState, bool, error) {
+func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, root string, wipePaths []string, stdin *os.File, output io.Writer) ([]pickTypeState, bool, error) {
 	program := tea.NewProgram(
-		newPickPickerModel(states, initialType, overwrite, root),
-		tea.WithInput(stdin),
+		newPickPickerModel(states, initialType, overwrite, root).withWipePaths(wipePaths),
 		tea.WithOutput(output),
 	)
 	finalModel, err := program.Run()
@@ -587,21 +653,44 @@ func currentProjectSkills(project Project, libraryPath string) ([]string, error)
 
 func newPickPickerModel(states []pickTypeState, initialType LibraryType, overwrite bool, root string) pickPickerModel {
 	normalized := normalizePickTypeStates(states)
+	initial := clonePickTypeStates(normalized)
 	if overwrite {
 		for i := range normalized {
-			normalized[i].selected = slices.Clone(normalized[i].available)
+			missing := make(map[string]struct{}, len(normalized[i].missing))
+			for _, name := range normalized[i].missing {
+				missing[name] = struct{}{}
+			}
+			var kept []string
+			for _, name := range normalized[i].selected {
+				if _, orphaned := missing[name]; !orphaned {
+					kept = append(kept, name)
+				}
+			}
+			normalized[i].selected = kept
 		}
 	}
 	cursor := pickTypeIndex(normalized, initialType)
 	model := pickPickerModel{
 		root:       root,
 		types:      normalized,
-		initial:    clonePickTypeStates(normalized),
+		initial:    initial,
 		typeCursor: cursor,
 		overwrite:  overwrite,
 	}
+	if overwrite && root != "" {
+		model.wipePaths = overwriteWipePaths(root, APMManifest{})
+	}
 	model.items = model.itemModel()
 	return model
+}
+
+// withWipePaths replaces the computed default wipe set with a manifest-aware
+// one; a nil set keeps the default.
+func (m pickPickerModel) withWipePaths(wipePaths []string) pickPickerModel {
+	if wipePaths != nil {
+		m.wipePaths = wipePaths
+	}
+	return m
 }
 
 func clonePickTypeStates(states []pickTypeState) []pickTypeState {
@@ -666,12 +755,24 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ctrlCOnce = true
 			return m, nil
 		case tea.KeyEnter:
+			if m.overwrite {
+				if m.confirmBuffer == "overwrite" {
+					m.confirmed = true
+					return m, tea.Quit
+				}
+				return m, nil
+			}
 			m.confirmed = true
 			return m, tea.Quit
 		case tea.KeyEsc:
 			m.review = false
+			m.confirmBuffer = ""
 			return m, nil
 		case tea.KeyRunes:
+			if m.overwrite {
+				m.confirmBuffer += key.String()
+				return m, nil
+			}
 			switch key.String() {
 			case "y", "Y":
 				m.confirmed = true
@@ -704,6 +805,7 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !m.items.searchMode && key.String() == "a" {
 				m.saveCurrentItems()
 				m.review = true
+				m.confirmBuffer = ""
 				return m, nil
 			}
 		}
@@ -759,6 +861,7 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "a", "r":
 			m.review = true
+			m.confirmBuffer = ""
 		case "j":
 			m.moveType(1)
 		case "k":
@@ -866,6 +969,15 @@ func (m pickPickerModel) View() string {
 			for _, delta := range deltas {
 				builder.WriteString("~ " + delta + "\n")
 			}
+		}
+		if m.overwrite {
+			builder.WriteString("overwrite will wipe managed project content:\n")
+			for _, path := range m.wipePaths {
+				builder.WriteString("  " + path + "\n")
+			}
+			builder.WriteString("Type overwrite and press Enter to apply, Esc returns to editing\n")
+			builder.WriteString("Confirmation: " + m.confirmBuffer + "\n")
+			return builder.String()
 		}
 		builder.WriteString("Enter/y applies, Esc returns to editing\n")
 		return builder.String()

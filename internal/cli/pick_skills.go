@@ -51,6 +51,18 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 		if overwriteMode && len(args) > 0 {
 			return instill.NewExitError(instill.ExitGeneral, "error: --overwrite requires the complete interactive picker; omit entry names")
 		}
+		if overwriteMode && noSync {
+			return instill.NewExitError(instill.ExitGeneral, "error: --overwrite requires synchronization; --no-sync is not supported with --overwrite")
+		}
+		if overwriteMode {
+			isTTY := cfg.isTTY
+			if isTTY == nil {
+				isTTY = instill.IsTerminal
+			}
+			if !isTTY(cfg.stdin) {
+				return instill.NewExitError(instill.ExitGeneral, "error: --overwrite requires an interactive terminal; stdin is not a terminal")
+			}
+		}
 
 		cwd := cfg.cwd
 		if cwd == "" {

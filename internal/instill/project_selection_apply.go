@@ -30,6 +30,32 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err := held.requireContext(ctx, opts.Project.Root); err != nil {
 		return err
 	}
+	if report, auditErr := RunAPMAudit(opts.Runner, opts.Project.Root); auditErr != nil {
+		return auditErr
+	} else {
+		for _, check := range report.Checks {
+			if check.Passed {
+				continue
+			}
+			found := strings.Contains(check.Message, "LockfileFormatError")
+			for _, detail := range check.Details {
+				if strings.Contains(detail, "LockfileFormatError") {
+					found = true
+				}
+			}
+			if !found {
+				continue
+			}
+			detail := strings.Join(check.Details, "; ")
+			if detail != "" {
+				detail = ": " + detail
+			}
+			if remediation := strings.TrimSpace(string(check.Remediation)); remediation != "" {
+				detail += " remediation: " + remediation
+			}
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: pre-flight apm audit found LockfileFormatError: %s%s; run `apm install` to regenerate the lockfile", check.Message, detail))
+		}
+	}
 
 	selection, err := buildProjectSelectionPlan(opts)
 	if err != nil {
@@ -62,6 +88,7 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	}
 	manifest.Dependencies.APM = normalizeAPMDependencies(document.rawAPMDependencies())
 	manifest.Dependencies.MCP = selection.MCP
+	piActive := piTargetActive(manifest)
 
 	reset, err := prepareProjectOverwrite(opts, manifest, selection.MCPCatalog, document)
 	if err != nil {
@@ -101,7 +128,13 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err := ensureOverwriteTargetRoots(root, reset.resolvedTargets); err != nil {
 		return err
 	}
-	if err := runOverwriteAPMCommand(opts.Runner, root, "install", "--no-frozen", "--root", root); err != nil {
+	ompOnly := ompOnlyManifest(manifest)
+	installArgs := []string{"install", "--no-frozen"}
+	if ompOnly {
+		installArgs = append(installArgs, "--only=apm")
+	}
+	installArgs = append(installArgs, "--root", root)
+	if err := runOverwriteAPMCommand(opts.Runner, root, installArgs...); err != nil {
 		if creating {
 			if rollback != nil {
 				if restoreErr := rollback.restore(ctx, held, root); restoreErr != nil {
@@ -115,7 +148,28 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err := runOverwriteAPMCommand(opts.Runner, root, "prune"); err != nil {
 		return err
 	}
-	if err := runOverwriteAPMCommand(opts.Runner, root, "compile", "--root", root); err != nil {
+	compileArgs := []string{"compile", "--clean", "--root", root}
+	if ompOnly {
+		compileArgs = append(compileArgs, "--target", "pi")
+	}
+	if err := runOverwriteAPMCommand(opts.Runner, root, compileArgs...); err != nil {
+		return err
+	}
+	published, err := ReadAPMManifest(opts.Project.ManifestPath)
+	if err != nil {
+		return err
+	}
+	if err := ReconcileOMPMCP(root, published, opts.Stdout); err != nil {
+		return err
+	}
+	if err := VerifyOMPMCP(root, published); err != nil {
+		return err
+	}
+	diagManifest := published
+	if piActive {
+		diagManifest.Targets = append(append([]string{}, published.Targets...), "pi")
+	}
+	if err := PiMCPDiagnostics(root, diagManifest, opts.Stdout); err != nil {
 		return err
 	}
 	if err := reconcileExtensions(extensionReconcileOptions{Root: root, Stdout: opts.Stdout, Stdin: opts.Stdin}); err != nil {
@@ -125,9 +179,7 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err != nil {
 		return err
 	}
-	if finalManifest, manifestErr := ReadAPMManifest(opts.Project.ManifestPath); manifestErr == nil {
-		report = OMPOnlyAuditWaiver(report, finalManifest)
-	}
+	report = OMPOnlyAuditWaiver(report, published)
 	if !report.Passed {
 		return NewExitError(ExitGeneral, fmt.Sprintf("error: apm audit failed: %d of %d checks passed", report.Summary.Passed, report.Summary.Total))
 	}

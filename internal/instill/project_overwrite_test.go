@@ -129,6 +129,9 @@ func TestApplyProjectSelectionRejectsUnsupportedSSEBeforeReset(t *testing.T) {
 					if name == "apm" && len(args) == 1 && args[0] == "--version" {
 						return []byte("apm 1.0.2\n"), nil
 					}
+					if name == "apm" && len(args) > 0 && args[0] == "audit" {
+						return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
+					}
 					t.Errorf("APM called after version check: %s %v", name, args)
 					return nil, nil
 				},
@@ -343,6 +346,9 @@ dependencies:
 				}
 				if name == "apm" && len(args) == 1 && args[0] == "--version" {
 					return []byte("apm 1.0.2\n"), nil
+				}
+				if name == "apm" && len(args) > 0 && args[0] == "audit" {
+					return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
 				}
 				if allowInstall && name == "apm" && len(args) > 0 && args[0] == "install" {
 					return []byte(reachedInstall), os.ErrPermission
@@ -598,6 +604,69 @@ func TestPrepareConfigResetsUsesPiExclusiveModeSemantics(t *testing.T) {
 	}
 }
 
+// TestApplyProjectSelectionRemovesSymlinkedManagedExtension covers the
+// default install form: ledger-tracked extensions are symlinks, and the
+// reset must remove them instead of refusing the symlink as a writable MCP
+// configuration.
+func TestApplyProjectSelectionRemovesSymlinkedManagedExtension(t *testing.T) {
+	t.Parallel()
+
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeMCP, Name: "chosen-server", Transport: "stdio", Command: "/usr/bin/true", Args: []string{"chosen"}},
+	})
+	project := overwriteTestProject(t, []byte(`name: pi-overwrite-symlink
+version: 0.1.0
+targets: [pi]
+dependencies:
+  apm: []
+  mcp:
+    - name: old-server
+      transport: stdio
+      command: /old
+`))
+	piMCP := filepath.Join(project.Root, ".pi", "mcp.json")
+	writeOverwriteJSON(t, piMCP, map[string]any{"mcpServers": map[string]any{"stale-server": map[string]any{"command": "/stale"}}})
+	manualExt := filepath.Join(project.Root, ".pi", "extensions", "manual.ts")
+	writeOverwriteFile(t, manualExt, []byte("// hand-authored extension"), 0644)
+	target := filepath.Join(project.Root, ".agents", "skills", "x", "managed.ts")
+	writeOverwriteFile(t, target, []byte("// managed extension"), 0644)
+	managedExt := filepath.Join(project.Root, ".pi", "extensions", "managed.ts")
+	if err := os.Symlink(target, managedExt); err != nil {
+		t.Fatal(err)
+	}
+	writeOverwriteJSON(t, filepath.Join(project.Root, ".pi", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{{"path": ".pi/extensions/managed.ts", "target": ".agents/skills/x/managed.ts"}},
+	})
+	manualBefore, err := os.ReadFile(manualExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner := ahq12NewRunner(t, project.Root, library)
+	var output strings.Builder
+	err = ApplyProjectSelection(ProjectSelectionOptions{
+		Project:     project,
+		LibraryPath: library,
+		Selection:   ProjectSelection{MCPs: []string{"chosen-server"}},
+		Runner:      runner.Run,
+		Stdout:      &output,
+	})
+	if err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v, want symlinked managed extension reset to succeed", err)
+	}
+	data, readErr := os.ReadFile(piMCP)
+	if readErr == nil && strings.Contains(string(data), "stale-server") {
+		t.Fatalf(".pi/mcp.json = %q, want stale-server reset", data)
+	}
+	manualAfter, err := os.ReadFile(manualExt)
+	if err != nil || string(manualAfter) != string(manualBefore) {
+		t.Fatalf("unmanaged extension changed: got %q (%v), want %q", manualAfter, err, manualBefore)
+	}
+	if _, err := os.Lstat(managedExt); !os.IsNotExist(err) {
+		t.Fatalf("managed extension symlink %s still present (stat err = %v), want ledger-tracked symlink wiped", managedExt, err)
+	}
+}
+
 func TestApplyProjectSelectionRootGitPluginSSEPreflight(t *testing.T) {
 	// A root-level git plugin has catalog Path "." and therefore dependency
 	// Path "" (remotePackageGitPath maps "." to ""). The SSE preflight must
@@ -655,6 +724,9 @@ dependencies:
 				}
 				if name == "apm" && len(args) == 1 && args[0] == "--version" {
 					return []byte("apm 1.0.2\n"), nil
+				}
+				if name == "apm" && len(args) > 0 && args[0] == "audit" {
+					return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
 				}
 				if !tt.wantSSE && name == "apm" && len(args) > 0 && args[0] == "install" {
 					return []byte(reachedInstall), os.ErrPermission

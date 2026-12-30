@@ -13,6 +13,37 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
+func TestOverwriteWipePathsIncludesConcreteResetSet(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{
+			{"path": ".pi/extensions/managed.ts", "target": ".agents/skills/x/managed.ts"},
+			{"path": "../escape.ts", "target": "x"},
+		},
+	})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{
+			{"path": ".omp/hooks/hook.ts", "target": ".agents/skills/x/hook.ts"},
+		},
+	})
+	got := overwriteWipePaths(root, APMManifest{Targets: []string{"pi"}})
+	for _, want := range []string{
+		".pi/mcp.json", ".omp/mcp.json", ".omp/.instill-mcp.json",
+		".pi/extensions", ".omp/extensions", ".omp/hooks",
+		".pi/extensions/managed.ts", ".omp/hooks/hook.ts",
+		".pi/.instill-hooks.json", ".omp/.instill-hooks.json",
+		".agents/skills", ".claude/skills", ".codex/skills",
+	} {
+		if !slices.Contains(got, want) {
+			t.Fatalf("wipe paths missing %q: %v", want, got)
+		}
+	}
+	if slices.Contains(got, "../escape.ts") {
+		t.Fatalf("wipe paths include escaping ledger entry: %v", got)
+	}
+}
+
 func TestSkillPickerPrechecksTogglesFiltersAndConfirms(t *testing.T) {
 	t.Parallel()
 
@@ -238,8 +269,8 @@ func TestPickPickerOverwriteStartsWithVisibleSelectionAndWarns(t *testing.T) {
 	t.Parallel()
 
 	states := []pickTypeState{
-		{typ: LibraryTypeSkill, available: []string{"skill-a", "skill-b"}, selected: []string{"hidden-old"}},
-		{typ: LibraryTypePlugin, available: []string{"plugin-a"}},
+		{typ: LibraryTypeSkill, available: []string{"skill-a", "skill-b"}, selected: []string{"skill-a"}},
+		{typ: LibraryTypePlugin, available: []string{"plugin-a"}, selected: []string{"plugin-a"}},
 		{typ: LibraryTypeMCP, available: []string{"server-a"}},
 		{typ: LibraryTypeInstruction, available: []string{"instruction-a"}},
 		{typ: LibraryTypePrompt, available: []string{"prompt-a"}},
@@ -247,8 +278,10 @@ func TestPickPickerOverwriteStartsWithVisibleSelectionAndWarns(t *testing.T) {
 	model := newPickPickerModel(states, LibraryTypeSkill, true, "")
 
 	for _, state := range model.types {
-		if !slices.Equal(state.selected, state.available) {
-			t.Errorf("%s selected = %#v, want every visible entry %#v", state.typ, state.selected, state.available)
+		for _, want := range states {
+			if state.typ == want.typ && !slices.Equal(state.selected, want.selected) {
+				t.Errorf("%s selected = %#v, want current selections %#v", state.typ, state.selected, want.selected)
+			}
 		}
 	}
 	if view := model.View(); !strings.Contains(view, "WARNING: overwrite") ||
@@ -262,8 +295,8 @@ func TestPickPickerOverwriteRetainsSelectionsAcrossTypesAndAppliesAll(t *testing
 	t.Parallel()
 
 	model := newPickPickerModel([]pickTypeState{
-		{typ: LibraryTypeSkill, available: []string{"skill-a", "skill-b"}},
-		{typ: LibraryTypePlugin, available: []string{"plugin-a"}},
+		{typ: LibraryTypeSkill, available: []string{"skill-a", "skill-b"}, selected: []string{"skill-a", "skill-b"}},
+		{typ: LibraryTypePlugin, available: []string{"plugin-a"}, selected: []string{"plugin-a"}},
 		{typ: LibraryTypeMCP, available: []string{"server-a"}},
 		{typ: LibraryTypeInstruction, available: []string{"instruction-a"}},
 		{typ: LibraryTypePrompt, available: []string{"prompt-a"}},
@@ -306,6 +339,13 @@ func TestPickPickerOverwriteRetainsSelectionsAcrossTypesAndAppliesAll(t *testing
 		t.Fatalf("after a review = %v confirmed = %v, want review screen", model.review, model.confirmed)
 	}
 	update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.confirmed || model.cancelled {
+		t.Fatalf("Enter without typed confirmation confirmed = %v cancelled = %v, want review", model.confirmed, model.cancelled)
+	}
+	for _, r := range "overwrite" {
+		update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	update(tea.KeyMsg{Type: tea.KeyEnter})
 	if !model.confirmed || model.cancelled {
 		t.Fatalf("confirmed = %v cancelled = %v, want apply only", model.confirmed, model.cancelled)
 	}
@@ -321,8 +361,8 @@ func TestPickPickerOverwriteCancelDoesNotConfirmEditedSelection(t *testing.T) {
 	t.Parallel()
 
 	model := newPickPickerModel([]pickTypeState{
-		{typ: LibraryTypeSkill, available: []string{"skill-a"}},
-		{typ: LibraryTypePlugin, available: []string{"plugin-a"}},
+		{typ: LibraryTypeSkill, available: []string{"skill-a"}, selected: []string{"skill-a"}},
+		{typ: LibraryTypePlugin, available: []string{"plugin-a"}, selected: []string{"plugin-a"}},
 	}, LibraryTypeSkill, true, "")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(pickPickerModel)
@@ -369,6 +409,14 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 		t.Fatalf("after second Escape active=%v cancelled=%v confirmed=%v, want menu then cancel on clean exit", model.active, model.cancelled, model.confirmed)
 	}
 
+	confirm := func() {
+		t.Helper()
+		for _, r := range "overwrite" {
+			update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+		update(tea.KeyMsg{Type: tea.KeyEnter})
+	}
+
 	model = newPickPickerModel(states, LibraryTypeSkill, true, "")
 	update = func(key tea.KeyMsg) {
 		t.Helper()
@@ -381,11 +429,20 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 		t.Fatalf("checklist a review=%v confirmed=%v cancelled=%v, want review screen", model.review, model.confirmed, model.cancelled)
 	}
 	update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.confirmed || model.cancelled {
+		t.Fatalf("checklist a+Enter confirmed=%v cancelled=%v, want review until typed confirmation", model.confirmed, model.cancelled)
+	}
+	confirm()
 	if !model.confirmed || model.cancelled {
-		t.Fatalf("checklist a+Enter confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
+		t.Fatalf("checklist typed confirmation confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
 	}
 
 	model = newPickPickerModel(states, LibraryTypeSkill, true, "")
+	update = func(key tea.KeyMsg) {
+		t.Helper()
+		updated, _ := model.Update(key)
+		model = updated.(pickPickerModel)
+	}
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
 	model = updated.(pickPickerModel)
 	if !model.review || model.confirmed || model.cancelled {
@@ -393,8 +450,12 @@ func TestPickPickerOverwriteSearchEscapeAndApplyShortcuts(t *testing.T) {
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(pickPickerModel)
+	if model.confirmed || model.cancelled {
+		t.Fatalf("type-menu a+Enter confirmed=%v cancelled=%v, want review until typed confirmation", model.confirmed, model.cancelled)
+	}
+	confirm()
 	if !model.confirmed || model.cancelled {
-		t.Fatalf("type-menu a+Enter confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
+		t.Fatalf("type-menu typed confirmation confirmed=%v cancelled=%v, want apply", model.confirmed, model.cancelled)
 	}
 }
 

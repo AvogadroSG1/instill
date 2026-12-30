@@ -20,6 +20,10 @@ type overwriteFile struct {
 	before, after []byte
 	mode          os.FileMode
 	remove        bool
+	// symlink marks a remove-only entry whose before bytes are the
+	// Readlink target, verified and removed without the writable-MCP
+	// symlink refusal (managed extensions are installed as symlinks).
+	symlink bool
 }
 
 type overwriteDirectory struct {
@@ -703,6 +707,75 @@ func (p *projectOverwritePlan) prepareConfigResets() error {
 			p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
 		}
 	}
+	if err := p.preparePiOMPResets(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (p *projectOverwritePlan) preparePiOMPResets() error {
+	for _, rel := range []string{".pi/mcp.json", ".omp/mcp.json", ".omp/.instill-mcp.json"} {
+		path := filepath.Join(p.root, rel)
+		data, mode, err := readMCPFile(path, true)
+		if err != nil {
+			return err
+		}
+		if data != nil {
+			p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
+		}
+	}
+	for _, harness := range []string{"pi", "omp"} {
+		ledger, err := loadLedger(ledgerPath(p.root, harness))
+		if err != nil {
+			return err
+		}
+		for _, entry := range ledger.Entries {
+			if entry.Path == "" {
+				continue
+			}
+			rel := filepath.Clean(entry.Path)
+			if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return NewExitError(ExitGeneral, "error: extension ledger entry outside project: "+entry.Path)
+			}
+			if !strings.HasPrefix(rel, "."+harness+string(filepath.Separator)) {
+				continue
+			}
+			path := filepath.Join(p.root, rel)
+			info, err := os.Lstat(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return filesystemError("error: cannot inspect extension ledger entry: "+path, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(path)
+				if err != nil {
+					return filesystemError("error: cannot inspect extension ledger entry: "+path, err)
+				}
+				p.files = append(p.files, overwriteFile{path: path, before: []byte(target), mode: info.Mode().Perm(), remove: true, symlink: true})
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			data, mode, err := readMCPFile(path, true)
+			if err != nil {
+				return err
+			}
+			if data != nil {
+				p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
+			}
+		}
+		path := indexPath(p.root, harness)
+		data, mode, err := readMCPFile(path, true)
+		if err != nil {
+			return err
+		}
+		if data != nil {
+			p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
+		}
+	}
 	return nil
 }
 
@@ -814,6 +887,12 @@ func (p *projectOverwritePlan) apply(ctx context.Context, held *heldLocks) error
 	}
 	// Detect concurrent edits before the first destructive namespace mutation.
 	for _, file := range p.files {
+		if file.symlink {
+			if err := verifyOverwriteSymlink(file); err != nil {
+				return err
+			}
+			continue
+		}
 		current, _, err := readMCPFile(file.path, true)
 		if err != nil {
 			return err
@@ -839,6 +918,15 @@ func (p *projectOverwritePlan) apply(ctx context.Context, held *heldLocks) error
 		}
 	}
 	for _, file := range p.files {
+		if file.symlink {
+			if err := verifyOverwriteSymlink(file); err != nil {
+				return err
+			}
+			if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
+				return filesystemError("error: cannot remove project configuration: "+file.path, err)
+			}
+			continue
+		}
 		current, _, err := readMCPFile(file.path, true)
 		if err != nil {
 			return err
@@ -855,6 +943,29 @@ func (p *projectOverwritePlan) apply(ctx context.Context, held *heldLocks) error
 		if err := writeMCPFile(file.path, file.before, file.after, file.mode); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// verifyOverwriteSymlink confirms a remove-only entry is still the symlink
+// captured at preparation time, without following it.
+func verifyOverwriteSymlink(file overwriteFile) error {
+	info, err := os.Lstat(file.path)
+	if os.IsNotExist(err) {
+		return filesystemError("error: project configuration changed during overwrite: " + file.path)
+	}
+	if err != nil {
+		return filesystemError("error: cannot inspect overwrite symlink: "+file.path, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return filesystemError("error: project configuration changed during overwrite: " + file.path)
+	}
+	target, err := os.Readlink(file.path)
+	if err != nil {
+		return filesystemError("error: cannot inspect overwrite symlink: "+file.path, err)
+	}
+	if !bytes.Equal([]byte(target), file.before) {
+		return filesystemError("error: project configuration changed during overwrite: " + file.path)
 	}
 	return nil
 }
