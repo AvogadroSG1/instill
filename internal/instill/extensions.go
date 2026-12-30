@@ -603,6 +603,66 @@ func desiredLedgerEntries(plan *extensionPlan, harness string) []extensionLedger
 	return entries
 }
 
+// generatedLedgerEntries returns the generated instill-sync entries
+// currently recorded in the harness ledger, preserving their exact
+// target values. Generated entries are not discovery plan entries, so
+// reconcile and frozen verification must carry them through explicitly
+// instead of treating them as stale.
+func generatedLedgerEntries(root, harness string) ([]extensionLedgerEntry, error) {
+	ledger, err := loadLedger(ledgerPath(root, harness))
+	if err != nil {
+		return nil, err
+	}
+	var entries []extensionLedgerEntry
+	for _, entry := range ledger.Entries {
+		if generated, ok := generatedExtensionHarness(entry.Path); ok && generated == harness {
+			entries = append(entries, entry)
+		}
+	}
+	return entries, nil
+}
+
+// mergeGeneratedLedgerEntries appends generated entries that are not
+// already present in entries, keeping the merged set sorted by path.
+func mergeGeneratedLedgerEntries(entries, generated []extensionLedgerEntry) []extensionLedgerEntry {
+	present := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		present[entry.Path] = true
+	}
+	merged := append([]extensionLedgerEntry(nil), entries...)
+	for _, entry := range generated {
+		if !present[entry.Path] {
+			merged = append(merged, entry)
+		}
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Path < merged[j].Path })
+	return merged
+}
+
+// verifyGeneratedExtension checks that the generated instill-sync file
+// for a harness exists as a regular file with exactly the deterministic
+// bytes AddHooks writes. It fails closed on missing, symlinked, or
+// drifted content.
+func verifyGeneratedExtension(root, harness string) error {
+	relPath := generatedExtensionRelPath(harness)
+	destAbs := filepath.Join(root, filepath.FromSlash(relPath))
+	info, err := os.Lstat(destAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return NewExitError(ExitGeneral, "error: frozen verification failed: missing generated extension "+relPath)
+		}
+		return filesystemError("error: cannot inspect "+relPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected generated extension type for "+relPath)
+	}
+	got, err := os.ReadFile(destAbs) //nolint:gosec // Generated destination inside the project.
+	if err != nil || !bytes.Equal(got, generatedExtensionContent(harness)) {
+		return NewExitError(ExitGeneral, "error: frozen verification failed: generated extension drift for "+relPath)
+	}
+	return nil
+}
+
 // reconcileExtensions wires discovered extensions and hooks, prunes stale
 // managed paths, and rewrites ledgers and hook indexes.
 func reconcileExtensions(opts extensionReconcileOptions) error {
@@ -707,10 +767,15 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 			desiredByHarness[harness]["."+harness+"/.instill-hooks.json"] = true
 		}
 	}
-	// Prune stale managed paths.
+	// Prune stale managed paths. Generated instill-sync entries are
+	// preserved: they are not discovery plan entries, so they are
+	// carried through the ledger rewrite below instead of pruned.
 	for _, harness := range []string{"pi", "omp"} {
 		for path := range oldLedgers[harness] {
 			if desiredByHarness[harness][path] {
+				continue
+			}
+			if _, generated := generatedExtensionHarness(path); generated {
 				continue
 			}
 			abs := filepath.Join(root, filepath.FromSlash(path))
@@ -721,7 +786,6 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 			}
 		}
 	}
-	// Write hook indexes.
 	if plan.hookIndexOK {
 		for _, harness := range []string{"pi", "omp"} {
 			if err := writeIfChanged(indexPath(root, harness), plan.hookIndex); err != nil {
@@ -729,9 +793,15 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 			}
 		}
 	}
-	// Rewrite ledgers.
+	// Rewrite ledgers, preserving any generated instill-sync entries
+	// recorded by AddHooks alongside the discovered plan entries.
 	for _, harness := range []string{"pi", "omp"} {
 		entries := desiredLedgerEntries(plan, harness)
+		generated, err := generatedLedgerEntries(root, harness)
+		if err != nil {
+			return err
+		}
+		entries = mergeGeneratedLedgerEntries(entries, generated)
 		path := ledgerPath(root, harness)
 		if len(entries) == 0 {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) { //nolint:gosec // Ledger inside the project.
@@ -762,6 +832,11 @@ func verifyExtensionsFrozen(root string, stdout io.Writer) error {
 	}
 	for _, harness := range []string{"pi", "omp"} {
 		entries := desiredLedgerEntries(plan, harness)
+		generated, err := generatedLedgerEntries(root, harness)
+		if err != nil {
+			return err
+		}
+		entries = mergeGeneratedLedgerEntries(entries, generated)
 		path := ledgerPath(root, harness)
 		if len(entries) == 0 {
 			if _, err := os.Lstat(path); err == nil {
@@ -774,6 +849,14 @@ func verifyExtensionsFrozen(root string, stdout io.Writer) error {
 		data, err := os.ReadFile(path) //nolint:gosec // Ledger inside the project.
 		if err != nil || !bytes.Equal(data, marshalLedger(entries)) {
 			return NewExitError(ExitGeneral, "error: frozen verification failed: ledger drift in "+filepath.ToSlash(filepath.Join("."+harness, ".instill-extensions.json")))
+		}
+		// Generated entries are not plan entries, so their files need
+		// an explicit byte check: a missing or drifted generated
+		// extension fails closed even though the ledger matches.
+		if len(generated) > 0 {
+			if err := verifyGeneratedExtension(root, harness); err != nil {
+				return err
+			}
 		}
 	}
 	for _, entry := range plan.entries {

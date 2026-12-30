@@ -213,20 +213,22 @@ YAML
   [[ "$manifest" == *"io.example/opaque"* ]]
 }
 
-@test "add-hooks registers instill sync and replaces legacy managed hook" {
+@test "add-hooks writes pi instill-sync extension and leaves claude settings untouched" {
   make_project
   mkdir -p .claude
-  printf 'dependencies: {}\n' > apm.yml
+  printf 'targets:\n  - pi\ndependencies: {}\n' > apm.yml
   printf '{"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"instill check-skills"}]}]}}\n' > .claude/settings.json
 
   run bash -c 'if script -q /dev/null true >/dev/null 2>&1; then script -q /dev/null "$1" add-hooks; else script -q -e -c "$1 add-hooks" /dev/null; fi' _ "$INSTILL_BIN"
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"added SessionStart hook: instill sync"* ]]
-  [[ "$(cat .claude/settings.json)" == *"instill sync"* ]]
-  [[ "$(cat .claude/settings.json)" != *"instill check-skills"* ]]
+  [[ "$output" == *"added instill-sync extension: .pi/extensions/instill-sync.ts"* ]]
+  [[ "$(cat .pi/extensions/instill-sync.ts)" == *"session_start"* ]]
+  [[ "$(cat .pi/extensions/instill-sync.ts)" == *"instill sync"* ]]
+  [[ "$(cat .pi/.instill-extensions.json)" == *".pi/extensions/instill-sync.ts"* ]]
+  [[ "$(cat .claude/settings.json)" == *"instill check-skills"* ]]
+  [ ! -e .omp/extensions/instill-sync.ts ]
 }
-
 @test "full init pick sync flow creates all expected artifacts" {
   make_skill docker
   make_skill golang-testing

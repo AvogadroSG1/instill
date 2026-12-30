@@ -177,22 +177,3 @@ func malformedCodex(path, field string, err error) error {
 func piExclusiveMode() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("PI_MCP_CONFIG_MODE")), "exclusive")
 }
-
-func ensureSettingsLocalDir(path string) error {
-	//nolint:gosec // Project metadata directory must be user-accessible in the repository.
-	if err := os.MkdirAll(path, 0o755); err != nil {
-		return NewExitError(ExitFilesystem, "error: cannot create .claude directory: "+err.Error())
-	}
-
-	info, err := os.Lstat(path)
-	if err != nil {
-		return NewExitError(ExitFilesystem, "error: cannot inspect .claude directory: "+err.Error())
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return NewExitError(ExitFilesystem, "error: refusing to write through symlinked .claude directory")
-	}
-	if !info.IsDir() {
-		return NewExitError(ExitFilesystem, "error: .claude path is not a directory")
-	}
-	return nil
-}
