@@ -92,6 +92,9 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err := runOverwriteAPMCommand(opts.Runner, root, "compile", "--root", root); err != nil {
 		return err
 	}
+	if err := reconcileExtensions(extensionReconcileOptions{Root: root, Stdout: opts.Stdout, Stdin: opts.Stdin}); err != nil {
+		return err
+	}
 	report, err := RunAPMAudit(opts.Runner, root)
 	if err != nil {
 		return err

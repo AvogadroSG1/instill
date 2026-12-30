@@ -37,6 +37,12 @@ The operation that runs APM install and compile for the existing manifest select
 **OpenCode plugin copy**:
 A file Sync writes to `.opencode/plugins/instill-<package>-<file>` from a selected APM package's `opencode/plugins/` directory when `opencode` is a target. The `instill-` prefix is the ownership marker (ADR 0001): Sync reconciles only prefixed files and never touches others.
 
+**Extension ledger**:
+A committed `.pi/.instill-extensions.json` or `.omp/.instill-extensions.json` file recording every managed extension, OMP hook, and declarative hook index path Sync or Pick wired into `.pi/extensions/`, `.omp/extensions/`, or `.omp/hooks/{pre,post}/`. The ledger is the ownership marker (ADR 0010): reconciliation prunes only ledger-listed paths, deletes empty ledgers, and never touches unmanaged hand-authored files.
+
+**Hook index**:
+A deterministic `.pi/.instill-hooks.json` or `.omp/.instill-hooks.json` file projecting declarative JSON hooks (`hooks/hooks.json`, `.apm/hooks/*.json`) from selected packages that ship no native TS/JS extension into the six `pi-omp-hooks-bridge` bridge events. It carries only `type: "command"` hooks, sorted by package, event, and command, and is tracked in the Extension ledger.
+
 **Remote MCP shape**:
 The per-harness JSON/TOML representation APM emits for remote (`http` or `sse`) MCP Servers, pinned to APM 0.39.0's `_remote_shapes.py` table (including retired legacy keys) as documented in ADR 0009.
 

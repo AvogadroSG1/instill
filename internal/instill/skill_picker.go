@@ -153,6 +153,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 		Type:        typ,
 		Runner:      opts.Runner,
 		Stdout:      opts.Stdout,
+		Stdin:       opts.Stdin,
 	})
 }
 
@@ -200,6 +201,7 @@ func RunPickSkillsTUI(opts PickSkillsTUIOptions) error {
 		Skills:      selected,
 		Runner:      opts.Runner,
 		Stdout:      opts.Stdout,
+		Stdin:       opts.Stdin,
 	})
 }
 

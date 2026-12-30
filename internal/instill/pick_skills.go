@@ -19,6 +19,7 @@ type PickOptions struct {
 	DependencyTargets []string
 	Runner            CommandRunner
 	Stdout            io.Writer
+	Stdin             *os.File
 	manifestMetrics   *manifestIOMetrics
 }
 
@@ -38,6 +39,7 @@ type SkillSelectionOptions struct {
 	Skills      []string
 	Runner      CommandRunner
 	Stdout      io.Writer
+	Stdin       *os.File
 }
 
 // Pick applies additive and removal changes for a single library type.
@@ -154,9 +156,15 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 			if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 				return err
 			}
+			if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}, rollback); err != nil {
+				return err
+			}
 		}
 		if len(normalizeSkills(opts.Remove)) > 0 {
-			return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
+			if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
+				return err
+			}
+			return reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin})
 		}
 		return nil
 	}
@@ -230,9 +238,15 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions, mcpCatal
 		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 			return err
 		}
+		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}, rollback); err != nil {
+			return err
+		}
 	}
 	if removed {
-		return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
+		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
+			return err
+		}
+		return reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin})
 	}
 	return nil
 }
@@ -348,9 +362,15 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 			return err
 		}
+		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}, rollback); err != nil {
+			return err
+		}
 	}
 	if hasRemovedDependencies(previous, dependencies) {
-		return runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root)
+		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
+			return err
+		}
+		return reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin})
 	}
 	return nil
 }

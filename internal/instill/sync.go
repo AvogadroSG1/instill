@@ -18,6 +18,7 @@ type SyncOptions struct {
 	LibraryPath string
 	Runner      CommandRunner
 	Stdout      io.Writer
+	Stdin       *os.File
 	Frozen      bool
 }
 
@@ -75,6 +76,13 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 			return err
 		}
 	} else if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
+		return err
+	}
+	if opts.Frozen {
+		if err := verifyExtensionsFrozen(opts.Project.Root, opts.Stdout); err != nil {
+			return err
+		}
+	} else if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}); err != nil {
 		return err
 	}
 	if opts.Stdout != nil {

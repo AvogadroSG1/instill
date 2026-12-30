@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"os"
+
 	"github.com/AvogadroSG1/instill/internal/instill"
 	"github.com/spf13/cobra"
 )
@@ -35,6 +37,7 @@ func newSyncCommand(cfg commandConfig) *cobra.Command {
 				LibraryPath: libraryPath,
 				Runner:      cfg.runner,
 				Stdout:      cfg.stdout,
+				Stdin:       os.Stdin,
 				Frozen:      frozen,
 			})
 		},

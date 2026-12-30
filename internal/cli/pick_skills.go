@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"os"
+
 	"github.com/AvogadroSG1/instill/internal/instill"
 	"github.com/spf13/cobra"
 )
@@ -95,6 +97,7 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 			DependencyTargets: dependencyTargets,
 			Runner:            cfg.runner,
 			Stdout:            cfg.stdout,
+			Stdin:             os.Stdin,
 		})
 	}
 
