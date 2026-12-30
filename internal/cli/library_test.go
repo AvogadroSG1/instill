@@ -288,6 +288,8 @@ func cliRemotePluginRunner(t *testing.T, repo, sha string, files map[string]stri
 		switch {
 		case command == "git ls-remote --symref "+url+" HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + sha + "\tHEAD\n"), nil
+		case command == "git ls-remote "+url:
+			return []byte(sha + "\trefs/heads/main\n"), nil
 		case strings.HasPrefix(command, "git init "):
 			return nil, nil
 		case strings.Contains(command, " remote add origin "+url):
@@ -347,8 +349,8 @@ func TestLibraryAddCodexPluginMarketplace(t *testing.T) {
 	entry := entries[0]
 	if entry.Name != "stack/stack" ||
 		entry.Category != "stack" ||
-		entry.Path != "marketplaces/stack/plugins/stack/.codex-plugin/plugin.json" ||
-		entry.Source != "marketplace" ||
+		entry.Path != "plugins/stack" ||
+		entry.Source != "git" ||
 		entry.Repository != "https://github.com/owner/repo.git" ||
 		entry.Ref != cliRemoteSHA ||
 		entry.Description != "Stack plugin" ||

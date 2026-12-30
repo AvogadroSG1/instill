@@ -19,7 +19,6 @@ import (
 // internals freely as long as the observable contract holds.
 
 const ahq6SHA = "0123456789abcdef0123456789abcdef01234567"
-const ahq6OtherSHA = "fedcba9876543210fedcba9876543210fedcba98"
 
 // ahq6GitRunner fakes git for a repository served at url. ls-remote answers
 // with headSHA on refs/heads/main; ls-tree answers for the given files; show

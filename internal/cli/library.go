@@ -45,6 +45,7 @@ func newLibraryScanCommand(cfg commandConfig) *cobra.Command {
 func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 	var entry instill.CatalogEntry
 	var repository string
+	var ref string
 	var localPath string
 	var defaultEnabled bool
 	command := &cobra.Command{
@@ -83,9 +84,9 @@ func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 					return instill.NewExitError(instill.ExitGeneral, "error: --name is not used with --repository")
 				}
 				if entry.Type == instill.LibraryTypePlugin {
-					return instill.AddRemotePlugin(cmd.Context(), libraryPath, repository, cfg.runner)
+					return instill.AddRemotePluginWithOptions(cmd.Context(), libraryPath, repository, cfg.runner, instill.RemotePluginOptions{Path: entry.Path, Ref: ref})
 				}
-				return instill.AddRemoteSkill(cmd.Context(), libraryPath, repository, cfg.runner)
+				return instill.AddRemoteSkillWithOptions(cmd.Context(), libraryPath, repository, cfg.runner, instill.RemoteSkillOptions{Path: entry.Path, Ref: ref})
 			}
 			if localPath != "" {
 				return instill.AddLocalCatalogEntry(cmd.Context(), libraryPath, entry, localPath)
@@ -107,7 +108,8 @@ func newLibraryAddCommand(cfg commandConfig) *cobra.Command {
 	command.Flags().BoolVar(&defaultEnabled, "default-enabled", false, "initial MCP enabled state; existing server choices are preserved")
 	command.Flags().StringVar(&entry.ApplyTo, "apply-to", "", "instruction apply_to glob")
 	command.Flags().StringVar(&entry.Description, "description", "", "entry description")
-	command.Flags().StringVar(&repository, "repository", "", "GitHub owner/repo for a remote skill or plugin")
+	command.Flags().StringVar(&repository, "repository", "", "Git owner/repo or Git URL for a remote skill or plugin")
+	command.Flags().StringVar(&ref, "ref", "", "branch, tag, or 40-character commit SHA to pin (default: repository HEAD)")
 	command.Flags().StringVar(&localPath, "local-path", "", "external local directory path for a skill or plugin")
 	_ = command.MarkFlagRequired("type")
 	command.AddCommand(newLibraryAddPluginMarketplaceCommand(cfg))

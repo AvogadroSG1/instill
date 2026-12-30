@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,12 +20,21 @@ func remotePluginRunner(t *testing.T, repo, sha string, files map[string]string)
 		switch {
 		case command == "git ls-remote --symref "+url+" HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + sha + "\tHEAD\n"), nil
+		case command == "git ls-remote "+url:
+			return []byte(sha + "\trefs/heads/main\n"), nil
 		case strings.HasPrefix(command, "git init "):
 			return nil, nil
 		case strings.Contains(command, " remote add origin "+url):
 			return nil, nil
 		case strings.Contains(command, " fetch --depth 1 origin "+sha):
 			return nil, nil
+		case strings.Contains(command, " ls-tree -r --name-only "+sha):
+			var names []string
+			for name := range files {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			return []byte(strings.Join(names, "\n") + "\n"), nil
 		case strings.Contains(command, " ls-tree "+sha+" -- "):
 			rel := args[len(args)-1]
 			if _, ok := files[rel]; ok {
@@ -158,17 +168,16 @@ func TestAddRemotePluginRejectsMalformedAndMissingManifests(t *testing.T) {
 }
 
 func TestAddRemotePluginRejectsDuplicatesAndCrossCatalogCollisions(t *testing.T) {
-	t.Run("duplicate-plugin", func(t *testing.T) {
+	t.Run("duplicate-plugin-is-noop", func(t *testing.T) {
 		root := t.TempDir()
 		runner := remotePluginRunner(t, "owner/example", remoteSkillSHA, map[string]string{
 			".claude-plugin/plugin.json": `{"description":"d"}`,
 		})
 		requireNoError(t, AddRemotePlugin(context.Background(), root, "owner/example", runner))
-		err := AddRemotePlugin(context.Background(), root, "owner/example", runner)
-		if err == nil {
-			t.Fatal("expected duplicate plugin error")
-		}
-		requireContains(t, err.Error(), "plugin already exists: example")
+		requireNoError(t, AddRemotePlugin(context.Background(), root, "owner/example", runner))
+		entries, err := LoadCatalog(root, LibraryTypePlugin)
+		requireNoError(t, err)
+		requireEqual(t, 1, len(entries))
 	})
 
 	t.Run("duplicate-repo-different-casing", func(t *testing.T) {
@@ -181,14 +190,14 @@ func TestAddRemotePluginRejectsDuplicatesAndCrossCatalogCollisions(t *testing.T)
 			Repository: "https://github.com/owner/example.git",
 			Ref:        remoteSkillSHA,
 		}}))
-		runner := remotePluginRunner(t, "owner/example", remoteSkillSHA, map[string]string{
+		runner := remotePluginRunner(t, "Owner/example", remoteSkillSHA, map[string]string{
 			".claude-plugin/plugin.json": `{"description":"d"}`,
 		})
-		err := AddRemotePlugin(context.Background(), root, "Owner/example", runner)
-		if err == nil {
-			t.Fatal("expected duplicate error")
-		}
-		requireContains(t, err.Error(), "plugin already exists: example")
+		requireNoError(t, AddRemotePlugin(context.Background(), root, "Owner/example", runner))
+		entries, err := LoadCatalog(root, LibraryTypePlugin)
+		requireNoError(t, err)
+		requireEqual(t, 1, len(entries))
+		requireEqual(t, "https://github.com/owner/example.git", entries[0].Repository)
 	})
 
 	t.Run("skill-then-plugin-collision", func(t *testing.T) {
@@ -284,31 +293,15 @@ func TestUpdateRemotePluginLifecycleAndErrors(t *testing.T) {
 		requireEqual(t, string(before), string(after))
 	})
 
-	t.Run("marketplace-and-local-errors", func(t *testing.T) {
+	t.Run("local-and-unknown-errors", func(t *testing.T) {
 		root := t.TempDir()
-		requireNoError(t, WriteCatalog(root, LibraryTypePlugin, []CatalogEntry{
-			{
-				Type:       LibraryTypePlugin,
-				Name:       "mkt/plug",
-				Category:   "mkt",
-				Path:       "marketplaces/mkt/plug",
-				Source:     pluginMarketplaceSource,
-				Repository: "https://github.com/owner/mkt.git",
-				Ref:        remoteSkillSHA,
-			},
-			{
-				Type: LibraryTypePlugin,
-				Name: "local-plug",
-				Path: "local-plug",
-			},
-		}))
-		err := UpdateRemotePlugin(context.Background(), root, "mkt/plug", nil)
-		if err == nil {
-			t.Fatal("expected marketplace guidance error")
-		}
-		requireContains(t, err.Error(), "instill library update plugin-marketplace mkt")
+		requireNoError(t, WriteCatalog(root, LibraryTypePlugin, []CatalogEntry{{
+			Type: LibraryTypePlugin,
+			Name: "local-plug",
+			Path: "local-plug",
+		}}))
 
-		err = UpdateRemotePlugin(context.Background(), root, "local-plug", nil)
+		err := UpdateRemotePlugin(context.Background(), root, "local-plug", nil)
 		if err == nil {
 			t.Fatal("expected not remotely sourced error")
 		}
@@ -339,7 +332,7 @@ func TestUpdateRemotePluginLifecycleAndErrors(t *testing.T) {
 			".claude-plugin/plugin.json": `{"description":"d"}`,
 		})
 		runner := func(name string, args ...string) ([]byte, error) {
-			if name == "git" && len(args) > 0 && args[0] == "ls-remote" {
+			if name == "git" && len(args) > 0 && args[0] == "ls-remote" && len(args) > 1 && args[1] == "--symref" {
 				close(remoteStarted)
 				<-finishRemote
 			}

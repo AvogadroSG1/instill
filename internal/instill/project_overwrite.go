@@ -77,7 +77,7 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 	}
 	for _, target := range targets {
 		if target == "antigravity" || target == "codex" {
-			if err := validateOverwriteSSETarget(root, target, manifest.Dependencies); err != nil {
+			if err := validateOverwriteSSETarget(opts.LibraryPath, root, target, manifest.Dependencies, opts.Runner); err != nil {
 				return nil, err
 			}
 			break
@@ -148,7 +148,7 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 	}
 	return plan, nil
 }
-func validateOverwriteSSETarget(root, target string, selected APMDependencies) error {
+func validateOverwriteSSETarget(libraryPath, root, target string, selected APMDependencies, runner CommandRunner) error {
 	unsupported := func(name, path string) error {
 		message := fmt.Sprintf("error: pick --overwrite target %s does not support sse transport for MCP server %q", target, name)
 		if path != "" {
@@ -164,13 +164,39 @@ func validateOverwriteSSETarget(root, target string, selected APMDependencies) e
 		rootNames[server.Name] = struct{}{}
 	}
 
-	// Selected local skills and plugins can declare MCPs in their source manifests.
+	// Selected local packages are scanned on disk. Git-pinned packages are
+	// never materialized under the Library, so they are scanned from an
+	// ephemeral checkout of the pinned {repository, path, ref} instead.
+	gitEntries := map[string]CatalogEntry{}
+	if libraryPath != "" {
+		if plugins, err := LoadCatalog(libraryPath, LibraryTypePlugin); err == nil {
+			for _, entry := range plugins {
+				if entry.Source == "git" {
+					gitEntries[entry.Repository+"\x00"+remotePackageGitPath(entry.Path)+"\x00"+entry.Ref] = entry
+				}
+			}
+		}
+	}
 	for _, dependency := range selected.APM {
-		if dependency.Local == "" {
+		var source string
+		var cleanup func()
+		if dependency.Local != "" {
+			source = filepath.FromSlash(dependency.Local)
+		} else if dependency.Git != nil {
+			entry, ok := gitEntries[dependency.Git.Repository+"\x00"+dependency.Git.Path+"\x00"+dependency.Git.Ref]
+			if !ok {
+				continue
+			}
+			var err error
+			source, cleanup, err = checkoutGitDependency(dependency.Git, entry, runner)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+		} else {
 			continue
 		}
-		source := filepath.FromSlash(dependency.Local)
-		if !filepath.IsAbs(source) {
+		if dependency.Local != "" && !filepath.IsAbs(source) {
 			source = expandPathLeadingHome(source)
 			if !filepath.IsAbs(source) {
 				source = filepath.Join(root, source)
@@ -225,6 +251,65 @@ func validateOverwriteSSETarget(root, target string, selected APMDependencies) e
 		}
 	}
 	return nil
+}
+
+// checkoutGitDependency materializes the pinned package at dependency's
+// repository-relative path into an ephemeral directory outside the Library
+// and returns the package root plus a cleanup that removes it. The catalog
+// entry's Path is repository-relative (".", "plugins/acme-tool", ...), never
+// a Library-relative plugin manifest path, so the checkout is the only
+// faithful source. The pinned ref is fetched without reachability
+// validation: the catalog already pins a full commit SHA.
+func checkoutGitDependency(dependency *GitDependency, entry CatalogEntry, runner CommandRunner) (string, func(), error) {
+	noop := func() {}
+	repository, packagePath, ref := dependency.Repository, dependency.Path, dependency.Ref
+	if strings.TrimSpace(repository) == "" {
+		repository = entry.Repository
+	}
+	if packagePath == "" {
+		packagePath = remotePackageGitPath(entry.Path)
+	}
+	if strings.TrimSpace(ref) == "" {
+		ref = entry.Ref
+	}
+	rel, err := normalizeRepositoryRelativePath(packagePath)
+	if err != nil {
+		if packagePath == "" || packagePath == "." {
+			rel = "."
+		} else {
+			return "", noop, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteGitTimeout)
+	snapshot, _, err := openGitSnapshotWithOptions(ctx, repository, ref, runner, false)
+	if err != nil {
+		cancel()
+		return "", noop, err
+	}
+	staging, err := os.MkdirTemp("", "instill-overwrite-")
+	if err != nil {
+		snapshot.close()
+		cancel()
+		return "", noop, NewExitError(ExitFilesystem, "error: cannot create overwrite staging directory: "+err.Error())
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(staging)
+		snapshot.close()
+		cancel()
+	}
+	if err := snapshot.checkoutTo(staging); err != nil {
+		cleanup()
+		return "", noop, err
+	}
+	source := staging
+	if rel != "." {
+		source = filepath.Join(staging, filepath.FromSlash(rel))
+		if info, statErr := os.Stat(source); statErr != nil || !info.IsDir() {
+			cleanup()
+			return "", noop, NewExitError(ExitGeneral, "error: pinned package path not found in remote repository: "+packagePath)
+		}
+	}
+	return source, cleanup, nil
 }
 
 func overwritePluginMCPServers(root string) (map[string]json.RawMessage, string, error) {

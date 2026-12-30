@@ -589,13 +589,14 @@ YAML
   [ "$status" -eq 0 ]
 
   catalog="$(cat "$INSTILL_LIBRARY_PATH/plugins/catalog.csv")"
-  [[ "$catalog" == *"mattpocock/mattpocock-skills,mattpocock,marketplaces/mattpocock/.claude-plugin/plugin.json,marketplace,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Matt Pocock skills"* ]]
-  [ ! -e "$INSTILL_LIBRARY_PATH/plugins/marketplaces/mattpocock/.git" ]
+  [[ "$catalog" == *"mattpocock/mattpocock-skills,mattpocock,.,git,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Matt Pocock skills,claude"* ]]
+  [ ! -e "$INSTILL_LIBRARY_PATH/plugins/marketplaces" ]
 
   printf 'name: project\nversion: 0.1.0\ndependencies: {}\n' > apm.yml
   run "$INSTILL_BIN" pick --type plugin mattpocock/mattpocock-skills
   [ "$status" -eq 0 ]
-  [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/plugins/marketplaces/mattpocock"* ]]
+  [[ "$(cat apm.yml)" == *"git: https://github.com/mattpocock/skills.git"* ]]
+  [[ "$(cat apm.yml)" == *"ref: 3333333333333333333333333333333333333333"* ]]
 
   run "$INSTILL_BIN" library add plugin-marketplace mattpocock/skills
   [ "$status" -ne 0 ]
@@ -609,5 +610,5 @@ YAML
   [ "$status" -eq 0 ]
 
   catalog="$(cat "$INSTILL_LIBRARY_PATH/plugins/catalog.csv")"
-  [[ "$catalog" == *"stack/stack,stack,marketplaces/stack/plugins/stack/.codex-plugin/plugin.json,marketplace,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Stack plugin,codex"* ]]
+  [[ "$catalog" == *"stack/stack,stack,plugins/stack,git,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Stack plugin,codex"* ]]
 }

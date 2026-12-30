@@ -529,7 +529,7 @@ func scanLibraryTypesLocked(ctx context.Context, held *heldLocks, root string, s
 			if err != nil {
 				return err
 			}
-			if exists && (entry.Source == pluginMarketplaceSource || entry.Source == localExternalSource) {
+			if exists && entry.Source == localExternalSource {
 				merged = append(merged, entry)
 				continue
 			}
@@ -779,11 +779,8 @@ func parseCatalogRow(typ LibraryType, row []string) (CatalogEntry, error) {
 		}
 		entry.Name, entry.Category, entry.Path = row[0], row[1], row[2]
 		entry.Source, entry.Repository, entry.Ref, entry.Description = row[3], row[4], row[5], row[6]
-		if entry.Source == pluginMarketplaceSource {
-			entry.MarketplaceFormat = PluginMarketplaceFormatClaude
-			if len(row) == 8 && row[7] != "" {
-				entry.MarketplaceFormat = PluginMarketplaceFormat(row[7])
-			}
+		if len(row) == 8 && row[7] != "" {
+			entry.MarketplaceFormat = PluginMarketplaceFormat(row[7])
 		}
 	case LibraryTypeMCP:
 		if len(row) != 7 && len(row) != 8 && len(row) != 9 {
@@ -865,6 +862,9 @@ func validateCatalogEntry(entry CatalogEntry) error {
 				return NewExitError(ExitGeneral, "error: malformed catalog: local skill requires an absolute or ~/ path to SKILL.md")
 			}
 		case "git":
+			if pathHasSegment(entry.Path, "marketplaces") {
+				return NewExitError(ExitGeneral, "error: malformed catalog: skill path references a retired marketplaces path")
+			}
 			if !isCanonicalRemoteSkill(entry) || !isFullGitSHA(entry.Ref) {
 				return NewExitError(ExitGeneral, "error: malformed catalog: remote skill requires git repository and full commit SHA")
 			}
@@ -886,25 +886,16 @@ func validateCatalogEntry(entry CatalogEntry) error {
 				return NewExitError(ExitGeneral, "error: malformed catalog: local plugin requires an absolute or ~/ path to plugin.json")
 			}
 		case pluginMarketplaceSource:
-			format := entry.MarketplaceFormat
-			if format == "" {
-				format = PluginMarketplaceFormatClaude
-			}
-			if format != PluginMarketplaceFormatClaude && format != PluginMarketplaceFormatCodex {
-				return NewExitError(ExitGeneral, "error: malformed catalog: invalid marketplace format: "+string(format))
-			}
-			if !validMarketplaceName(entry.Category) || !strings.HasPrefix(entry.Name, entry.Category+"/") ||
-				!validMarketplacePluginName(strings.TrimPrefix(entry.Name, entry.Category+"/")) ||
-				!canonicalGitHubRepository(entry.Repository) || !isFullGitSHA(entry.Ref) {
-				return NewExitError(ExitGeneral, "error: malformed catalog: marketplace plugin requires marketplace category, <marketplace>/<plugin> name, GitHub repository, and full commit SHA")
-			}
-			normalized, err := normalizeRepositoryRelativePath(entry.Path)
-			if err != nil || normalized != entry.Path || !strings.HasPrefix(entry.Path, pluginMarketplacesDir+"/"+entry.Category+"/") {
-				return NewExitError(ExitGeneral, "error: malformed catalog: marketplace plugin path must be a normalized path under marketplaces/<marketplace>/")
-			}
+			return NewExitError(ExitGeneral, "error: malformed catalog: retired marketplace plugin source; re-add the marketplace with 'instill library add plugin-marketplace'")
 		case "git":
+			if pathHasSegment(entry.Path, "marketplaces") {
+				return NewExitError(ExitGeneral, "error: malformed catalog: plugin path references a retired marketplaces path")
+			}
+			if entry.MarketplaceFormat != "" && entry.MarketplaceFormat != PluginMarketplaceFormatClaude && entry.MarketplaceFormat != PluginMarketplaceFormatCodex {
+				return NewExitError(ExitGeneral, "error: malformed catalog: invalid marketplace format: "+string(entry.MarketplaceFormat))
+			}
 			if !isCanonicalRemotePlugin(entry) || !isFullGitSHA(entry.Ref) {
-				return NewExitError(ExitGeneral, "error: malformed catalog: remote plugin requires git repository, root path, and full commit SHA")
+				return NewExitError(ExitGeneral, "error: malformed catalog: remote plugin requires git repository, normalized path, and full commit SHA")
 			}
 		default:
 			return NewExitError(ExitGeneral, "error: malformed catalog: invalid plugin source: "+entry.Source)
@@ -949,11 +940,7 @@ func formatCatalogRow(entry CatalogEntry) []string {
 	case LibraryTypeSkill:
 		return []string{entry.Name, entry.Category, entry.Path, entry.Source, entry.Repository, entry.Ref, entry.Description}
 	case LibraryTypePlugin:
-		format := entry.MarketplaceFormat
-		if entry.Source == pluginMarketplaceSource && format == "" {
-			format = PluginMarketplaceFormatClaude
-		}
-		return []string{entry.Name, entry.Category, entry.Path, entry.Source, entry.Repository, entry.Ref, entry.Description, string(format)}
+		return []string{entry.Name, entry.Category, entry.Path, entry.Source, entry.Repository, entry.Ref, entry.Description, string(entry.MarketplaceFormat)}
 	case LibraryTypeMCP:
 		defaultEnabled := ""
 		if entry.DefaultEnabled != nil {
@@ -1035,10 +1022,13 @@ func discoverCatalogEntries(root string, typ LibraryType) ([]CatalogEntry, error
 		if walkErr != nil {
 			return walkErr
 		}
+		if d.IsDir() && typ == LibraryTypePlugin && path == filepath.Join(baseDir, "marketplaces") {
+			// Retired marketplace mirrors are never catalog entries; a
+			// leftover mirror from a pre-mirrorless library must not be
+			// resurrected as local plugin rows.
+			return filepath.SkipDir
+		}
 		if d.IsDir() {
-			if typ == LibraryTypePlugin && path == filepath.Join(baseDir, pluginMarketplacesDir) {
-				return filepath.SkipDir
-			}
 			// Once an entry root is found, do not descend into its subtree: a
 			// marker file (SKILL.md, INSTRUCTION.md, PROMPT.md, config.json)
 			// nested below another entry's root (e.g. bundled examples or

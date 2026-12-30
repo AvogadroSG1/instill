@@ -16,7 +16,6 @@ import (
 
 const (
 	pluginMarketplaceSource           = "marketplace"
-	pluginMarketplacesDir             = "marketplaces"
 	maxMarketplaceMetadataBytes int64 = 1 << 20
 	maxMarketplacePlugins             = 256
 	maxMarketplaceNameLength          = 128
@@ -38,7 +37,8 @@ const PluginMarketplaceFormatCodex PluginMarketplaceFormat = "codex"
 type PluginMarketplaceOptions struct {
 	// LibraryPath is the root of the configured Library.
 	LibraryPath string
-	// Repository is a GitHub owner/repo identifier.
+	// Repository is a Git repository identifier (owner/repo shorthand or a
+	// full Git URL).
 	Repository string
 	// Format selects an index explicitly; empty detects the sole supported index.
 	Format PluginMarketplaceFormat
@@ -69,33 +69,31 @@ type pluginMarketplaceSourceRef struct {
 	format     PluginMarketplaceFormat
 }
 
-// marketplaceDownload is a downloaded marketplace tree staged under the
-// library. staging is an absolute path the caller must move or remove.
+// marketplaceDownload is the result of resolving a marketplace repository
+// into an ephemeral snapshot. No disk mirror is created: entries are direct
+// git pins into the marketplace repository.
 type marketplaceDownload struct {
-	name, url, sha, staging string
-	format                  PluginMarketplaceFormat
-	entries                 []CatalogEntry
-	skipped                 []string
+	name, url, sha string
+	format         PluginMarketplaceFormat
+	entries        []CatalogEntry
+	skipped        []string
 }
 
-// AddPluginMarketplace downloads the default-branch commit of one GitHub plugin
-// marketplace and catalogs its installable repository-local plugins.
+// AddPluginMarketplace resolves the default-branch commit of one plugin
+// marketplace and catalogs its installable plugins as direct git pins.
+// Nothing is copied into the library.
 func AddPluginMarketplace(ctx context.Context, options PluginMarketplaceOptions) error {
 	root := options.LibraryPath
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
 	dl, err := downloadPluginMarketplace(
 		boundedCtx,
-		root,
 		pluginMarketplaceSourceRef{repository: options.Repository, format: options.Format},
 		options.Runner,
 	)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(dl.staging) }()
-	// Deterministically classify an already-done bounded context as ExitGeneral
-	// before entering withRootLocks (ADR 0007).
 	if err := boundedContextError(boundedCtx, dl.url); err != nil {
 		return err
 	}
@@ -111,32 +109,21 @@ func AddPluginMarketplace(ctx context.Context, options PluginMarketplaceOptions)
 			return NewExitError(ExitGeneral, "error: plugin marketplace already exists: "+dl.name+"; run 'instill library update plugin-marketplace "+dl.name+"'")
 		}
 		if existing := marketplaceRowsForRepository(plugins, dl.url); len(existing) > 0 {
-			return NewExitError(ExitGeneral, "error: plugin marketplace repository already exists: "+ownerRepoFromURL(dl.url))
-		}
-		dest := filepath.Join(root, "plugins", pluginMarketplacesDir, dl.name)
-		if _, err := os.Lstat(dest); err == nil {
-			return NewExitError(ExitGeneral, "error: plugin marketplace directory already exists: "+dest)
+			return NewExitError(ExitGeneral, "error: plugin marketplace repository already exists: "+repositoryDisplayName(dl.url))
 		}
 		if err := requireNoPluginNameCollision(plugins, dl.entries); err != nil {
 			return err
 		}
-		if err := os.Rename(dl.staging, dest); err != nil {
-			return NewExitError(ExitFilesystem, "error: cannot install plugin marketplace: "+err.Error())
-		}
-		if err := writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(plugins, dl.entries...)); err != nil {
-			_ = os.RemoveAll(dest)
-			return err
-		}
-		return nil
+		return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(plugins, dl.entries...))
 	})
 	if err != nil {
 		return err
 	}
-	return writeMarketplaceReport(options.Stdout, append(dl.skipped, fmt.Sprintf("added plugin marketplace %s from %s at %s: %d plugins", dl.name, ownerRepoFromURL(dl.url), dl.sha[:12], len(dl.entries))))
+	return writeMarketplaceReport(options.Stdout, append(dl.skipped, fmt.Sprintf("added plugin marketplace %s from %s at %s: %d plugins", dl.name, repositoryDisplayName(dl.url), dl.sha[:12], len(dl.entries))))
 }
 
-// UpdatePluginMarketplace replaces a downloaded marketplace tree and its catalog
-// rows with the latest default-branch commit of the repository it came from.
+// UpdatePluginMarketplace re-resolves a marketplace's plugins as direct git
+// pins at the latest default-branch commit of the repository they came from.
 func UpdatePluginMarketplace(ctx context.Context, root, name string, runner CommandRunner, stdout io.Writer) error {
 	plugins, err := LoadCatalog(root, LibraryTypePlugin)
 	if err != nil {
@@ -147,24 +134,21 @@ func UpdatePluginMarketplace(ctx context.Context, root, name string, runner Comm
 		return NewExitError(ExitGeneral, "error: unknown plugin marketplace: "+name)
 	}
 	source := pluginMarketplaceSourceRef{
-		repository: ownerRepoFromURL(current[0].Repository),
+		repository: current[0].Repository,
 		format:     current[0].MarketplaceFormat,
 	}
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
-	dl, err := downloadPluginMarketplace(boundedCtx, root, source, runner)
+	dl, err := downloadPluginMarketplace(boundedCtx, source, runner)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(dl.staging) }()
 	if dl.name != name {
 		return NewExitError(ExitGeneral, "error: plugin marketplace name changed from "+name+" to "+dl.name+"; remove it from the catalog and add it again")
 	}
 	if err := boundedContextError(boundedCtx, dl.url); err != nil {
 		return err
 	}
-	dest := filepath.Join(root, "plugins", pluginMarketplacesDir, name)
-	previous := dl.staging + ".previous"
 	err = withRootLocks(boundedCtx, []string{root}, func(ctx context.Context, held *heldLocks) error {
 		if err := boundedContextError(ctx, dl.url); err != nil {
 			return err
@@ -184,37 +168,14 @@ func UpdatePluginMarketplace(ctx context.Context, root, name string, runner Comm
 		}
 		others := make([]CatalogEntry, 0, len(locked))
 		for _, entry := range locked {
-			if entry.Source != pluginMarketplaceSource || entry.Category != name {
+			if !isMarketplaceEntry(entry, name) {
 				others = append(others, entry)
 			}
 		}
 		if err := requireNoPluginNameCollision(others, dl.entries); err != nil {
 			return err
 		}
-		hadDest := false
-		if _, err := os.Lstat(dest); err == nil {
-			if err := os.Rename(dest, previous); err != nil {
-				return NewExitError(ExitFilesystem, "error: cannot replace plugin marketplace: "+err.Error())
-			}
-			hadDest = true
-		}
-		if err := os.Rename(dl.staging, dest); err != nil {
-			if hadDest {
-				_ = os.Rename(previous, dest)
-			}
-			return NewExitError(ExitFilesystem, "error: cannot install plugin marketplace: "+err.Error())
-		}
-		if err := writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(others, dl.entries...)); err != nil {
-			_ = os.RemoveAll(dest)
-			if hadDest {
-				_ = os.Rename(previous, dest)
-			}
-			return err
-		}
-		if hadDest {
-			_ = os.RemoveAll(previous)
-		}
-		return nil
+		return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(others, dl.entries...))
 	})
 	if err != nil {
 		return err
@@ -222,36 +183,25 @@ func UpdatePluginMarketplace(ctx context.Context, root, name string, runner Comm
 	return writeMarketplaceReport(stdout, append(dl.skipped, fmt.Sprintf("updated plugin marketplace %s to %s: %d plugins", name, dl.sha[:12], len(dl.entries))))
 }
 
-// downloadPluginMarketplace checks out the default-branch commit of repository
-// into a staging directory under the library and catalogs its plugins. On
-// error the staging directory is removed; on success the caller owns it.
-func downloadPluginMarketplace(ctx context.Context, root string, source pluginMarketplaceSourceRef, runner CommandRunner) (*marketplaceDownload, error) {
+// downloadPluginMarketplace checks out the default-branch commit of
+// repository into an ephemeral temporary directory outside the library,
+// resolves its plugins, and removes the checkout. Reachability validation
+// is skipped: the marketplace index is read from the pinned snapshot.
+func downloadPluginMarketplace(ctx context.Context, source pluginMarketplaceSourceRef, runner CommandRunner) (*marketplaceDownload, error) {
 	if source.format != "" && source.format != PluginMarketplaceFormatClaude && source.format != PluginMarketplaceFormatCodex {
 		return nil, NewExitError(ExitGeneral, "error: unsupported plugin marketplace format: "+string(source.format))
 	}
-	snapshot, url, err := openGitSnapshot(ctx, source.repository, runner)
+	snapshot, url, err := openGitSnapshotWithOptions(ctx, source.repository, "", runner, false)
 	if err != nil {
 		return nil, err
 	}
 	defer snapshot.close()
 
-	parent, err := filepath.Abs(filepath.Join(root, "plugins", pluginMarketplacesDir))
-	if err != nil {
-		return nil, NewExitError(ExitFilesystem, "error: cannot create plugin marketplace directory: "+err.Error())
-	}
-	if err := os.MkdirAll(parent, 0o750); err != nil {
-		return nil, NewExitError(ExitFilesystem, "error: cannot create plugin marketplace directory: "+err.Error())
-	}
-	staging, err := os.MkdirTemp(parent, ".staging-")
+	staging, err := os.MkdirTemp("", "instill-marketplace-")
 	if err != nil {
 		return nil, NewExitError(ExitFilesystem, "error: cannot create plugin marketplace staging directory: "+err.Error())
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.RemoveAll(staging)
-		}
-	}()
+	defer func() { _ = os.RemoveAll(staging) }()
 	if err := snapshot.checkoutTo(staging); err != nil {
 		return nil, err
 	}
@@ -296,9 +246,9 @@ func downloadPluginMarketplace(ctx context.Context, root string, source pluginMa
 	if err != nil {
 		return nil, NewExitError(ExitFilesystem, "error: cannot resolve plugin marketplace staging directory: "+err.Error())
 	}
-	dl := &marketplaceDownload{name: mf.Name, url: url, sha: snapshot.sha, staging: staging, format: format}
+	dl := &marketplaceDownload{name: mf.Name, url: url, sha: snapshot.sha, format: format}
 	for _, plugin := range mf.Plugins {
-		entry, reason := dl.resolvePlugin(stagingReal, plugin)
+		entry, reason := dl.resolvePlugin(stagingReal, staging, plugin)
 		if reason != "" {
 			dl.skipped = append(dl.skipped, fmt.Sprintf("skipped: %s (%s)", plugin.Name, reason))
 			continue
@@ -308,13 +258,12 @@ func downloadPluginMarketplace(ctx context.Context, root string, source pluginMa
 	if len(dl.entries) == 0 {
 		return nil, NewExitError(ExitGeneral, "error: remote marketplace has no installable plugins")
 	}
-	committed = true
 	return dl, nil
 }
 
-// resolvePlugin maps one marketplace plugin to a catalog row, or returns the
-// reason it cannot be installed from the marketplace tree.
-func (dl *marketplaceDownload) resolvePlugin(stagingReal string, plugin marketplaceFilePlugin) (CatalogEntry, string) {
+// resolvePlugin maps one marketplace plugin to a direct git catalog row, or
+// returns the reason it cannot be installed from the marketplace tree.
+func (dl *marketplaceDownload) resolvePlugin(stagingReal, staging string, plugin marketplaceFilePlugin) (CatalogEntry, string) {
 	source, reason := marketplacePluginSourcePath(plugin.Source, dl.format)
 	if reason != "" {
 		return CatalogEntry{}, reason
@@ -323,7 +272,7 @@ func (dl *marketplaceDownload) resolvePlugin(stagingReal string, plugin marketpl
 	if err != nil {
 		return CatalogEntry{}, "invalid source path"
 	}
-	dir := filepath.Join(dl.staging, filepath.FromSlash(rel))
+	dir := filepath.Join(staging, filepath.FromSlash(rel))
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return CatalogEntry{}, "source not found"
@@ -336,10 +285,6 @@ func (dl *marketplaceDownload) resolvePlugin(stagingReal string, plugin marketpl
 	if reason != "" {
 		return CatalogEntry{}, reason
 	}
-	markerRel, err := filepath.Rel(dir, marker)
-	if err != nil {
-		return CatalogEntry{}, "no plugin manifest"
-	}
 	description := plugin.Description
 	if strings.TrimSpace(description) == "" {
 		if meta, err := loadPluginMetadata(marker); err == nil {
@@ -350,8 +295,8 @@ func (dl *marketplaceDownload) resolvePlugin(stagingReal string, plugin marketpl
 		Type:              LibraryTypePlugin,
 		Name:              dl.name + "/" + plugin.Name,
 		Category:          dl.name,
-		Path:              path.Join(pluginMarketplacesDir, dl.name, rel, filepath.ToSlash(markerRel)),
-		Source:            pluginMarketplaceSource,
+		Path:              rel,
+		Source:            "git",
 		Repository:        dl.url,
 		Ref:               dl.sha,
 		Description:       description,
@@ -367,18 +312,19 @@ func locateMarketplaceMetadata(staging string, requested PluginMarketplaceFormat
 		info   os.FileInfo
 	}
 
-	candidates := make([]candidate, 0, 2)
+	candidates := make([]candidate, 0, 3)
 	for _, format := range []PluginMarketplaceFormat{PluginMarketplaceFormatClaude, PluginMarketplaceFormatCodex} {
-		rel := marketplaceMetadataPath(format)
-		path := filepath.Join(staging, filepath.FromSlash(rel))
-		info, err := os.Lstat(path)
-		if os.IsNotExist(err) {
-			continue
+		for _, rel := range marketplaceMetadataPaths(format) {
+			path := filepath.Join(staging, filepath.FromSlash(rel))
+			info, err := os.Lstat(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return "", "", NewExitError(ExitFilesystem, "error: cannot inspect remote marketplace metadata: "+err.Error())
+			}
+			candidates = append(candidates, candidate{format: format, path: path, rel: rel, info: info})
 		}
-		if err != nil {
-			return "", "", NewExitError(ExitFilesystem, "error: cannot inspect remote marketplace metadata: "+err.Error())
-		}
-		candidates = append(candidates, candidate{format: format, path: path, rel: rel, info: info})
 	}
 
 	if requested != "" {
@@ -394,9 +340,13 @@ func locateMarketplaceMetadata(staging string, requested PluginMarketplaceFormat
 	}
 
 	if len(candidates) == 0 {
-		return "", "", NewExitError(ExitGeneral, "error: remote marketplace metadata is missing: expected .claude-plugin/marketplace.json or .agents/plugins/marketplace.json")
+		return "", "", NewExitError(ExitGeneral, "error: remote marketplace metadata is missing: expected .claude-plugin/marketplace.json, .github/plugin/marketplace.json, or .agents/plugins/marketplace.json")
 	}
-	if len(candidates) > 1 {
+	formats := map[PluginMarketplaceFormat]struct{}{}
+	for _, candidate := range candidates {
+		formats[candidate.format] = struct{}{}
+	}
+	if len(formats) > 1 {
 		return "", "", NewExitError(ExitGeneral, "error: remote marketplace format is ambiguous; pass --format claude or --format codex")
 	}
 	if !candidates[0].info.Mode().IsRegular() {
@@ -405,15 +355,23 @@ func locateMarketplaceMetadata(staging string, requested PluginMarketplaceFormat
 	return candidates[0].format, candidates[0].path, nil
 }
 
-func marketplaceMetadataPath(format PluginMarketplaceFormat) string {
+func marketplaceMetadataPaths(format PluginMarketplaceFormat) []string {
 	switch format {
 	case PluginMarketplaceFormatClaude:
-		return ".claude-plugin/marketplace.json"
+		return []string{".claude-plugin/marketplace.json", ".github/plugin/marketplace.json"}
 	case PluginMarketplaceFormatCodex:
-		return ".agents/plugins/marketplace.json"
+		return []string{".agents/plugins/marketplace.json"}
 	default:
+		return nil
+	}
+}
+
+func marketplaceMetadataPath(format PluginMarketplaceFormat) string {
+	paths := marketplaceMetadataPaths(format)
+	if len(paths) == 0 {
 		return ""
 	}
+	return paths[0]
 }
 
 func marketplacePluginSourcePath(raw json.RawMessage, format PluginMarketplaceFormat) (string, string) {
@@ -500,10 +458,19 @@ func readCodexPluginManifest(path string) (pluginMetadataFile, bool, string) {
 	}
 	return manifest, true, ""
 }
+
+// isMarketplaceEntry reports whether entry is a marketplace-sourced plugin
+// belonging to marketplace name. Marketplace entries are direct git pins
+// identified by their <marketplace>/<plugin> name and category.
+func isMarketplaceEntry(entry CatalogEntry, name string) bool {
+	return entry.Source == "git" && entry.Category == name &&
+		strings.HasPrefix(entry.Name, name+"/") && validMarketplacePluginName(strings.TrimPrefix(entry.Name, name+"/"))
+}
+
 func marketplaceRows(entries []CatalogEntry, name string) []CatalogEntry {
 	var rows []CatalogEntry
 	for _, entry := range entries {
-		if entry.Source == pluginMarketplaceSource && entry.Category == name {
+		if isMarketplaceEntry(entry, name) {
 			rows = append(rows, entry)
 		}
 	}
@@ -513,7 +480,7 @@ func marketplaceRows(entries []CatalogEntry, name string) []CatalogEntry {
 func marketplaceRowsForRepository(entries []CatalogEntry, repository string) []CatalogEntry {
 	var rows []CatalogEntry
 	for _, entry := range entries {
-		if entry.Source == pluginMarketplaceSource && entry.Repository == repository {
+		if entry.Source == "git" && entry.Repository == repository && isMarketplaceEntry(entry, entry.Category) {
 			rows = append(rows, entry)
 		}
 	}
@@ -533,8 +500,13 @@ func requireNoPluginNameCollision(existing, entries []CatalogEntry) error {
 	return nil
 }
 
-func ownerRepoFromURL(url string) string {
-	return strings.TrimSuffix(strings.TrimPrefix(url, "https://github.com/"), ".git")
+// repositoryDisplayName renders a clone URL for reports: the owner/repo
+// shorthand for GitHub repositories, the URL itself otherwise.
+func repositoryDisplayName(url string) string {
+	if parsed, err := parseGitRepository(url); err == nil && strings.EqualFold(parsed.host, "github.com") {
+		return parsed.repoPath
+	}
+	return url
 }
 
 func writeMarketplaceReport(stdout io.Writer, lines []string) error {

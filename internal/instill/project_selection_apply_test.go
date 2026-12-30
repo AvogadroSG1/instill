@@ -357,6 +357,10 @@ func overwriteTestLibrary(t *testing.T, entries []CatalogEntry) string {
 		}
 	}
 	for _, entry := range entries {
+		if entry.Source == "git" {
+			// Git-pinned packages are never materialized under the Library.
+			continue
+		}
 		var rel string
 		var body string
 		switch entry.Type {

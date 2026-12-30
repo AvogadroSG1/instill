@@ -62,15 +62,10 @@ func marketplaceCatalogBytes(t *testing.T, root string) []byte {
 
 func requireNoMarketplaceStaging(t *testing.T, root string) {
 	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(root, "plugins", pluginMarketplacesDir))
-	if os.IsNotExist(err) {
-		return
-	}
-	requireNoError(t, err)
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".staging-") || strings.HasSuffix(entry.Name(), ".previous") {
-			t.Fatalf("leftover marketplace entry %q", entry.Name())
-		}
+	if _, err := os.Stat(filepath.Join(root, "plugins", "marketplaces")); err == nil {
+		t.Fatalf("marketplace mirror directory must not be created")
+	} else if !os.IsNotExist(err) {
+		requireNoError(t, err)
 	}
 }
 
@@ -97,22 +92,14 @@ func TestAddPluginMarketplaceDownloadsTreeAndCatalogsPlugins(t *testing.T) {
 		Type:              LibraryTypePlugin,
 		Name:              "mattpocock/mattpocock-skills",
 		Category:          "mattpocock",
-		Path:              "marketplaces/mattpocock/.claude-plugin/plugin.json",
-		Source:            "marketplace",
+		Path:              ".",
+		Source:            "git",
 		Repository:        "https://github.com/owner/repo.git",
 		Ref:               otherRemoteSHA,
 		Description:       "d",
 		MarketplaceFormat: PluginMarketplaceFormatClaude,
 	}}, rows)
-
-	_, err = os.Stat(filepath.Join(root, "plugins", "marketplaces", "mattpocock", "skills", "tdd", "SKILL.md"))
-	requireNoError(t, err)
-	assertPathMissing(t, filepath.Join(root, "plugins", "marketplaces", "mattpocock", ".git"))
-
-	entries, err := os.ReadDir(filepath.Join(root, "plugins", "marketplaces"))
-	requireNoError(t, err)
-	requireEqual(t, 1, len(entries))
-	requireEqual(t, "mattpocock", entries[0].Name())
+	requireNoMarketplaceStaging(t, root)
 
 	requireEqual(t, "added plugin marketplace mattpocock from owner/repo at 111111111111: 1 plugins\n", stdout.String())
 }
@@ -172,7 +159,7 @@ func TestAddCodexPluginMarketplaceSupportsManifestLayouts(t *testing.T) {
 			requireEqual(t, 1, len(entries))
 			requireEqual(t, "codex-mkt/plugin", entries[0].Name)
 			requireEqual(t, PluginMarketplaceFormatCodex, entries[0].MarketplaceFormat)
-			requireEqual(t, "marketplaces/codex-mkt/plugins/plugin/"+test.wantManifest, entries[0].Path)
+			requireEqual(t, "plugins/plugin", entries[0].Path)
 			requireEqual(t, test.wantDesc, entries[0].Description)
 		})
 	}
@@ -249,7 +236,8 @@ func TestAddPluginMarketplaceSkipsUninstallablePlugins(t *testing.T) {
 	requireNoError(t, err)
 	requireEqual(t, 1, len(rows))
 	requireEqual(t, "mkt/a", rows[0].Name)
-	requireEqual(t, "marketplaces/mkt/plugins/a/.claude-plugin/plugin.json", rows[0].Path)
+	requireEqual(t, "plugins/a", rows[0].Path)
+	requireEqual(t, "git", rows[0].Source)
 
 	for _, want := range []string{
 		"skipped: b (external source)",
@@ -386,7 +374,6 @@ func TestUpdatePluginMarketplaceReplacesTreeAndRows(t *testing.T) {
 		requireEqual(t, otherRefreshedRemoteSHA, row.Ref)
 	}
 
-	requireEqual(t, "new\n", readFile(t, filepath.Join(root, "plugins", "marketplaces", "mkt", "plugins", "a", "skills", "x", "SKILL.md")))
 	requireNoMarketplaceStaging(t, root)
 	requireEqual(t, "updated plugin marketplace mkt to 222222222222: 2 plugins\n", stdout.String())
 
@@ -396,7 +383,7 @@ func TestUpdatePluginMarketplaceReplacesTreeAndRows(t *testing.T) {
 	if string(marketplaceCatalogBytes(t, root)) != string(beforeCatalog) {
 		t.Fatalf("catalog changed after failed refresh")
 	}
-	requireEqual(t, "new\n", readFile(t, filepath.Join(root, "plugins", "marketplaces", "mkt", "plugins", "a", "skills", "x", "SKILL.md")))
+	requireNoMarketplaceStaging(t, root)
 
 	requireMarketplaceError(t, UpdatePluginMarketplace(context.Background(), root, "nope", marketplaceRunner(t, otherRefreshedRemoteSHA, updateFiles), io.Discard), "unknown plugin marketplace: nope")
 }
@@ -434,7 +421,7 @@ func TestUpdateCodexPluginMarketplaceUsesStoredFormat(t *testing.T) {
 	requireEqual(t, 1, len(entries))
 	requireEqual(t, "codex-mkt/stack", entries[0].Name)
 	requireEqual(t, PluginMarketplaceFormatCodex, entries[0].MarketplaceFormat)
-	requireEqual(t, "marketplaces/codex-mkt/plugins/stack/plugin.json", entries[0].Path)
+	requireEqual(t, "plugins/stack", entries[0].Path)
 	requireEqual(t, otherRefreshedRemoteSHA, entries[0].Ref)
 	requireEqual(t, "updated", entries[0].Description)
 }
@@ -452,7 +439,7 @@ func TestPickInstallsMarketplacePluginFromLibraryCopy(t *testing.T) {
 	requireNoError(t, Pick(PickOptions{Project: project, LibraryPath: library, Type: LibraryTypePlugin, Add: []string{"mattpocock/mattpocock-skills"}, Runner: recordingRunner(nil, nil)}))
 	manifest, err := ReadAPMManifest(project.ManifestPath)
 	requireNoError(t, err)
-	requireEqual(t, []APMDependency{{Local: filepath.Join(library, "plugins", "marketplaces", "mattpocock")}}, manifest.Dependencies.APM)
+	requireEqual(t, []APMDependency{{Git: &GitDependency{Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}}}, manifest.Dependencies.APM)
 }
 
 func TestScanPreservesMarketplacePlugins(t *testing.T) {
@@ -472,25 +459,17 @@ func TestScanPreservesMarketplacePlugins(t *testing.T) {
 	requireNoError(t, err)
 	requireEqual(t, before, after)
 	requireEqual(t, "", out.String())
-
-	requireNoError(t, os.RemoveAll(filepath.Join(root, "plugins", "marketplaces", "mattpocock")))
-	out.Reset()
-	requireNoError(t, ScanLibraryType(root, LibraryTypePlugin, &out))
-	rows, err := LoadCatalog(root, LibraryTypePlugin)
-	requireNoError(t, err)
-	requireEqual(t, 0, len(rows))
-	requireContains(t, out.String(), "removed: mattpocock/mattpocock-skills (content not found)")
 }
 
 func TestPluginCatalogRejectsGitPinnedRows(t *testing.T) {
 	root := t.TempDir()
 	requireNoError(t, os.MkdirAll(filepath.Join(root, "plugins"), 0o755))
 	csv := "name,category,path,source,repository,ref,description\n" +
-		"mkt/plugin,mkt,plugin,git,https://github.com/owner/repo.git," + otherRemoteSHA + ",d\n"
+		"plugin,,plugin,git,https://github.com/owner/repo.git," + otherRemoteSHA + ",d\n"
 	requireNoError(t, os.WriteFile(filepath.Join(root, "plugins", "catalog.csv"), []byte(csv), 0o644))
 
 	_, err := LoadCatalog(root, LibraryTypePlugin)
-	requireMarketplaceError(t, err, "remote plugin requires git repository, root path, and full commit SHA")
+	requireMarketplaceError(t, err, "remote plugin requires git repository, normalized path, and full commit SHA")
 }
 
 func TestPickTypeStatesShowMarketplaceAsPluginCategory(t *testing.T) {

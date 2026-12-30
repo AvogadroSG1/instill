@@ -117,8 +117,9 @@ func TestRemoteOperationsTerminateWhenRemoteCommandBlocks(t *testing.T) {
 			typ:  LibraryTypePlugin,
 			seed: func(t *testing.T, library string) {
 				requireNoError(t, WriteCatalog(library, LibraryTypePlugin, []CatalogEntry{{
-					Type: LibraryTypePlugin, Name: "mkt/plugin", Category: "mkt", Path: "marketplaces/mkt/plugin/.claude-plugin/plugin.json",
-					Source: "marketplace", Repository: "https://github.com/owner/repo.git", Ref: remoteSkillSHA,
+					Type: LibraryTypePlugin, Name: "mkt/plugin", Category: "mkt", Path: "plugins/plugin",
+					Source: "git", Repository: "https://github.com/owner/repo.git", Ref: remoteSkillSHA,
+					MarketplaceFormat: PluginMarketplaceFormatClaude,
 				}}))
 			},
 			run: func(ctx context.Context, library string, runner CommandRunner) error {

@@ -2,6 +2,8 @@ package instill
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,8 +162,9 @@ dependencies:
 	plugin := CatalogEntry{Type: LibraryTypePlugin, Name: "events-plugin", Path: "events-plugin/.claude-plugin/plugin.json"}
 	marketplace := CatalogEntry{
 		Type: LibraryTypePlugin, Name: "fixtures/events-plugin", Category: "fixtures",
-		Path: "marketplaces/fixtures/events-plugin/.claude-plugin/plugin.json", Source: pluginMarketplaceSource,
+		Path: "events-plugin", Source: "git",
 		Repository: "https://github.com/example/plugins.git", Ref: strings.Repeat("a", 40),
+		MarketplaceFormat: PluginMarketplaceFormatClaude,
 	}
 	for _, tt := range []struct {
 		label, sourceDir string
@@ -170,6 +173,7 @@ dependencies:
 		files            map[string]string
 		rootShadows      bool
 		allowInstall     bool
+		gitFiles         map[string]string
 	}{
 		{
 			label:     "local plugin",
@@ -180,8 +184,9 @@ dependencies:
 		{
 			label:     "marketplace plugin",
 			entry:     marketplace,
-			sourceDir: "plugins/marketplaces/fixtures/events-plugin",
+			sourceDir: "plugins/events-plugin",
 			selection: ProjectSelection{Plugins: []string{"fixtures/events-plugin"}},
+			gitFiles:  map[string]string{"events-plugin/apm.yml": packageManifest},
 		},
 		{
 			label:     "local skill",
@@ -254,9 +259,9 @@ dependencies:
 		{
 			label:     "native marketplace plugin inline MCP",
 			entry:     marketplace,
-			sourceDir: "plugins/marketplaces/fixtures/events-plugin",
+			sourceDir: "plugins/events-plugin",
 			selection: ProjectSelection{Plugins: []string{"fixtures/events-plugin"}},
-			files:     map[string]string{".claude-plugin/plugin.json": inlineMCP},
+			gitFiles:  map[string]string{"events-plugin/.claude-plugin/plugin.json": inlineMCP},
 		},
 		{
 			label:     "native root plugin manifest inline MCP",
@@ -310,15 +315,17 @@ dependencies:
 				tt.selection.MCPs = []string{"package-events"}
 			}
 			library := overwriteTestLibrary(t, entries)
-			source := filepath.Join(library, tt.sourceDir)
-			if tt.files == nil {
-				writeOverwriteFile(t, filepath.Join(source, "apm.yml"), []byte(packageManifest), 0644)
-			} else {
-				if err := os.Remove(filepath.Join(source, "apm.yml")); err != nil && !os.IsNotExist(err) {
-					t.Fatal(err)
-				}
-				for name, contents := range tt.files {
-					writeOverwriteFile(t, filepath.Join(source, name), []byte(contents), 0644)
+			if tt.gitFiles == nil {
+				source := filepath.Join(library, tt.sourceDir)
+				if tt.files == nil {
+					writeOverwriteFile(t, filepath.Join(source, "apm.yml"), []byte(packageManifest), 0644)
+				} else {
+					if err := os.Remove(filepath.Join(source, "apm.yml")); err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+					for name, contents := range tt.files {
+						writeOverwriteFile(t, filepath.Join(source, name), []byte(contents), 0644)
+					}
 				}
 			}
 			const manifest = "name: example\nversion: 1.0.0\ntargets: [claude, codex]\n"
@@ -328,19 +335,25 @@ dependencies:
 			writeOverwriteFile(t, configPath, []byte(sentinel), 0600)
 			const reachedInstall = "APM install reached after SSE validation"
 			allowInstall := tt.rootShadows || tt.allowInstall
+			runner := func(name string, args ...string) ([]byte, error) {
+				if tt.gitFiles != nil {
+					if out, ok, err := overwriteGitRunner(t, tt.gitFiles, name, args...); ok {
+						return out, err
+					}
+				}
+				if name == "apm" && len(args) == 1 && args[0] == "--version" {
+					return []byte("apm 1.0.2\n"), nil
+				}
+				if allowInstall && name == "apm" && len(args) > 0 && args[0] == "install" {
+					return []byte(reachedInstall), os.ErrPermission
+				}
+				t.Errorf("APM called after version check: %s %v", name, args)
+				return nil, nil
+			}
 			err := ApplyProjectSelection(ProjectSelectionOptions{
 				Project: project, LibraryPath: library,
 				Selection: tt.selection,
-				Runner: func(name string, args ...string) ([]byte, error) {
-					if name == "apm" && len(args) == 1 && args[0] == "--version" {
-						return []byte("apm 1.0.2\n"), nil
-					}
-					if allowInstall && name == "apm" && len(args) > 0 && args[0] == "install" {
-						return []byte(reachedInstall), os.ErrPermission
-					}
-					t.Errorf("APM called after version check: %s %v", name, args)
-					return nil, nil
-				},
+				Runner:    runner,
 			})
 			message := ErrorMessage(err)
 			if allowInstall {
@@ -360,6 +373,73 @@ dependencies:
 			}
 		})
 	}
+}
+
+// overwriteGitRunner answers the git invocations openGitSnapshotWithOptions
+// and gitSnapshot.checkoutTo issue, serving files from an in-memory tree
+// keyed by repository-relative path. ok is false for non-git calls.
+func overwriteGitRunner(t *testing.T, files map[string]string, name string, args ...string) ([]byte, bool, error) {
+	t.Helper()
+	if name != "git" || len(args) < 1 {
+		return nil, false, nil
+	}
+	// Commands may carry a leading "-C <dir>" or "--git-dir=... --work-tree=..."
+	// prefix; locate the subcommand token instead of assuming a fixed index.
+	sub := -1
+	for i, a := range args {
+		switch a {
+		case "ls-remote", "init", "remote", "fetch", "checkout", "rev-parse", "ls-tree", "show", "cat-file":
+			sub = i
+		}
+	}
+	if sub < 0 {
+		t.Errorf("unexpected git call: %v", args)
+		return nil, true, errors.New("unexpected git call")
+	}
+	switch args[sub] {
+	case "ls-remote":
+		return []byte(strings.Repeat("a", 40) + "\tHEAD\n"), true, nil
+	case "init", "remote", "fetch":
+		return nil, true, nil
+	case "checkout":
+		// checkoutTo passes --git-dir=... --work-tree=<dest> before -c.
+		for _, a := range args {
+			if strings.HasPrefix(a, "--work-tree=") {
+				dest := strings.TrimPrefix(a, "--work-tree=")
+				for rel, body := range files {
+					p := filepath.Join(dest, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		return nil, true, nil
+	case "rev-parse":
+		return []byte(strings.Repeat("a", 40) + "\n"), true, nil
+	case "ls-tree":
+		var out strings.Builder
+		for rel := range files {
+			fmt.Fprintf(&out, "100644 blob %s\t%s\n", strings.Repeat("b", 40), rel)
+		}
+		return []byte(out.String()), true, nil
+	case "show":
+		if sub+1 < len(args) {
+			if idx := strings.Index(args[sub+1], ":"); idx >= 0 {
+				if body, ok := files[args[sub+1][idx+1:]]; ok {
+					return []byte(body), true, nil
+				}
+			}
+		}
+		return nil, true, errors.New("unknown file")
+	case "cat-file":
+		return []byte("1\n"), true, nil
+	}
+	t.Errorf("unexpected git call: %v", args)
+	return nil, true, errors.New("unexpected git call")
 }
 
 func TestClearOverwriteDirectoryUnlinksSymlinkWithoutFollowing(t *testing.T) {
@@ -515,5 +595,92 @@ func TestPrepareConfigResetsUsesPiExclusiveModeSemantics(t *testing.T) {
 	err := (&projectOverwritePlan{root: root}).prepareConfigResets()
 	if err == nil || !strings.Contains(err.Error(), "requires Pi project MCP configuration") {
 		t.Fatalf("exclusive mode error = %v", err)
+	}
+}
+
+func TestApplyProjectSelectionRootGitPluginSSEPreflight(t *testing.T) {
+	// A root-level git plugin has catalog Path "." and therefore dependency
+	// Path "" (remotePackageGitPath maps "." to ""). The SSE preflight must
+	// scan the ephemeral checkout root instead of rejecting the empty path.
+	const sseManifest = `name: root-events
+version: 1.0.0
+dependencies:
+  mcp:
+    - name: root-events-server
+      transport: sse
+      registry: false
+      url: https://example.invalid/events
+`
+	const httpManifest = `name: root-events
+version: 1.0.0
+dependencies:
+  mcp:
+    - name: root-events-server
+      transport: http
+      registry: false
+      url: https://example.invalid/http
+`
+	entry := CatalogEntry{
+		Type: LibraryTypePlugin, Name: "fixtures/root-events", Category: "fixtures",
+		Path: ".", Source: "git",
+		Repository: "https://github.com/example/root-plugins.git", Ref: strings.Repeat("a", 40),
+		MarketplaceFormat: PluginMarketplaceFormatClaude,
+	}
+	for _, tt := range []struct {
+		label    string
+		gitFiles map[string]string
+		wantSSE  bool
+	}{
+		{
+			label:    "root package with SSE declaration is rejected",
+			gitFiles: map[string]string{"apm.yml": sseManifest},
+			wantSSE:  true,
+		},
+		{
+			label:    "root package without SSE passes preflight",
+			gitFiles: map[string]string{"apm.yml": httpManifest},
+		},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			library := overwriteTestLibrary(t, []CatalogEntry{entry})
+			const manifest = "name: example\nversion: 1.0.0\ntargets: [claude, codex]\n"
+			const sentinel = "[mcp_servers.sentinel]\ncommand = \"/bin/true\"\n"
+			project := overwriteTestProject(t, []byte(manifest))
+			configPath := filepath.Join(project.Root, ".codex", "config.toml")
+			writeOverwriteFile(t, configPath, []byte(sentinel), 0600)
+			const reachedInstall = "APM install reached after SSE validation"
+			runner := func(name string, args ...string) ([]byte, error) {
+				if out, ok, err := overwriteGitRunner(t, tt.gitFiles, name, args...); ok {
+					return out, err
+				}
+				if name == "apm" && len(args) == 1 && args[0] == "--version" {
+					return []byte("apm 1.0.2\n"), nil
+				}
+				if !tt.wantSSE && name == "apm" && len(args) > 0 && args[0] == "install" {
+					return []byte(reachedInstall), os.ErrPermission
+				}
+				t.Errorf("APM called after version check: %s %v", name, args)
+				return nil, nil
+			}
+			err := ApplyProjectSelection(ProjectSelectionOptions{
+				Project: project, LibraryPath: library,
+				Selection: ProjectSelection{Plugins: []string{"fixtures/root-events"}},
+				Runner:    runner,
+			})
+			message := ErrorMessage(err)
+			if tt.wantSSE {
+				if ExitCode(err) != ExitGeneral || !strings.Contains(message, "target codex") ||
+					!strings.Contains(message, "root-events-server") || !strings.Contains(message, "sse transport") {
+					t.Errorf("overwrite error = %v, want an SSE compatibility error naming codex and root-events-server", err)
+				}
+				if got, readErr := os.ReadFile(configPath); readErr != nil || string(got) != sentinel {
+					t.Errorf("%s changed: got %q (%v), want %q", configPath, got, readErr, sentinel)
+				}
+				return
+			}
+			if !strings.Contains(message, reachedInstall) {
+				t.Errorf("overwrite error = %v, want APM install to run after SSE preflight", err)
+			}
+		})
 	}
 }

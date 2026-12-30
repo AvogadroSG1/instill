@@ -619,6 +619,35 @@ func TestScanLibraryIgnoresNestedPluginMarkerInsidePluginDirectory(t *testing.T)
 	requireEqual(t, []string{"flat", "foo"}, names)
 }
 
+func TestScanLibraryIgnoresLeftoverMarketplaceMirror(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writePluginMarker := func(rel string, name string) {
+		path := filepath.Join(root, "plugins", filepath.FromSlash(rel))
+		requireNoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		requireNoError(t, os.WriteFile(path, []byte(fmt.Sprintf("{\"name\":%q,\"description\":\"d\"}\n", name)), 0o644))
+	}
+	// A genuine local plugin alongside the retired mirror.
+	writePluginMarker("real/.claude-plugin/plugin.json", "real")
+	// Leftover from a pre-mirrorless library: a marketplace mirror whose
+	// plugin.json must not be resurrected as a local catalog entry.
+	writePluginMarker("marketplaces/legacy-mirror/.claude-plugin/plugin.json", "legacy-mirror")
+	writePluginMarker("marketplaces/legacy-mirror/flat/plugin.json", "legacy-flat")
+
+	var stdout bytes.Buffer
+	requireNoError(t, ScanLibrary(root, &stdout))
+
+	plugins, err := LoadCatalog(root, LibraryTypePlugin)
+	requireNoError(t, err)
+	requireEqual(t, []CatalogEntry{{
+		Type:        LibraryTypePlugin,
+		Name:        "real",
+		Path:        "real/.claude-plugin/plugin.json",
+		Description: "d",
+	}}, plugins)
+}
+
 func TestScanLibraryIgnoresNestedInstructionMarkers(t *testing.T) {
 	t.Parallel()
 
@@ -993,7 +1022,7 @@ func TestPluginCatalogReadsLegacyFourColumnRows(t *testing.T) {
 	requireEqual(t, "plugin", entries[0].Name)
 }
 
-func TestPluginCatalogDefaultsLegacyMarketplaceRowsToClaude(t *testing.T) {
+func TestPluginCatalogRejectsLegacyMarketplaceRows(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "plugins", "catalog.csv")
 	requireNoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
@@ -1001,14 +1030,12 @@ func TestPluginCatalogDefaultsLegacyMarketplaceRowsToClaude(t *testing.T) {
 		"mkt/plugin,mkt,marketplaces/mkt/.claude-plugin/plugin.json,marketplace,https://github.com/owner/repo.git," + otherRemoteSHA + ",legacy\n"
 	requireNoError(t, os.WriteFile(path, []byte(original), 0o644))
 
-	entries, err := LoadCatalog(root, LibraryTypePlugin)
-	requireNoError(t, err)
-	requireEqual(t, PluginMarketplaceFormatClaude, entries[0].MarketplaceFormat)
+	_, err := LoadCatalog(root, LibraryTypePlugin)
+	if err == nil {
+		t.Fatal("LoadCatalog() error = nil, want retired marketplace source rejection")
+	}
+	requireContains(t, err.Error(), "retired marketplace plugin source")
 	requireEqual(t, original, readFile(t, path))
-
-	requireNoError(t, WriteCatalog(root, LibraryTypePlugin, entries))
-	requireContains(t, readFile(t, path), "name,category,path,source,repository,ref,description,marketplace_format")
-	requireContains(t, readFile(t, path), "legacy,claude")
 }
 
 func TestPluginCatalogMigratesLegacyRowsOnlyOnWrite(t *testing.T) {
