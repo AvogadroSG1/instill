@@ -62,7 +62,11 @@ jobs:
           curl -fsSL https://github.com/microsoft/apm/releases/download/v1.0.2/apm-linux-x86_64.tar.gz -o "$dir/apm.tar.gz"
           printf '%s  %s\n' '1c751e66d5062734eae7b2587e108963dcfe69de12f11a03d3cf2f70c2db562c' "$dir/apm.tar.gz" | sha256sum -c -
           tar -xzf "$dir/apm.tar.gz" -C "$dir"
-          printf 'INSTILL_REAL_APM_BIN=%s\n' "$dir/apm-linux-x86_64/apm" >> "$GITHUB_ENV"
+          printf '%s\n' "$dir/apm-linux-x86_64" >> "$GITHUB_PATH"
+          printf 'APM_BIN=%s\n' "$dir/apm-linux-x86_64/apm" >> "$GITHUB_ENV"
+
+      - name: Contracts
+        run: mise run contracts
 
       - name: BATS
         env:
