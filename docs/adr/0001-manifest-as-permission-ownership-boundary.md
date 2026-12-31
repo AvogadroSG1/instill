@@ -1,3 +1,5 @@
+> **Status: superseded by ADR 0012** — [ADR 0012: Pi & OMP Extension and Hook Ownership](0012-pi-omp-extension-hook-ownership.md) replaces the manifest-as-ownership-boundary model for Pi/OMP extension and hook wiring. The original decision is preserved below for history.
+
 # Manifest as the ownership boundary for agent permissions
 
 When reconcile writes agent permissions to `settings.local.json`, it only adds or removes entries for skills that are currently in the Manifest. A `Skill(name)` entry whose name does not appear in the Manifest is left untouched — instill does not own it, regardless of how it got there.

@@ -3,10 +3,11 @@
 > Curate typed library entries and sync project agent state through APM.
 
 `instill` is a Go CLI for selecting project-specific AI coding support from a
-typed Library catalog. It writes an APM manifest (`apm.yml`), copies selected
-local instructions and prompts into `.apm/`, and delegates install, compile,
-lockfile updates, security scanning, and downstream harness rendering to the
-external `apm` CLI.
+typed Library catalog. It writes an APM manifest (`apm.yml`) and delegates
+install, compile, lockfile updates, security scanning, and downstream harness
+rendering to the external `apm` CLI (APM 1.0.2 or newer). Pi 1.10.0 and OMP
+19.8.6 are the supported harness floors. The Prompt entry type is retired:
+model prompts as Skills.
 
 ## Module
 
@@ -15,29 +16,50 @@ external `apm` CLI.
 ## Key Concepts
 
 - **Library catalog** — CSV-backed catalog under the configured library root.
-  Typed entries live under `skills/`, `mcp/`, `instructions/`, and `prompts/`.
-- **Typed library entry** — a skill, MCP server, instruction, or prompt selected
-  from the Library catalog.
+  Typed entries live under `skills/`, `plugins/`, `mcp/`, and
+  `instructions/`. A skill repository (`instill library add skill-repo
+  <repo> --name <namespace>`) catalogs a repository's Skills as
+  `<namespace>/<skill>` entries tracked in `skills/skill-repos.json`.
+- **Typed library entry** — a skill, plugin, MCP server, or instruction
+  selected from the Library catalog.
 - **APM manifest** — committed `apm.yml` at the project root. This is the
   durable project contract for selected skill paths and MCP dependencies.
-- **Copied local content** — selected instructions and prompts are copied into
-  `.apm/instructions/` and `.apm/prompts/`; they are not symlinked.
-- **Sync** — `instill sync` runs `apm install` and then `apm compile`, copies
-  OpenCode plugin files, then reports selected skill, plugin, MCP, instruction,
-  prompt, and OpenCode plugin counts.
-- **OpenCode plugins** — when `opencode` is a target, sync copies each APM
-  package's direct `opencode/plugins/*.ts|*.js` files to
-  `.opencode/plugins/instill-<package>-<file>` and removes stale `instill-*`
-  copies; files without the `instill-` prefix are never touched.
+  The effective target set is the union of the top-level `targets:` and the
+  instill-owned `x-instill.targets`: Pi is a native APM target, while OMP is
+  persisted only under `x-instill.targets` and backed by a synthesized
+  `agent-skills` APM target when no other `.agents/skills` target is present.
+- **Project discovery** — current-directory only. Instill looks for `apm.yml`
+  in the current directory and never walks up to a parent.
+- **Sync** — `instill sync` runs `apm install` and then `apm compile`, then
+  reconciles Pi/OMP extension wiring, declarative hook indexes, and the OMP
+  MCP overlay. Sync is manifest-read-only: it never writes `apm.yml` and
+  never advances pins. Frozen sync verifies the Pi/OMP overlays read-only.
+- **Pi/OMP MCP split** — `.pi/mcp.json` is APM-owned entirely (APM 1.0.2
+  renders it natively). `.omp/mcp.json` plus the `.omp/.instill-mcp.json`
+  MCP ledger (`{"servers": [...]}`) are Instill-owned and reconciled only
+  from self-defined `dependencies.mcp`. OMP-only projects install with
+  `apm install --only=apm` (sync only when MCP dependencies are present;
+  `pick --overwrite` unconditionally for OMP-only projects) followed by
+  `apm compile --target pi`. `instill status` and `pick --overwrite` run
+  `apm audit --ci --no-policy --no-drift --no-fail-fast -f json`; failing
+  audit checks are waived by the OMP-only audit waiver. Plain `instill sync`
+  does not run the audit.
+- **Extension ledgers** — committed `.pi/.instill-extensions.json` and
+  `.omp/.instill-extensions.json` record every managed extension, OMP hook,
+  and hook index path, sorted by path. Reconciliation prunes only
+  ledger-listed paths and never touches unmanaged hand-authored files.
+- **Declarative hook indexes** — `.pi/.instill-hooks.json` and
+  `.omp/.instill-hooks.json` project declarative JSON hooks from selected
+  packages that ship no native TS/JS extension into the six
+  `pi-omp-hooks-bridge` bridge events.
 - **MCP initial state** — optional `default_enabled` in MCP CSV/config markers;
   `library add --type mcp --default-enabled=false|true` applies only to names
   absent before install. Existing native choices/omissions win per harness.
   Claude defaults update only the project's `/mcp` disabled list, not approval.
-- **Pi MCP** — `.pi/` activates native `.pi/mcp-adapter.json` deployment for
-  separately installed pi-mcp-adapter. Only `_instillManagedServers` entries
-  are reconciled/pruned; existing user/provider servers are not claimed.
-  Pi is not an APM target; legacy selections migrate, and Pi-only installs use
-  `agent-skills` with APM's `--only apm` mode for packages/skills.
+- **Plugin marketplaces** — `instill library add plugin-marketplace
+  <owner/repo>` takes an ephemeral Git snapshot and emits direct
+  `{git, path, ref}` dependencies into `apm.yml` when picked. No local mirror
+  is kept under `plugins/marketplaces/`.
 - **Legacy migration** — old `skill-manifest.json`, `.claude/skills` symlinks,
   `.agents/skills` symlinks, and `settings.local.json` permission reconciliation
   are migration concerns only. Hidden legacy commands MUST NOT mutate state.
@@ -48,23 +70,24 @@ external `apm` CLI.
 instill init [--skills name,...] [--force]
     Initialize apm.yml. Launches the unified picker unless --skills is given.
 
-instill pick [--type skill|plugin|mcp|instruction|prompt] [name...]
+instill pick [--type skill|plugin|mcp|instruction] [name...]
     Add typed entries by name. No args opens the unified picker.
 
 instill pick --overwrite
-    Open the complete five-type picker and replace the entire project selection
-    after confirmation. Requires APM 0.35.0+; positional names and --remove are
+    Open the complete four-type picker and replace the entire project selection
+    after confirmation. Requires APM 1.0.2+; positional names and --remove are
     not allowed. User-global configuration is not rewritten.
 
 instill pick --type <type> --remove name...
     Remove typed entries by name.
 
 instill sync
-    Run apm install and apm compile for the current project, then copy
-    OpenCode plugin files into .opencode/plugins/instill-<package>-<file>.
+    Run apm install and apm compile for the current project, then reconcile
+    Pi/OMP extension wiring, hook indexes, and the OMP MCP overlay.
 
 instill status
-    Show selected typed entries and drift against copied .apm content.
+    Grouped diagnostics: Library vs manifest, Install & lock state, and
+    Pi/OMP overlays. Informational findings exit 0; --portable is the strict gate.
 
 instill library scan
     Scan the configured Library catalog and write typed CSV catalogs.
@@ -75,15 +98,26 @@ instill library show --type <type> [--filter substring]
 instill library add --type <type> ...
     Add a typed catalog entry.
     MCP only: --default-enabled=true|false sets optional initial state.
+instill library add skill-repo <owner/repo> --name <namespace>
+    Register a skill repository; members become <namespace>/<skill> entries.
+instill library add plugin-marketplace <owner/repo>
+    Register a plugin marketplace (ephemeral snapshot; direct {git, path, ref}).
+
+instill library update --type <type> --name <name>
+    Review-gated refresh of a skill, plugin, skill-repo, or plugin-marketplace.
+    --all refreshes every eligible remote source.
 
 instill import old-instill|graft|claude|directory <path>
     Import legacy or external state into the Library catalog and apm.yml.
 
 instill add-hooks
-    Add `instill sync` as the Claude Code SessionStart hook.
+    Pi/OMP-only: write .pi/extensions/instill-sync.ts and/or
+    .omp/extensions/instill-sync.ts (session_start extension running
+    instill sync), tracked in the extension ledger. Silent no-op (exit 0)
+    when stdin is not a TTY; never touches Claude configuration.
 
 instill bootstrap
-    Ensure the external apm CLI is available.
+    Ensure the external apm CLI is available and meets the 1.0.2 floor.
 ```
 
 Hidden legacy commands such as `check-skills`, `show-library`, and `categorize`
@@ -97,6 +131,14 @@ exist only for migration guidance and MUST NOT mutate project or library state.
 | File | `~/.config/instill/config.json` -> `library_path` |
 | Env fallback | `SKILL_LIBRARY_PATH` for migration compatibility only |
 | TTY prompt | written to config file on first run |
+
+## Version Floors
+
+| Component | Minimum |
+|-----------|---------|
+| APM | 1.0.2 |
+| Pi | 1.10.0 |
+| OMP | 19.8.6 |
 
 ## Exit Codes
 
@@ -117,12 +159,12 @@ internal/cli/                   Cobra command wiring with commandConfig injectio
   pick_skills.go                pick command
   sync.go                       sync command
   status.go                     status command
-  library.go                    library scan/add/show commands
+  library.go                    library scan/add/show/update commands
   import.go                     legacy/external import commands
   add_hooks.go                  add-hooks command
 internal/instill/               pure domain logic
   apm_manifest.go               APMManifest, MCPDependency, apm.yml read/write
-  apm_runner.go                 external apm/brew command runner
+  apm_runner.go                 external apm/brew command runner; MinAPMVersion 1.0.2
   catalog.go                    typed CSV catalog load/write/scan
   config.go                     ResolveLibraryPath; INSTILL_LIBRARY_PATH precedence
   init_project.go               InitProject; apm.yml initialization
@@ -131,18 +173,23 @@ internal/instill/               pure domain logic
   project_selection_apply.go  ApplyProjectSelection; complete selection replacement
   project_overwrite*.go       project-local reset and package MCP reconciliation
   sync.go                       SyncProject and status orchestration
-  opencode_plugins.go           reconcileOpenCodePlugins; .opencode/plugins/instill-* copies
+  pi_omp_mcp.go                 OMP MCP reconciliation (.omp/mcp.json, .omp/.instill-mcp.json)
+  extensions.go                 Pi/OMP extension wiring, ledgers, hook indexes
+  targets.go                    target projection; x-instill.targets, omp backing
   import.go                     old instill, graft, Claude, directory importers
-  add_hooks.go                  AddHooks; installs instill sync hook
+  add_hooks.go                  AddHooks; Pi/OMP instill-sync.ts session_start extension
   errors.go                     ExitError; NewExitError(); ExitCode()
   atomic.go                     writeFileAtomic()
+test/contracts/                 RED contract tests (docs_cutover.py and friends)
+test/contracts-runtime/         Tier 3 real-harness smoke (mise run contracts-runtime)
 ```
 
 ## Design Notes
 
-- instill owns the curated Library catalog and picker UX.
+- instill owns the curated Library catalog, picker UX, and the Pi/OMP overlays
+  (extension wiring, declarative hook indexes, and the OMP MCP ledger).
 - APM owns dependency resolution, lockfile updates, security scanning, install,
-  compile, and harness rendering.
+  compile, and harness rendering, including `.pi/mcp.json`.
 - Library-only commands MUST NOT bootstrap or invoke APM.
 - Project APM commands MUST ensure APM is available before acting.
 - All manifest, config, catalog, and settings writes use atomic writes.
@@ -150,3 +197,7 @@ internal/instill/               pure domain logic
   process-global standard streams.
 - New tests and docs SHOULD use `INSTILL_LIBRARY_PATH`. Use `SKILL_LIBRARY_PATH`
   only when testing migration fallback behavior.
+- Runtime smoke: `mise run contracts-runtime` (Tier 3) runs
+  `test/contracts-runtime/{omp,pi}_smoke.py` against installed Pi/OMP binaries;
+  `CONTRACTS_HARNESS=omp|pi|both` (default both) selects the harness, and it
+  fails loudly with exit 2 when a binary is missing or below floor.

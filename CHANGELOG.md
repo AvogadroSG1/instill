@@ -6,16 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Breaking
+
+- **APM 1.0.2 is now the required floor.** Instill delegates package retrieval, lock state, security scanning, and harness rendering to APM 1.0.2 or newer; `instill bootstrap` and every project command refuse older APM. Pi 1.10.0 and OMP 19.8.6 are the supported harness floors, reported as grouped diagnostics by `instill status` (informational findings exit 0; `--portable` is the strict gate).
+- **Pi/OMP MCP rendering is split by ownership.** `.pi/mcp.json` is APM-owned entirely (native Pi rendering in APM 1.0.2). `.omp/mcp.json` plus the `.omp/.instill-mcp.json` MCP ledger are Instill-owned and reconciled only from self-defined `dependencies.mcp`. The pi-mcp-adapter integration and the APM 0.39.0 remote-MCP shape table / overwrite-verification contract are retired (ADR 0011).
+- **OMP is instill-owned only.** OMP is persisted under `x-instill.targets`, never in top-level `targets:`, and is backed by a synthesized `agent-skills` APM target when no other `.agents/skills` target is present. OMP-only projects install with `apm install --only=apm` (when MCP dependencies are present) followed by `apm compile --target pi`, and failing audit checks are waived by the OMP-only audit waiver.
+- **The Prompt Library entry type is retired.** Model prompts as Skills instead; `pick --type prompt` and `prompts/` catalogs are gone. Library entries are now only Skill, Plugin, MCP Server, and Instruction.
+- **Project discovery is current-directory only.** Instill looks for `apm.yml` in the current directory and never walks up to a parent.
+- **Plugin marketplaces no longer keep a local mirror.** Registration takes an ephemeral Git snapshot and emits direct `{git, path, ref}` dependencies into `apm.yml`; `plugins/marketplaces/` is no longer written.
+- **Sync is manifest-read-only.** `instill sync` never writes `apm.yml` and never advances pins. The former OpenCode plugin copy is retired; Sync leaves pre-existing `.opencode/plugins/instill-*` files untouched.
+- **`instill add-hooks` is Pi/OMP-only.** It writes `.pi/extensions/instill-sync.ts` and/or `.omp/extensions/instill-sync.ts` (a `session_start` extension running `instill sync`, tracked in the extension ledger) and never touches Claude configuration. Non-TTY stdin is a silent exit-0 no-op.
+
 ### Added
 
-- Interactive skill picker with category pane (`skill_picker.go`)
-- `categories.go`: `LoadCategories`, `LoadCategoriesWithWarnings`, `CategoryForSkill` — reads `.categories.json` from the library root to group skills in the TUI
-- `add-hooks` command: registers `instill check-skills` as a Claude Code `SessionStart` hook in `.claude/settings.json`
-- `instill sync` copies OpenCode plugin files from each `dependencies.apm` package's `opencode/plugins/` directory into `.opencode/plugins/instill-<package>-<file>` when `opencode` is a target, removes stale `instill-*` copies, and reports the count as `N opencode plugins` in the sync summary
-- Per-MCP optional `default_enabled` catalog/marker metadata and `library add --default-enabled`, applying initial OpenCode/Codex/Claude/Pi state only to genuinely new server names while preserving each harness's existing choice.
-- MCP catalog entries now support HTTP/SSE `headers`, including environment-variable placeholders, through catalog markers, APM dependencies, and Pi configuration.
-- Plugin marketplace imports now accept Claude and Codex indexes, preserve the selected format for updates, and recognize portable and compatibility Codex plugin manifests.
-- `instill pick --overwrite` replaces the complete five-type project selection and reconciles project-local target output, removing manual entries and stale output outside the selection. It requires APM 0.35.0+ and does not rewrite user-global configuration or unrelated project configuration keys.
+- Pi/OMP extension and hook ownership: `instill sync` and `instill pick` reconcile relative symlinks (copy fallback only when symlink creation fails) into `.pi/extensions/`, `.omp/extensions/`, and `.omp/hooks/{pre,post}/`, record managed paths in committed `.pi/.instill-extensions.json` / `.omp/.instill-extensions.json` extension ledgers, and project declarative JSON hooks into `.pi/.instill-hooks.json` / `.omp/.instill-hooks.json` for the `pi-omp-hooks-bridge` bundle (ADR 0010, ADR 0012).
+- Skill repositories: `instill library add skill-repo <repo> --name <namespace>` catalogs a repository's Skills as `<namespace>/<skill>` entries tracked in `skills/skill-repos.json`; `instill library update skill-repo <namespace>` refreshes the whole repository together, with `--accept-move` for subpath moves.
+- Review-gated library updates: single entry, atomic marketplaces, and skill-repo refreshes, plus `instill library update --all`.
+- `mise run contracts-runtime`: Tier 3 real-harness smoke against installed Pi/OMP binaries (`CONTRACTS_HARNESS=omp|pi|both`, default both), failing loudly with exit 2 when a binary is missing or below floor.
+- `instill status` grouped diagnostics (Library vs manifest / Install & lock state / Pi/OMP overlays) with a `--portable` strict gate.
 
 ### Changed
 
@@ -30,7 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directly at that level, followed by deeper folders as drill-in subcategories
 - `init` now accepts `--skills` flag for headless initialization without launching the TUI
 - Skill names are always normalized (deduped + sorted) before writing the manifest
-- Pi activation is directory-based (`.pi/`), not an APM target selection; legacy `pi` targets migrate, and Pi-only projects use `agent-skills` plus APM package-only installation.
+- Pi is a native APM target; OMP-only projects use `agent-skills` plus APM package-only installation (`--only=apm`) and `apm compile --target pi`.
 - MCP installs preserve existing native flags/omissions across APM entry replacement, restore pre-existing OpenCode/Codex choices after partial failures, and serialize shared Claude project-toggle updates without changing approval/trust settings.
 - `library scan` accepts client-style `mcpServers` wrappers in MCP config
   markers, selects the server matching the containing directory, and uses
@@ -40,9 +48,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `instill pick --overwrite` accepts HTTP MCP output without runtime environment declarations and recognizes Gemini's `httpUrl` and Antigravity's `serverUrl` (or legacy `httpUrl`) endpoints.
-- `instill pick --overwrite` verifies MCP headers resolved at install time by Gemini, Antigravity, and older APM versions of Claude against the current environment, without relaxing lockfile verification.
-- `instill pick --overwrite` verifies native SSE MCP output from APM 0.39.0 and rejects SSE selections for Codex or Antigravity before changing project files.
+- `instill pick --overwrite` now verifies the project against `apm audit --ci` before declaring success, with the OMP-only audit waiver for OMP-only projects.
+
+### Upgrade
+
+Existing projects must use the clean-slate recipe: upgrade APM to 1.0.2 or newer, Pi to 1.10.0 or newer, and OMP to 19.8.6 or newer; remove Prompt and legacy `source=git` plugin catalog rows; delete `apm.yml`, `apm.lock.yaml`, and the Instill-owned Pi/OMP overlays; then re-run `instill init`, `instill pick`, and `instill sync`. See the README's "Upgrading: Clean-Slate Recipe" section.
 
 ## [0.1.0] - 2026-01-01
 
@@ -51,7 +61,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `init` command: initialize `.claude/skill-manifest.json` and `.claude/skills/` symlink directory; adds `.claude/skills/` to `.gitignore` automatically
 - `pick-skills` command: add or remove skills from the manifest; interactive TUI (Bubbletea) or headless via positional args / `--remove` flag
 - `check-skills` command: reconcile `.claude/skills/` symlinks with the manifest; removes stale symlinks and creates missing ones
-- `show-library` command: list all skills in the configured library; `--filter` flag for substring search; annotates selected skills when run inside a project
+- `show-library` command: list skills from the configured library; `--filter` flag for substring search; annotates selected skills when run inside a project
 - Config resolution: `SKILL_LIBRARY_PATH` env var → `~/.config/instill/config.json` → interactive TTY prompt
 - Atomic writes for all manifest and config files (write `.tmp`, rename)
 - Exit codes: 0 success, 1 general, 2 environment, 3 filesystem
