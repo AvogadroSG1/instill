@@ -73,6 +73,8 @@ def check_pi_only(binary, base, apm_bin, failures):
     expect(not (ws.proj / ".omp").exists(), "pi-only writes no .omp/", failures)
     expect("pi --approve" in result.stdout + result.stderr, "pi-only pick prints workspace-trust warning", failures)
     expect("targets:\n  - pi" in (ws.proj / "apm.yml").read_text(), "pi-only apm.yml targets: [pi]", failures)
+    result = ws.run(binary, "status")
+    expect(result.returncode == 0, f"pi-only status rc=0 (got {result.returncode}: {result.stderr})", failures)
 
 
 def check_omp_only(binary, base, apm_bin, failures):

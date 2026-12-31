@@ -155,6 +155,25 @@ def check_bridge_suppresses_warning(binary, base, apm_bin, failures):
     expect((ws.proj / ".pi" / ".instill-hooks.json").is_file(), "JSON-only package hooks still indexed with bridge present", failures)
 
 
+def check_omp_extension_routing(binary, base, apm_bin, failures):
+    ws = make_workspace(base, "omp-routing", apm_bin)
+    seed_skill(ws.lib, "docker", "Docker skill")
+    scan_library(ws, binary)
+    _manifest(ws)
+    _seed_bundle(ws, "omp-bundle", {"omp/extensions/omp-only.ts": "// omp only\n"})
+    result = ws.run(binary, "sync")
+    expect(result.returncode == 0, f"omp routing sync rc=0 (got {result.returncode}: {result.stderr})", failures)
+    link = ws.proj / ".omp" / "extensions" / "omp-only.ts"
+    expect(link.is_symlink(), "omp/extensions/** routes to .omp/extensions", failures)
+    if link.is_symlink():
+        expect(
+            link.readlink().as_posix() == "../../.agents/skills/omp-bundle/omp/extensions/omp-only.ts",
+            "omp symlink target is project-relative",
+            failures,
+        )
+    expect(not (ws.proj / ".pi" / "extensions" / "omp-only.ts").exists(), "omp/extensions/** does not leak into .pi/", failures)
+
+
 def check_prune(binary, base, apm_bin, failures):
     ws = make_workspace(base, "prune", apm_bin)
     seed_skill(ws.lib, "docker", "Docker skill")
@@ -221,6 +240,7 @@ def main() -> int:
     check_bundle_symlink_suppression(binary, base, apm_bin, failures)
     check_hook_index(binary, base, apm_bin, failures)
     check_bridge_suppresses_warning(binary, base, apm_bin, failures)
+    check_omp_extension_routing(binary, base, apm_bin, failures)
     check_prune(binary, base, apm_bin, failures)
     check_add_hooks_pty(binary, base, apm_bin, failures)
     check_add_hooks_no_target(binary, base, apm_bin, failures)

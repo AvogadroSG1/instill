@@ -203,6 +203,32 @@ def check_adoption(binary, base, apm_bin, failures):
     expect("adopted existing symlink: .pi/extensions/new-bundle.ts" in result.stdout, "correct pre-placed symlink is adopted", failures)
 
 
+def check_mcp_adapter_preserved(binary, base, apm_bin, failures):
+    ws = make_workspace(base, "mcp-adapter", apm_bin)
+    seed_skill(ws.lib, "docker", "Docker skill")
+    scan_library(ws, binary)
+    _manifest(
+        ws,
+        "name: proj\n"
+        'version: "0.1.0"\n'
+        "targets: [pi]\n"
+        "dependencies:\n"
+        "  apm:\n"
+        f"    - {ws.lib}/skills/docker\n"
+        "  mcp:\n"
+        "    - name: local-db\n"
+        "      transport: stdio\n"
+        "      registry: false\n"
+        "      command: sqlite-mcp\n",
+    )
+    adapter = ws.proj / ".pi" / "mcp-adapter.json"
+    write_text(adapter, '{"sentinel":"adapter"}')
+    result = ws.run(binary, "sync")
+    expect(result.returncode == 0, f"mcp-adapter sync rc=0 (got {result.returncode}: {result.stderr})", failures)
+    expect(adapter.read_text() == '{"sentinel":"adapter"}', "sync leaves .pi/mcp-adapter.json untouched", failures)
+    expect("legacy .pi/mcp-adapter.json found" in result.stdout + result.stderr, "sync warns about legacy mcp-adapter.json", failures)
+
+
 def main() -> int:
     binary = sys.argv[1]
     apm_bin = find_apm_bin((1, 0, 2))
@@ -217,6 +243,7 @@ def main() -> int:
     check_collision_non_tty(binary, base, apm_bin, failures)
     check_collision_pty_decline(binary, base, apm_bin, failures)
     check_adoption(binary, base, apm_bin, failures)
+    check_mcp_adapter_preserved(binary, base, apm_bin, failures)
     if failures:
         print(f"{len(failures)} Group 5 check(s) failed")
         return 1
