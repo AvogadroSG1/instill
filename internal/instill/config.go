@@ -13,10 +13,9 @@ import (
 )
 
 const (
-	envLibraryPath       = "INSTILL_LIBRARY_PATH"
-	legacyEnvLibraryPath = "SKILL_LIBRARY_PATH"
-	configDirName        = "instill"
-	configFileName       = "config.json"
+	envLibraryPath = "INSTILL_LIBRARY_PATH"
+	configDirName  = "instill"
+	configFileName = "config.json"
 )
 
 type ConfigResolverOptions struct {
@@ -25,15 +24,13 @@ type ConfigResolverOptions struct {
 }
 
 type configFile struct {
-	LibraryPath string `json:"library_path"`
+	LibraryPath    string   `json:"library_path"`
+	DefaultTargets []string `json:"default_targets,omitempty"`
 }
 
 // ResolveLibraryPath resolves and validates the configured skill library path.
 func ResolveLibraryPath(opts ConfigResolverOptions) (string, error) {
 	if value := strings.TrimSpace(os.Getenv(envLibraryPath)); value != "" {
-		return requireLibrary(value)
-	}
-	if value := strings.TrimSpace(os.Getenv(legacyEnvLibraryPath)); value != "" {
 		return requireLibrary(value)
 	}
 
@@ -184,4 +181,26 @@ func IsTerminal(file *os.File) bool {
 		return false
 	}
 	return term.IsTerminal(int(file.Fd()))
+}
+
+// DefaultTargets reads default_targets from the global config, read-only.
+// A missing config or missing field yields no targets. Malformed JSON is
+// an error so a typo is not silently ignored.
+func DefaultTargets() ([]string, error) {
+	path, err := userConfigPath()
+	if err != nil {
+		return nil, NewExitError(ExitEnvironment, fmt.Sprintf("error: cannot resolve config path: %v", err))
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // Config path is resolved from the user's home directory by userConfigPath.
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, NewExitError(ExitEnvironment, fmt.Sprintf("error: cannot read config: %v", err))
+	}
+	var config configFile
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, NewExitError(ExitEnvironment, fmt.Sprintf("error: malformed config: %v", err))
+	}
+	return normalizeStringSlice(config.DefaultTargets), nil
 }

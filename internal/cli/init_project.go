@@ -8,8 +8,6 @@ import (
 )
 
 func newInitProjectCommand(cfg commandConfig) *cobra.Command {
-	var force bool
-	var skillsCSV string
 	var targetsCSV string
 
 	command := &cobra.Command{
@@ -21,8 +19,8 @@ func newInitProjectCommand(cfg commandConfig) *cobra.Command {
 			if cwd == "" {
 				cwd = "."
 			}
-			if instill.HasAPMManifest(cwd) && !force {
-				return instill.NewExitError(instill.ExitGeneral, "error: manifest already exists; use --force to reinitialize")
+			if instill.HasAPMManifest(cwd) {
+				return instill.NewExitError(instill.ExitGeneral, "error: manifest already exists")
 			}
 
 			libraryPath, err := instill.ResolveLibraryPath(instill.ConfigResolverOptions{
@@ -41,20 +39,12 @@ func newInitProjectCommand(cfg commandConfig) *cobra.Command {
 			targetsFlagProvided := cmd.Flags().Changed("targets")
 			targets := parseCSV(targetsCSV)
 
-			skills := parseCSV(skillsCSV)
-			if len(skills) == 0 && (force || !instill.HasAPMManifest(cwd)) {
-				if !isTTY(cfg.stdin) {
-					return instill.NewExitError(instill.ExitEnvironment, "error: pick TUI requires a terminal")
-				}
-			}
-
-			runTargetPicker := cfg.targetPicker
-			if runTargetPicker == nil {
-				runTargetPicker = instill.RunTargetPickerTUI
-			}
-
 			var selectTargets func([]string) ([]string, error)
 			if !targetsFlagProvided && isTTY(cfg.stdin) {
+				runTargetPicker := cfg.targetPicker
+				if runTargetPicker == nil {
+					runTargetPicker = instill.RunTargetPickerTUI
+				}
 				selectTargets = func(detected []string) ([]string, error) {
 					selected, confirmed, err := runTargetPicker(instill.TargetPickerOptions{
 						Available: instill.DefaultAvailableTargets,
@@ -77,36 +67,15 @@ func newInitProjectCommand(cfg commandConfig) *cobra.Command {
 			return instill.InitProject(instill.InitProjectOptions{
 				Root:          cwd,
 				LibraryPath:   libraryPath,
-				Skills:        skills,
 				Targets:       targets,
 				TargetsSet:    targetsFlagProvided,
-				Force:         force,
 				Runner:        cfg.runner,
 				Stdout:        cfg.stdout,
 				SelectTargets: selectTargets,
-				SelectSkills: func() (instill.InitialSkillSelectionPlan, bool, error) {
-					if len(skills) > 0 {
-						return instill.InitialSkillSelectionPlan{Skills: skills}, true, nil
-					}
-					runPicker := cfg.initPicker
-					if runPicker == nil {
-						runPicker = instill.SelectInitialSkillsTUI
-					}
-					return runPicker(instill.PickSkillsTUIOptions{
-						LibraryPath: libraryPath,
-						Stdin:       cfg.stdin,
-						Stdout:      cfg.stdout,
-						Stderr:      cfg.stderr,
-						Runner:      cfg.runner,
-						IsTTY:       isTTY,
-					})
-				},
 			})
 		},
 	}
 
-	command.Flags().BoolVar(&force, "force", false, "overwrite an existing manifest")
-	command.Flags().StringVar(&skillsCSV, "skills", "", "comma-separated skills to add without launching the TUI")
 	command.Flags().StringVar(&targetsCSV, "targets", "", "comma-separated target agents to configure without prompting")
 	return command
 }

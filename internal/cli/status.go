@@ -6,7 +6,8 @@ import (
 )
 
 func newStatusCommand(cfg commandConfig) *cobra.Command {
-	return &cobra.Command{
+	var portable bool
+	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Report project drift against the library",
 		Args:  cobra.NoArgs,
@@ -34,7 +35,10 @@ func newStatusCommand(cfg commandConfig) *cobra.Command {
 				LibraryPath: libraryPath,
 				Runner:      cfg.runner,
 				Stdout:      cfg.stdout,
+				Portable:    portable,
 			})
 		},
 	}
+	cmd.Flags().BoolVar(&portable, "portable", false, "Fail on dependencies that are not portable across machines")
+	return cmd
 }

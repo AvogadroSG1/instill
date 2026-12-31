@@ -39,7 +39,6 @@ setup() {
   [ -f "$INSTILL_LIBRARY_PATH/skills/catalog.csv" ]
   [ -f "$INSTILL_LIBRARY_PATH/mcp/catalog.csv" ]
   [ -f "$INSTILL_LIBRARY_PATH/instructions/catalog.csv" ]
-  [ -f "$INSTILL_LIBRARY_PATH/prompts/catalog.csv" ]
   [[ "$(cat "$INSTILL_LIBRARY_PATH/skills/catalog.csv")" == *"docker,,docker/SKILL.md"* ]]
   [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *"local-db,stdio,local-db-mcp"* ]]
 }
@@ -49,8 +48,7 @@ setup() {
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
-
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [ ! -e .claude/skill-manifest.json ]
@@ -58,17 +56,23 @@ setup() {
   [[ "$(cat apm.yml)" == *"name: project"* ]]
   [[ "$(cat apm.yml)" == *"version: 0.1.0"* ]]
   [[ "$(cat apm.yml)" == *"dependencies:"* ]]
+  [[ "$(cat apm.yml)" == *"apm: []"* ]]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
   [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/skills/docker"* ]]
 }
 
 @test "pick copies typed local content and sync reports APM-backed counts" {
   make_skill docker
   make_instruction python-rules
-  make_prompt debug
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" pick --type instruction python-rules
@@ -76,14 +80,9 @@ setup() {
   [ -f .apm/instructions/python-rules.instructions.md ]
   [[ "$(cat .apm/instructions/python-rules.instructions.md)" == *"python-rules instruction"* ]]
 
-  run "$INSTILL_BIN" pick --type prompt debug
-  [ "$status" -eq 0 ]
-  [ -f .apm/prompts/debug.prompt.md ]
-  [[ "$(cat .apm/prompts/debug.prompt.md)" == *"debug prompt"* ]]
-
   run "$INSTILL_BIN" sync
   [ "$status" -eq 0 ]
-  [[ "$output" == *"ok: synced 1 skills, 0 plugins, 0 mcp servers, 1 instructions, 1 prompts"* ]]
+  [[ "$output" == *"ok: synced"* ]]
 }
 
 @test "sync deploys skill supporting files to shared .agents/skills" {
@@ -92,7 +91,10 @@ setup() {
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude,codex
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -107,11 +109,9 @@ setup() {
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --force --skills ""
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"error: pick TUI requires a terminal"* ]]
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
 
-  printf 'dependencies: {}\n' > apm.yml
   run "$INSTILL_BIN" pick --type mcp local-db
 
   [ "$status" -eq 0 ]
@@ -213,36 +213,22 @@ YAML
   [[ "$manifest" == *"io.example/opaque"* ]]
 }
 
-@test "add-hooks registers instill sync and replaces legacy managed hook" {
+@test "add-hooks writes pi instill-sync extension and leaves claude settings untouched" {
   make_project
   mkdir -p .claude
-  printf 'dependencies: {}\n' > apm.yml
+  printf 'targets:\n  - pi\ndependencies: {}\n' > apm.yml
   printf '{"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"instill check-skills"}]}]}}\n' > .claude/settings.json
 
   run bash -c 'if script -q /dev/null true >/dev/null 2>&1; then script -q /dev/null "$1" add-hooks; else script -q -e -c "$1 add-hooks" /dev/null; fi' _ "$INSTILL_BIN"
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"added SessionStart hook: instill sync"* ]]
-  [[ "$(cat .claude/settings.json)" == *"instill sync"* ]]
-  [[ "$(cat .claude/settings.json)" != *"instill check-skills"* ]]
+  [[ "$output" == *"added instill-sync extension: .pi/extensions/instill-sync.ts"* ]]
+  [[ "$(cat .pi/extensions/instill-sync.ts)" == *"session_start"* ]]
+  [[ "$(cat .pi/extensions/instill-sync.ts)" == *"instill sync"* ]]
+  [[ "$(cat .pi/.instill-extensions.json)" == *".pi/extensions/instill-sync.ts"* ]]
+  [[ "$(cat .claude/settings.json)" == *"instill check-skills"* ]]
+  [ ! -e .omp/extensions/instill-sync.ts ]
 }
-
-@test "legacy check-skills exits with migration guidance and does not mutate state" {
-  make_skill docker
-  make_project
-  write_legacy_manifest '{"skills":["docker"]}'
-  ln -s /legacy/orphan .claude/skills/orphan
-  before="$(cat .claude/skill-manifest.json)"
-
-  run "$INSTILL_BIN" check-skills
-
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"check-skills has been replaced by 'instill sync'"* ]]
-  [ "$(cat .claude/skill-manifest.json)" = "$before" ]
-  [ ! -e .claude/skills/docker ]
-  [ "$(readlink .claude/skills/orphan)" = "/legacy/orphan" ]
-}
-
 @test "full init pick sync flow creates all expected artifacts" {
   make_skill docker
   make_skill golang-testing
@@ -252,11 +238,15 @@ YAML
   make_project
   scan_library
 
-  # Init with one skill
-  run "$INSTILL_BIN" init --skills docker
+  # Init writes a bare manifest; pick adds the first skill.
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [[ "$(cat apm.yml)" == *"name: project"* ]]
+  [[ "$(cat apm.yml)" == *"apm: []"* ]]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
   [[ "$(cat apm.yml)" == *"docker"* ]]
 
   # Pick additional skill
@@ -273,11 +263,6 @@ YAML
   run "$INSTILL_BIN" pick --type instruction python-rules
   [ "$status" -eq 0 ]
   [ -f .apm/instructions/python-rules.instructions.md ]
-
-  # Pick prompt
-  run "$INSTILL_BIN" pick --type prompt debug
-  [ "$status" -eq 0 ]
-  [ -f .apm/prompts/debug.prompt.md ]
 
   # Sync exercises apm install + compile
   run "$INSTILL_BIN" sync
@@ -311,12 +296,16 @@ YAML
   make_project
   scan_library
 
-  # Init with one skill via non-interactive flag
-  run "$INSTILL_BIN" init --skills docker
+  # Init writes a bare manifest; pick adds the first skill.
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [[ "$(cat apm.yml)" == *"name: project"* ]]
-  [[ "$(cat apm.yml)" == *"version: 0.1.0"* ]]
+  [[ "$(cat apm.yml)" == *'version: "0.1.0"'* ]]
+  [[ "$(cat apm.yml)" == *"apm: []"* ]]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
   [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/skills/docker"* ]]
 
   # Pick one MCP server
@@ -331,12 +320,6 @@ YAML
   [ -f .apm/instructions/python-rules.instructions.md ]
   [[ "$(cat .apm/instructions/python-rules.instructions.md)" == *"python-rules"* ]]
 
-  # Pick one prompt
-  run "$INSTILL_BIN" pick --type prompt debug
-  [ "$status" -eq 0 ]
-  [ -f .apm/prompts/debug.prompt.md ]
-  [[ "$(cat .apm/prompts/debug.prompt.md)" == *"debug"* ]]
-
   # Sync exercises apm install + compile
   run "$INSTILL_BIN" sync
   [ "$status" -eq 0 ]
@@ -348,135 +331,8 @@ YAML
   [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/skills/docker"* ]]
   [[ "$(cat apm.yml)" == *"name: local-db"* ]]
   [[ "$(cat apm.yml)" == *"name: project"* ]]
-  [[ "$(cat apm.yml)" == *"version: 0.1.0"* ]]
+  [[ "$(cat apm.yml)" == *'version: "0.1.0"'* ]]
 }
-
-# ──────────────────────────────────────────────────────────────────────────────
-# E2E: import old-instill migrates legacy manifest and removes artifacts
-# ──────────────────────────────────────────────────────────────────────────────
-
-@test "import old-instill migrates legacy manifest and removes artifacts" {
-  make_skill docker
-  make_project
-  scan_library
-
-  # Set up legacy state: manifest + symlink + settings.local.json
-  mkdir -p .claude/skills
-  printf '{"skills":["docker"]}\n' > .claude/skill-manifest.json
-  ln -s "$INSTILL_LIBRARY_PATH/skills/docker" .claude/skills/docker
-  printf '{"permissions":{"allow":["Skill(docker)"]}}\n' > .claude/settings.local.json
-
-  run "$INSTILL_BIN" import old-instill
-  [ "$status" -eq 0 ]
-
-  # Catalog updated with skill entry
-  [ -f "$INSTILL_LIBRARY_PATH/skills/catalog.csv" ]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/skills/catalog.csv")" == *"docker"* ]]
-
-  # apm.yml created with skill dependency
-  [ -f apm.yml ]
-  [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/skills/docker"* ]]
-
-  # Legacy artifacts removed
-  [ ! -e .claude/skill-manifest.json ]
-  [ ! -e .claude/skills/docker ]
-  [ ! -e .claude/settings.local.json ]
-}
-
-# ──────────────────────────────────────────────────────────────────────────────
-# E2E: import graft migrates mcp servers and removes graft.lock
-# ──────────────────────────────────────────────────────────────────────────────
-
-@test "import graft migrates mcp servers and removes graft.lock" {
-  make_project
-
-  # Set up graft state
-  printf 'servers:\n  - local-db\n' > graft.lock
-  printf '{"mcpServers":{"local-db":{"command":"sqlite-mcp","args":["--db","dev.db"]}}}\n' > .mcp.json
-
-  run "$INSTILL_BIN" import graft
-  [ "$status" -eq 0 ]
-
-  # MCP catalog created in library
-  [ -f "$INSTILL_LIBRARY_PATH/mcp/catalog.csv" ]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *"local-db"* ]]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *"sqlite-mcp"* ]]
-
-  # Marker file created in library
-  [ -f "$INSTILL_LIBRARY_PATH/mcp/local-db/config.json" ]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/local-db/config.json")" == *"sqlite-mcp"* ]]
-
-  # apm.yml created with MCP dependency
-  [ -f apm.yml ]
-  [[ "$(cat apm.yml)" == *"name: local-db"* ]]
-  [[ "$(cat apm.yml)" == *"transport: stdio"* ]]
-  [[ "$(cat apm.yml)" == *"registry: false"* ]]
-  [[ "$(cat apm.yml)" == *"command: sqlite-mcp"* ]]
-  [[ "$(cat apm.yml)" == *"--db"* ]]
-
-  # graft.lock removed
-  [ ! -e graft.lock ]
-
-  # .mcp.json removed (all servers imported)
-  [ ! -e .mcp.json ]
-}
-
-# ──────────────────────────────────────────────────────────────────────────────
-# E2E: import claude imports mcp servers with redacted env
-# ──────────────────────────────────────────────────────────────────────────────
-
-@test "import claude imports mcp servers from claude config with redacted env" {
-  make_project
-
-  # Use CLAUDE_CONFIG_DIR to provide a test fixture
-  export CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/claude-config"
-  mkdir -p "$CLAUDE_CONFIG_DIR"
-  cat > "$CLAUDE_CONFIG_DIR/.claude.json" <<'FIXTURE'
-{
-  "mcpServers": {
-    "docs-search": {
-      "command": "docs-mcp",
-      "args": ["serve"],
-      "env": {"API_KEY": "secret-key-123", "REGION": "us-east-1"}
-    }
-  },
-  "projects": {
-    "/tmp/example": {
-      "mcpServers": {
-        "project-db": {"command": "sqlite-mcp", "args": ["--db", "app.db"]}
-      }
-    }
-  }
-}
-FIXTURE
-
-  run "$INSTILL_BIN" import claude
-  [ "$status" -eq 0 ]
-
-  # MCP catalog created with both servers
-  [ -f "$INSTILL_LIBRARY_PATH/mcp/catalog.csv" ]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *"docs-search"* ]]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *"project-db"* ]]
-
-  # Env values are redacted (placeholder form, not actual secrets)
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *'${API_KEY}'* ]]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *'${REGION}'* ]]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" != *"secret-key-123"* ]]
-
-  # Marker files created for each server
-  [ -f "$INSTILL_LIBRARY_PATH/mcp/docs-search/config.json" ]
-  [ -f "$INSTILL_LIBRARY_PATH/mcp/project-db/config.json" ]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/docs-search/config.json")" == *"docs-mcp"* ]]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/project-db/config.json")" == *"sqlite-mcp"* ]]
-
-  # Does NOT create apm.yml (library-only operation)
-  [ ! -e apm.yml ]
-}
-
-# ──────────────────────────────────────────────────────────────────────────────
-# E2E: import directory copies typed content and rebuilds all catalogs
-# ──────────────────────────────────────────────────────────────────────────────
-
 @test "import directory copies typed content and rebuilds all catalogs" {
   make_project
 
@@ -491,9 +347,6 @@ FIXTURE
   mkdir -p "$SOURCE/my-instruction"
   printf '# Follow these rules\n' > "$SOURCE/my-instruction/INSTRUCTION.md"
 
-  mkdir -p "$SOURCE/my-prompt"
-  printf '# Debug prompt\n' > "$SOURCE/my-prompt/PROMPT.md"
-
   run "$INSTILL_BIN" import directory "$SOURCE"
   [ "$status" -eq 0 ]
 
@@ -501,20 +354,17 @@ FIXTURE
   [ -f "$INSTILL_LIBRARY_PATH/skills/my-skill/SKILL.md" ]
   [ -f "$INSTILL_LIBRARY_PATH/mcp/my-mcp/config.json" ]
   [ -f "$INSTILL_LIBRARY_PATH/instructions/my-instruction/INSTRUCTION.md" ]
-  [ -f "$INSTILL_LIBRARY_PATH/prompts/my-prompt/PROMPT.md" ]
 
   # All four catalogs rebuilt
   [ -f "$INSTILL_LIBRARY_PATH/skills/catalog.csv" ]
   [ -f "$INSTILL_LIBRARY_PATH/mcp/catalog.csv" ]
   [ -f "$INSTILL_LIBRARY_PATH/instructions/catalog.csv" ]
-  [ -f "$INSTILL_LIBRARY_PATH/prompts/catalog.csv" ]
 
   # Catalog contents reference the imported entries
   [[ "$(cat "$INSTILL_LIBRARY_PATH/skills/catalog.csv")" == *"my-skill"* ]]
   [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *"my-mcp"* ]]
   [[ "$(cat "$INSTILL_LIBRARY_PATH/mcp/catalog.csv")" == *"my-mcp-server"* ]]
   [[ "$(cat "$INSTILL_LIBRARY_PATH/instructions/catalog.csv")" == *"my-instruction"* ]]
-  [[ "$(cat "$INSTILL_LIBRARY_PATH/prompts/catalog.csv")" == *"my-prompt"* ]]
 
   # Does NOT create apm.yml (library-only operation)
   [ ! -e apm.yml ]
@@ -529,7 +379,10 @@ FIXTURE
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -550,7 +403,10 @@ FIXTURE
 
   install_fake_apm_claude_only
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -559,54 +415,6 @@ FIXTURE
   [ -f .claude/.apm-compiled ]
   [ ! -f .agents/.apm-installed ]
 }
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Multi-harness: import old-instill removes symlinks from both harness dirs
-# ──────────────────────────────────────────────────────────────────────────────
-
-@test "import old-instill removes symlinks from both harness directories" {
-  make_skill docker
-  make_project
-  scan_library
-
-  write_legacy_manifest '{"skills":["docker"]}'
-  setup_dual_harness_legacy docker
-  printf '{"permissions":{"allow":["Skill(docker)"]}}\n' > .claude/settings.local.json
-
-  run "$INSTILL_BIN" import old-instill
-  [ "$status" -eq 0 ]
-
-  [ ! -e .claude/skills/docker ]
-  [ ! -e .agents/skills/docker ]
-  assert_no_legacy_symlinks .claude/skills
-  assert_no_legacy_symlinks .agents/skills
-}
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Multi-harness: import handles missing .agents/skills gracefully
-# ──────────────────────────────────────────────────────────────────────────────
-
-@test "import old-instill handles missing .agents/skills gracefully" {
-  make_skill docker
-  make_project
-  scan_library
-
-  write_legacy_manifest '{"skills":["docker"]}'
-  mkdir -p .claude/skills
-  ln -s "$INSTILL_LIBRARY_PATH/skills/docker" .claude/skills/docker
-  printf '{"permissions":{"allow":["Skill(docker)"]}}\n' > .claude/settings.local.json
-
-  run "$INSTILL_BIN" import old-instill
-  [ "$status" -eq 0 ]
-
-  [ ! -e .claude/skills/docker ]
-  [ ! -d .agents/skills ]
-}
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Multi-harness: init and pick work with both harness directories present
-# ──────────────────────────────────────────────────────────────────────────────
-
 @test "init and pick work with both harness directories present" {
   make_skill docker
   make_skill golang-testing
@@ -616,9 +424,12 @@ FIXTURE
 
   mkdir -p .claude .agents
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
+
+  run "$INSTILL_BIN" pick --type skill docker
+  [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" pick --type skill golang-testing
   [ "$status" -eq 0 ]
@@ -646,7 +457,7 @@ FIXTURE
 
   mkdir -p .claude .codex
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
 
@@ -656,10 +467,10 @@ FIXTURE
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Targets: sync adds targets to existing manifest missing them
+# Targets: sync leaves manifest missing targets untouched
 # ──────────────────────────────────────────────────────────────────────────────
 
-@test "sync adds targets to existing manifest missing them" {
+@test "sync leaves manifest missing targets untouched" {
   make_skill docker
   make_project
   scan_library
@@ -669,13 +480,13 @@ FIXTURE
   printf 'name: project\nversion: 0.1.0\ndependencies:\n    apm:\n        - %s/skills/docker\n' "$INSTILL_LIBRARY_PATH" > apm.yml
 
   [[ "$(cat apm.yml)" != *"targets:"* ]]
+  before="$(cat apm.yml)"
 
   run "$INSTILL_BIN" sync
   [ "$status" -eq 0 ]
 
-  [[ "$(cat apm.yml)" == *"targets:"* ]]
-  [[ "$(cat apm.yml)" == *"claude"* ]]
-  [[ "$(cat apm.yml)" == *"codex"* ]]
+  [[ "$(cat apm.yml)" == "$before" ]]
+  [[ "$(cat apm.yml)" != *"targets:"* ]]
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -690,7 +501,10 @@ FIXTURE
   mkdir -p .claude .codex
   install_fake_apm_strict
 
-  run "$INSTILL_BIN" init --skills docker
+  run "$INSTILL_BIN" init
+  [ "$status" -eq 0 ]
+
+  run "$INSTILL_BIN" pick --type skill docker
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" sync
@@ -707,7 +521,7 @@ FIXTURE
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets codex,opencode,hermes,claude,antigravity --skills docker
+  run "$INSTILL_BIN" init --targets codex,opencode,hermes,claude,antigravity
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
 
@@ -719,15 +533,16 @@ FIXTURE
   [[ "$(cat apm.yml)" == *"antigravity"* ]]
 }
 
-@test "init rejects explicit pi target without writing a manifest" {
+@test "init accepts explicit pi target" {
   make_skill docker
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets pi --skills docker
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"pi MCP support is activated by the .pi directory"* ]]
-  [ ! -f apm.yml ]
+  run "$INSTILL_BIN" init --targets pi
+  [ "$status" -eq 0 ]
+  [[ "$(cat apm.yml)" == *"targets:"* ]]
+  [[ "$(cat apm.yml)" == *"pi"* ]]
+  [[ "$(cat apm.yml)" != *"x-instill"* ]]
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -739,7 +554,7 @@ FIXTURE
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets claude --skills docker
+  run "$INSTILL_BIN" init --targets claude
   [ "$status" -eq 0 ]
 
   run "$INSTILL_BIN" targets codex opencode hermes
@@ -762,7 +577,7 @@ FIXTURE
   make_project
   scan_library
 
-  run "$INSTILL_BIN" init --targets opencode --skills docker
+  run "$INSTILL_BIN" init --targets opencode
   [ "$status" -eq 0 ]
   [ -f apm.yml ]
   [[ "$(cat apm.yml)" == *"opencode"* ]]
@@ -776,13 +591,14 @@ FIXTURE
   [ "$status" -eq 0 ]
 
   catalog="$(cat "$INSTILL_LIBRARY_PATH/plugins/catalog.csv")"
-  [[ "$catalog" == *"mattpocock/mattpocock-skills,mattpocock,marketplaces/mattpocock/.claude-plugin/plugin.json,marketplace,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Matt Pocock skills"* ]]
-  [ ! -e "$INSTILL_LIBRARY_PATH/plugins/marketplaces/mattpocock/.git" ]
+  [[ "$catalog" == *"mattpocock/mattpocock-skills,mattpocock,.,git,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Matt Pocock skills,claude"* ]]
+  [ ! -e "$INSTILL_LIBRARY_PATH/plugins/marketplaces" ]
 
   printf 'name: project\nversion: 0.1.0\ndependencies: {}\n' > apm.yml
   run "$INSTILL_BIN" pick --type plugin mattpocock/mattpocock-skills
   [ "$status" -eq 0 ]
-  [[ "$(cat apm.yml)" == *"$INSTILL_LIBRARY_PATH/plugins/marketplaces/mattpocock"* ]]
+  [[ "$(cat apm.yml)" == *"git: https://github.com/mattpocock/skills.git"* ]]
+  [[ "$(cat apm.yml)" == *"ref: 3333333333333333333333333333333333333333"* ]]
 
   run "$INSTILL_BIN" library add plugin-marketplace mattpocock/skills
   [ "$status" -ne 0 ]
@@ -796,92 +612,5 @@ FIXTURE
   [ "$status" -eq 0 ]
 
   catalog="$(cat "$INSTILL_LIBRARY_PATH/plugins/catalog.csv")"
-  [[ "$catalog" == *"stack/stack,stack,marketplaces/stack/plugins/stack/.codex-plugin/plugin.json,marketplace,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Stack plugin,codex"* ]]
-}
-
-@test "APM 0.40 legacy plugin pick rolls back and installs when scoped" {
-  if [ -z "${INSTILL_REAL_APM_BIN:-}" ]; then
-    skip "INSTILL_REAL_APM_BIN is not set"
-  fi
-  [[ "$INSTILL_REAL_APM_BIN" = /* ]]
-  [ "$(basename "$INSTILL_REAL_APM_BIN")" = "apm" ]
-  [ -x "$INSTILL_REAL_APM_BIN" ]
-
-  export PATH="$(dirname "$INSTILL_REAL_APM_BIN"):$PATH"
-  export APM_HOME="$BATS_TEST_TMPDIR/apm-home"
-  export APM_CACHE_DIR="$BATS_TEST_TMPDIR/apm-cache"
-  export CODEX_HOME="$BATS_TEST_TMPDIR/codex-home"
-  export XDG_CONFIG_HOME="$BATS_TEST_TMPDIR/xdg-config"
-  export APM_PROGRESS="never"
-  export NO_COLOR="1"
-  mkdir -p "$APM_HOME" "$APM_CACHE_DIR" "$CODEX_HOME" "$XDG_CONFIG_HOME"
-
-  run apm --version
-  [ "$status" -eq 0 ]
-  [[ "$output" =~ (^|[[:space:]])v?0\.40\.0($|[[:space:]]) ]]
-
-  make_project
-  mkdir -p "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/.claude-plugin" \
-           "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/skills/scoped-probe" \
-           "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/hooks"
-  printf '%s\n' '{"name":"legacy-hooks","version":"1.0.0"}' > "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/.claude-plugin/plugin.json"
-  cat > "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/skills/scoped-probe/SKILL.md" <<'EOF'
----
-name: scoped-probe
-description: Scoped probe skill
----
-
-Scoped probe body.
-EOF
-  printf '%s\n' '{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo instill-legacy-hook-probe"}]}]}}' > "$INSTILL_LIBRARY_PATH/plugins/legacy-hooks/hooks/claude-hooks.json"
-  scan_library
-
-  cat > apm.yml <<'EOF'
-name: real-apm-test
-version: 0.1.0
-targets: [codex, agent-skills]
-dependencies:
-  apm: []
-  mcp: []
-EOF
-  cp -f apm.yml "$BATS_TEST_TMPDIR/apm.orig.yml"
-
-  # 1. Plain pick fails on legacy hook filename routing and rolls back apm.yml.
-  run "$INSTILL_BIN" pick --type plugin legacy-hooks
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"restored apm.yml"* ]]
-  [[ "$output" == *"hook filename target routing was removed"* ]]
-  cmp -s "$BATS_TEST_TMPDIR/apm.orig.yml" apm.yml
-  [ ! -e .agents/skills/scoped-probe/SKILL.md ]
-  [ ! -e .codex/hooks.json ]
-
-  # 2. Scoped pick succeeds, deploys shared skill, skips Codex hook, and stays idempotent.
-  run "$INSTILL_BIN" pick --type plugin --dep-targets agent-skills legacy-hooks
-  [ "$status" -eq 0 ]
-  [[ "$(cat apm.yml)" == *"path:"* ]]
-  [[ "$(cat apm.yml)" == *"agent-skills"* ]]
-  [ -f .agents/skills/scoped-probe/SKILL.md ]
-  [ ! -e .codex/hooks.json ]
-  legacy_dep_block="$(awk '/^dependencies:/{in_deps=1; next} /^[^[:space:]-]/{in_deps=0} in_deps{print}' apm.lock.yaml)"
-  [[ "$legacy_dep_block" == *"name: legacy-hooks"* ]]
-  target_subset="$(printf '%s\n' "$legacy_dep_block" | awk '/^[[:space:]]+target_subset:/{in_ts=1; next} in_ts && /^[[:space:]]+- /{sub(/^[[:space:]]+- /, ""); print; next} in_ts{exit}')"
-  [ "$target_subset" = "agent-skills" ]
-  cp -f apm.yml "$BATS_TEST_TMPDIR/apm.scoped.yml"
-
-  run "$INSTILL_BIN" pick --type plugin legacy-hooks
-  [ "$status" -eq 0 ]
-  cmp -s "$BATS_TEST_TMPDIR/apm.scoped.yml" apm.yml
-
-  run "$INSTILL_BIN" status
-  [ "$status" -eq 0 ]
-  [[ "$output" != *"available in library: plugin legacy-hooks"* ]]
-
-  run "$INSTILL_BIN" sync
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"1 plugins"* ]]
-  cmp -s "$BATS_TEST_TMPDIR/apm.scoped.yml" apm.yml
-
-  run "$INSTILL_BIN" pick --type plugin --remove legacy-hooks
-  [ "$status" -eq 0 ]
-  [[ "$(cat apm.yml)" != *"legacy-hooks"* ]]
+  [[ "$catalog" == *"stack/stack,stack,plugins/stack,git,https://github.com/mattpocock/skills.git,3333333333333333333333333333333333333333,Stack plugin,codex"* ]]
 }

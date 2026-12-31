@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +39,7 @@ type gitSnapshot struct {
 	url      string
 	runner   CommandRunner
 	executor *boundedGitExecutor
+	parsed   parsedGitRepository
 }
 
 // boundedGitExecutor runs git via exec.CommandContext so the bounded
@@ -135,13 +138,103 @@ func boundedContextError(ctx context.Context, url string) error {
 	return nil
 }
 
-func openGitSnapshot(ctx context.Context, repository string, runner CommandRunner) (*gitSnapshot, string, error) {
-	repository = strings.TrimSuffix(repository, ".git")
-	if !githubRepositoryPattern.MatchString(repository) {
-		return nil, "", NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo")
+// parsedGitRepository is the transport-independent identity of a repository
+// reference. cloneURL preserves the user's configured transport verbatim
+// (expanded to https://github.com/<owner>/<repo>.git for bare shorthand),
+// while host and repoPath form the canonical identity shared by every
+// transport that reaches the same repository.
+type parsedGitRepository struct {
+	host     string
+	port     string
+	repoPath string
+	cloneURL string
+}
+
+func (p parsedGitRepository) hostKey() string {
+	if p.port != "" {
+		return p.host + ":" + p.port
 	}
-	repository = strings.ToLower(repository)
-	url := "https://github.com/" + repository + ".git"
+	return p.host
+}
+
+func parseGitRepository(input string) (parsedGitRepository, error) {
+	input = strings.TrimSpace(input)
+	if input == "" || strings.ContainsAny(input, " \t\r\n") {
+		return parsedGitRepository{}, NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo or a Git URL")
+	}
+	if strings.Contains(input, "://") {
+		u, err := url.Parse(input)
+		if err != nil || u.Host == "" || u.Path == "" {
+			return parsedGitRepository{}, NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo or a Git URL")
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "ssh", "git":
+		default:
+			return parsedGitRepository{}, NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo or a Git URL")
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" {
+			return parsedGitRepository{}, NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo or a Git URL")
+		}
+		repoPath := strings.TrimSuffix(strings.TrimRight(u.Path, "/"), ".git")
+		repoPath = strings.TrimPrefix(repoPath, "/")
+		if !validGitRepoPath(repoPath) {
+			return parsedGitRepository{}, NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo or a Git URL")
+		}
+		return parsedGitRepository{host: host, port: u.Port(), repoPath: repoPath, cloneURL: input}, nil
+	}
+	if idx := strings.Index(input, ":"); idx > 0 && !strings.Contains(input[:idx], "/") {
+		left, right := input[:idx], input[idx+1:]
+		hostPart := left
+		if at := strings.LastIndex(left, "@"); at >= 0 {
+			hostPart = left[at+1:]
+		}
+		repoPath := strings.TrimSuffix(strings.TrimRight(right, "/"), ".git")
+		if hostPart == "" || !validGitRepoPath(repoPath) {
+			return parsedGitRepository{}, NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo or a Git URL")
+		}
+		return parsedGitRepository{host: strings.ToLower(hostPart), repoPath: repoPath, cloneURL: input}, nil
+	}
+	repoPath := strings.TrimSuffix(strings.TrimRight(input, "/"), ".git")
+	if !githubRepositoryPattern.MatchString(repoPath) {
+		return parsedGitRepository{}, NewExitError(ExitGeneral, "error: repository must be a GitHub owner/repo or a Git URL")
+	}
+	return parsedGitRepository{host: "github.com", repoPath: repoPath, cloneURL: "https://github.com/" + repoPath + ".git"}, nil
+}
+
+func validGitRepoPath(repoPath string) bool {
+	if repoPath == "" {
+		return false
+	}
+	for _, segment := range strings.Split(repoPath, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalGitRepositoryKey returns the transport-independent host/repo key
+// shared by HTTPS, SSH, and shorthand references to the same repository.
+func canonicalGitRepositoryKey(repository string) (string, bool) {
+	parsed, err := parseGitRepository(repository)
+	if err != nil {
+		return "", false
+	}
+	return parsed.hostKey() + "/" + strings.ToLower(parsed.repoPath), true
+}
+
+func isCanonicalRemoteRepository(repository string) bool {
+	_, err := parseGitRepository(repository)
+	return err == nil
+}
+
+func openGitSnapshotWithOptions(ctx context.Context, repository, ref string, runner CommandRunner, validateReachable bool) (*gitSnapshot, string, error) {
+	parsed, err := parseGitRepository(repository)
+	if err != nil {
+		return nil, "", err
+	}
+	url := parsed.cloneURL
 
 	var executor *boundedGitExecutor
 	if runner == nil {
@@ -149,32 +242,152 @@ func openGitSnapshot(ctx context.Context, repository string, runner CommandRunne
 		runner = executor.run
 	}
 
-	output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", "--symref", url, "HEAD")
-	if err != nil {
-		return nil, "", classifyGitError(err, output, url)
+	var sha string
+	switch {
+	case isFullGitSHA(ref):
+		sha = ref
+		if validateReachable {
+			if err := validateSHAReachable(ctx, executor, runner, url, sha); err != nil {
+				return nil, "", err
+			}
+		}
+	case ref != "":
+		output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", url)
+		if err != nil {
+			return nil, "", classifyGitError(err, output, url)
+		}
+		sha, err = resolveRefSHA(string(output), ref, url)
+		if err != nil {
+			return nil, "", err
+		}
+	default:
+		output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", "--symref", url, "HEAD")
+		if err != nil {
+			return nil, "", classifyGitError(err, output, url)
+		}
+		sha, err = remoteHeadSHA(string(output))
+		if err != nil {
+			return nil, "", err
+		}
+		if validateReachable {
+			if err := validateSHAReachable(ctx, executor, runner, url, sha); err != nil {
+				return nil, "", err
+			}
+		}
 	}
-	sha, err := remoteHeadSHA(string(output))
+	snapshot, err := initGitSnapshot(ctx, executor, runner, parsed, sha)
 	if err != nil {
 		return nil, "", err
 	}
-	dir, err := os.MkdirTemp("", "instill-git-")
-	if err != nil {
-		return nil, "", NewExitError(ExitFilesystem, "error: cannot create temporary git directory: "+err.Error())
-	}
-	snapshot := &gitSnapshot{ctx: ctx, dir: dir, sha: sha, url: url, runner: runner, executor: executor}
-	if output, err = runGitBounded(ctx, executor, runner, "git", "init", dir); err != nil {
-		snapshot.close()
-		return nil, "", classifyGitError(err, output, url)
-	}
-	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", dir, "remote", "add", "origin", url); err != nil {
-		snapshot.close()
-		return nil, "", classifyGitError(err, output, url)
-	}
-	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", dir, "fetch", "--depth", "1", "origin", sha); err != nil {
+	var output []byte
+	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--depth", "1", "origin", sha); err != nil {
 		snapshot.close()
 		return nil, "", classifyGitError(err, output, url)
 	}
 	return snapshot, url, nil
+}
+
+// openGitSnapshotWithSHAs opens one snapshot fetching every given SHA with
+// its own shallow fetch, so range queries (rev-list/log/diff old..new) have
+// both endpoints present. snapshot.sha is the last SHA. Use this for
+// diff-review paths; single-pin resolution keeps openGitSnapshotWithOptions.
+func openGitSnapshotWithSHAs(ctx context.Context, repository string, shas []string, runner CommandRunner) (*gitSnapshot, string, error) {
+	parsed, err := parseGitRepository(repository)
+	if err != nil {
+		return nil, "", err
+	}
+	url := parsed.cloneURL
+	var executor *boundedGitExecutor
+	if runner == nil {
+		executor = newBoundedGitExecutor(ctx)
+		runner = executor.run
+	}
+	var unique []string
+	seen := make(map[string]bool, len(shas))
+	for _, sha := range shas {
+		if sha == "" || seen[sha] {
+			continue
+		}
+		seen[sha] = true
+		unique = append(unique, sha)
+	}
+	if len(unique) == 0 {
+		return nil, "", NewExitError(ExitGeneral, "error: no commit SHA to fetch for repository "+url)
+	}
+	snapshot, err := initGitSnapshot(ctx, executor, runner, parsed, unique[len(unique)-1])
+	if err != nil {
+		return nil, "", err
+	}
+	for _, sha := range unique {
+		var output []byte
+		if output, err = runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--depth", "1", "origin", sha); err != nil {
+			snapshot.close()
+			return nil, "", classifyGitError(err, output, url)
+		}
+	}
+	return snapshot, url, nil
+}
+
+// initGitSnapshot creates a temporary directory with origin added, ready
+// for shallow fetches. The caller owns fetching and closing it.
+func initGitSnapshot(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, parsed parsedGitRepository, sha string) (*gitSnapshot, error) {
+	dir, err := os.MkdirTemp("", "instill-git-")
+	if err != nil {
+		return nil, NewExitError(ExitFilesystem, "error: cannot create temporary git directory: "+err.Error())
+	}
+	snapshot := &gitSnapshot{ctx: ctx, dir: dir, sha: sha, url: parsed.cloneURL, runner: runner, executor: executor, parsed: parsed}
+	var output []byte
+	if output, err = runGitBounded(ctx, executor, runner, "git", "init", dir); err != nil {
+		snapshot.close()
+		return nil, classifyGitError(err, output, parsed.cloneURL)
+	}
+	if output, err = runGitBounded(ctx, executor, runner, "git", "-C", dir, "remote", "add", "origin", parsed.cloneURL); err != nil {
+		snapshot.close()
+		return nil, classifyGitError(err, output, parsed.cloneURL)
+	}
+	return snapshot, nil
+}
+
+// validateSHAReachable requires sha to appear on a refs/heads/* or
+// refs/tags/* line of a bare ls-remote listing, so a resolved commit that
+// no origin ref can reach is rejected before any catalog write.
+func validateSHAReachable(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, url, sha string) error {
+	output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", url)
+	if err != nil {
+		return classifyGitError(err, output, url)
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == sha && (strings.HasPrefix(fields[1], "refs/heads/") || strings.HasPrefix(fields[1], "refs/tags/")) {
+			return nil
+		}
+	}
+	return NewExitError(ExitGeneral, "error: remote commit "+sha+" is not reachable from any branch or tag at "+url)
+}
+
+func resolveRefSHA(output, ref, url string) (string, error) {
+	var tagSHA, tagPeel string
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || !isFullGitSHA(fields[0]) {
+			continue
+		}
+		switch fields[1] {
+		case "refs/heads/" + ref:
+			return fields[0], nil
+		case "refs/tags/" + ref + "^{}":
+			tagPeel = fields[0]
+		case "refs/tags/" + ref:
+			tagSHA = fields[0]
+		}
+	}
+	if tagPeel != "" {
+		return tagPeel, nil
+	}
+	if tagSHA != "" {
+		return tagSHA, nil
+	}
+	return "", NewExitError(ExitGeneral, "error: remote ref not found: "+ref+" at "+url)
 }
 
 func (s *gitSnapshot) close() {
@@ -260,6 +473,92 @@ func (s *gitSnapshot) object(name string) (string, string, error) {
 	return fields[0], fields[1], nil
 }
 
+// listFiles enumerates every file path in the snapshot commit, sorted.
+func (s *gitSnapshot) listFiles() ([]string, error) {
+	output, err := s.run("-C", s.dir, "ls-tree", "-r", "--name-only", s.sha)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return nil, err
+		}
+		return nil, NewExitError(ExitGeneral, "error: cannot list remote repository files: "+strings.TrimSpace(string(output)))
+	}
+	files := []string{}
+	for _, line := range strings.Split(string(output), "\n") {
+		if line != "" {
+			files = append(files, line)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+// fileExists reports whether file exists in the snapshot commit.
+func (s *gitSnapshot) fileExists(file string) bool {
+	output, err := s.run("-C", s.dir, "ls-tree", s.sha, "--", file)
+	if err != nil || isBoundedContextError(err) {
+		return false
+	}
+	return strings.TrimSpace(string(output)) != ""
+}
+
+// commitCount returns the number of commits in oldSHA..newSHA.
+func (s *gitSnapshot) commitCount(oldSHA, newSHA string) (int, error) {
+	output, err := s.run("-C", s.dir, "rev-list", "--count", oldSHA+".."+newSHA)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return 0, err
+		}
+		return 0, NewExitError(ExitGeneral, "error: cannot count commits between "+oldSHA+" and "+newSHA+": "+strings.TrimSpace(string(output)))
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil || count < 0 {
+		return 0, NewExitError(ExitGeneral, "error: cannot count commits between "+oldSHA+" and "+newSHA)
+	}
+	return count, nil
+}
+
+// commitSubjects returns the commit subjects in oldSHA..newSHA, oldest first.
+func (s *gitSnapshot) commitSubjects(oldSHA, newSHA string) ([]string, error) {
+	output, err := s.run("-C", s.dir, "log", "--format=%s", "--reverse", oldSHA+".."+newSHA)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return nil, err
+		}
+		return nil, NewExitError(ExitGeneral, "error: cannot list commits between "+oldSHA+" and "+newSHA+": "+strings.TrimSpace(string(output)))
+	}
+	var subjects []string
+	for _, line := range strings.Split(string(output), "\n") {
+		if line != "" {
+			subjects = append(subjects, line)
+		}
+	}
+	return subjects, nil
+}
+
+// changedFiles returns the files changed between oldSHA and newSHA, scoped
+// to subpath when it is not "." or empty (repo scope otherwise).
+func (s *gitSnapshot) changedFiles(oldSHA, newSHA, subpath string) ([]string, error) {
+	args := []string{"-C", s.dir, "diff", "--name-only", oldSHA, newSHA}
+	if subpath != "" && subpath != "." {
+		args = append(args, "--", subpath)
+	}
+	output, err := s.run(args...)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return nil, err
+		}
+		return nil, NewExitError(ExitGeneral, "error: cannot diff "+oldSHA+" and "+newSHA+": "+strings.TrimSpace(string(output)))
+	}
+	var files []string
+	for _, line := range strings.Split(string(output), "\n") {
+		if line != "" {
+			files = append(files, line)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
 func remoteHeadSHA(output string) (string, error) {
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
@@ -285,11 +584,19 @@ func normalizedGitPath(value string) string {
 }
 
 func stableGitIdentity(repository, packagePath string) string {
-	return "git:" + strings.ToLower(repository) + ":" + normalizedGitPath(packagePath)
+	key, ok := canonicalGitRepositoryKey(repository)
+	if !ok {
+		key = strings.ToLower(repository)
+	}
+	return "git:" + key + ":" + normalizedGitPath(packagePath)
 }
 
 func exactGitIdentity(repository, packagePath, ref string) string {
-	return "git:" + repository + ":" + normalizedGitPath(packagePath) + ":" + ref
+	key, ok := canonicalGitRepositoryKey(repository)
+	if !ok {
+		key = repository
+	}
+	return "git:" + key + ":" + normalizedGitPath(packagePath) + ":" + ref
 }
 
 func remotePackageGitPath(entryPath string) string {
@@ -306,15 +613,6 @@ func stableCatalogGitIdentity(entry CatalogEntry) string {
 
 func exactCatalogGitIdentity(entry CatalogEntry) string {
 	return exactGitIdentity(entry.Repository, entry.Path, entry.Ref)
-}
-
-func canonicalGitHubRepository(repository string) bool {
-	prefix := "https://github.com/"
-	if !strings.HasPrefix(repository, prefix) || !strings.HasSuffix(repository, ".git") || repository != strings.ToLower(repository) {
-		return false
-	}
-	name := strings.TrimSuffix(strings.TrimPrefix(repository, prefix), ".git")
-	return githubRepositoryPattern.MatchString(name)
 }
 
 func catalogRowSnapshotEqual(left CatalogEntry, right CatalogEntry) bool {

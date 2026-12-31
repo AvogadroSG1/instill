@@ -38,6 +38,25 @@ for script in test/contracts/*.py; do
 done
 '''
 
+[tasks.contracts-runtime]
+description = "Run Tier 3 real-harness runtime smoke (omp >= 19.8.6, pi >= 1.10.0); CONTRACTS_HARNESS=omp|pi|both (default both)"
+run = '''
+set -euo pipefail
+harness="${CONTRACTS_HARNESS:-both}"
+case "$harness" in omp|pi|both) ;; *) echo "error: CONTRACTS_HARNESS must be omp, pi, or both (got: $harness)" >&2; exit 2 ;; esac
+bin="$(mktemp "${TMPDIR:-/tmp}/instill-contracts-runtime.XXXXXX")"
+trap 'rm -f "$bin"' EXIT
+go build -o "$bin" .
+if [ "$harness" = "omp" ] || [ "$harness" = "both" ]; then
+  echo "==> test/contracts-runtime/omp_smoke.py"
+  python3 -B test/contracts-runtime/omp_smoke.py "$bin"
+fi
+if [ "$harness" = "pi" ] || [ "$harness" = "both" ]; then
+  echo "==> test/contracts-runtime/pi_smoke.py"
+  python3 -B test/contracts-runtime/pi_smoke.py "$bin"
+fi
+'''
+
 [tasks.vet]
 description = "Run go vet"
 run = "go vet ./..."

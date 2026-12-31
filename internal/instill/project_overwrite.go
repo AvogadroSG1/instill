@@ -20,6 +20,10 @@ type overwriteFile struct {
 	before, after []byte
 	mode          os.FileMode
 	remove        bool
+	// symlink marks a remove-only entry whose before bytes are the
+	// Readlink target, verified and removed without the writable-MCP
+	// symlink refusal (managed extensions are installed as symlinks).
+	symlink bool
 }
 
 type overwriteDirectory struct {
@@ -29,13 +33,10 @@ type overwriteDirectory struct {
 }
 
 type projectOverwritePlan struct {
-	root             string
-	before           mcpEnableSnapshot
-	directories      []overwriteDirectory
-	files            []overwriteFile
-	lock             *overwriteFile
-	resolvedTargets  []string
-	piConfigSnapshot *overwriteFile
+	root            string
+	directories     []overwriteDirectory
+	files           []overwriteFile
+	resolvedTargets []string
 }
 
 var overwriteTargetAliases = map[string]string{"agents": "copilot", "agy": "antigravity"}
@@ -72,7 +73,7 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 	plan := &projectOverwritePlan{root: root}
 	declaredTargets := manifest.Targets
 	if len(declaredTargets) > 0 {
-		declaredTargets = normalizeAPMProjectTargets(root, declaredTargets)
+		declaredTargets = overwriteAPMTargets(declaredTargets)
 	}
 	targets, err := resolveOverwriteTargets(root, declaredTargets)
 	if err != nil {
@@ -80,7 +81,7 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 	}
 	for _, target := range targets {
 		if target == "antigravity" || target == "codex" {
-			if err := validateOverwriteSSETarget(root, target, manifest.Dependencies); err != nil {
+			if err := validateOverwriteSSETarget(opts.LibraryPath, root, target, manifest.Dependencies, opts.Runner); err != nil {
 				return nil, err
 			}
 			break
@@ -95,66 +96,6 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 	if err := validateOverwriteTargetRoots(root, targets); err != nil {
 		return nil, err
 	}
-	codexPath := filepath.Join(root, ".codex", "config.toml")
-	codexDoc, _, err := readCodexDocument(codexPath, true)
-	if err != nil {
-		return nil, err
-	}
-	codexProject, err := codexDocumentEnableState(codexPath, codexDoc)
-	if err != nil {
-		return nil, err
-	}
-	plan.before.CodexRoot = codexProject
-	if projectHasPi(root) {
-		piPath := piProjectMCPPath(root)
-		if err := validateOverwritePiConfigPath(root, piPath); err != nil {
-			return nil, err
-		}
-		piObject, piBefore, piMode, err := piReadObject(piPath, true)
-		if err != nil {
-			return nil, err
-		}
-		plan.piConfigSnapshot = &overwriteFile{path: piPath, before: piBefore, mode: piMode}
-		if _, err := piManagedNames(piPath, piObject); err != nil {
-			return nil, err
-		}
-		for _, key := range []string{piMCPServersKey, piLegacyServersKey} {
-			raw, exists := piObject[key]
-			if !exists {
-				continue
-			}
-			servers, err := mcpJSONObject(piPath, raw, key)
-			if err != nil {
-				return nil, err
-			}
-			for name, server := range servers {
-				if _, err := mcpJSONObject(piPath, server, key+"."+name); err != nil {
-					return nil, err
-				}
-				if _, err := piEnableValue(piPath, server); err != nil {
-					return nil, err
-				}
-			}
-		}
-		_, piServers, err := piServerMap(piPath, piObject)
-		if err != nil {
-			return nil, err
-		}
-		plan.before.PiMerged = make(map[string]mcpEnableValue, len(piServers))
-		for name, raw := range piServers {
-			value, err := piEnableValue(piPath, raw)
-			if err != nil {
-				return nil, err
-			}
-			if value.Present {
-				var disabled bool
-				if err := json.Unmarshal(value.Value, &disabled); err != nil {
-					return nil, piMalformed(piPath, "server "+name+".disabled must be a boolean")
-				}
-			}
-			plan.before.PiMerged[name] = value
-		}
-	}
 	if projectHasPi(root) {
 		catalog := catalogEntriesByName(mcpCatalog)
 		for _, dependency := range manifest.Dependencies.MCP {
@@ -167,11 +108,6 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 			}
 		}
 	}
-	openCodeMerged, err := captureOverwriteOpenCode(root)
-	if err != nil {
-		return nil, err
-	}
-	plan.before.OpenCodeMerged = openCodeMerged
 	dirs := make(map[string]struct{})
 	// Clear every audited namespace, including outputs from formerly selected targets.
 	for _, paths := range overwritePrimitiveDirectories {
@@ -208,20 +144,15 @@ func prepareProjectOverwrite(opts ProjectSelectionOptions, manifest APMManifest,
 			}
 		}
 	}
-	sort.Slice(plan.directories, func(i, j int) bool { return plan.directories[i].path < plan.directories[j].path })
 	if err := plan.prepareConfigResets(); err != nil {
 		return nil, err
 	}
 	if err := plan.prepareContextResets(document); err != nil {
 		return nil, err
 	}
-	if err := plan.prepareLock(); err != nil {
-		return nil, err
-	}
 	return plan, nil
 }
-
-func validateOverwriteSSETarget(root, target string, selected APMDependencies) error {
+func validateOverwriteSSETarget(libraryPath, root, target string, selected APMDependencies, runner CommandRunner) error {
 	unsupported := func(name, path string) error {
 		message := fmt.Sprintf("error: pick --overwrite target %s does not support sse transport for MCP server %q", target, name)
 		if path != "" {
@@ -237,13 +168,39 @@ func validateOverwriteSSETarget(root, target string, selected APMDependencies) e
 		rootNames[server.Name] = struct{}{}
 	}
 
-	// Selected local skills and plugins can declare MCPs in their source manifests.
+	// Selected local packages are scanned on disk. Git-pinned packages are
+	// never materialized under the Library, so they are scanned from an
+	// ephemeral checkout of the pinned {repository, path, ref} instead.
+	gitEntries := map[string]CatalogEntry{}
+	if libraryPath != "" {
+		if plugins, err := LoadCatalog(libraryPath, LibraryTypePlugin); err == nil {
+			for _, entry := range plugins {
+				if entry.Source == "git" {
+					gitEntries[entry.Repository+"\x00"+remotePackageGitPath(entry.Path)+"\x00"+entry.Ref] = entry
+				}
+			}
+		}
+	}
 	for _, dependency := range selected.APM {
-		if dependency.Local == "" {
+		var source string
+		var cleanup func()
+		if dependency.Local != "" {
+			source = filepath.FromSlash(dependency.Local)
+		} else if dependency.Git != nil {
+			entry, ok := gitEntries[dependency.Git.Repository+"\x00"+dependency.Git.Path+"\x00"+dependency.Git.Ref]
+			if !ok {
+				continue
+			}
+			var err error
+			source, cleanup, err = checkoutGitDependency(dependency.Git, entry, runner)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+		} else {
 			continue
 		}
-		source := filepath.FromSlash(dependency.Local)
-		if !filepath.IsAbs(source) {
+		if dependency.Local != "" && !filepath.IsAbs(source) {
 			source = expandPathLeadingHome(source)
 			if !filepath.IsAbs(source) {
 				source = filepath.Join(root, source)
@@ -298,6 +255,65 @@ func validateOverwriteSSETarget(root, target string, selected APMDependencies) e
 		}
 	}
 	return nil
+}
+
+// checkoutGitDependency materializes the pinned package at dependency's
+// repository-relative path into an ephemeral directory outside the Library
+// and returns the package root plus a cleanup that removes it. The catalog
+// entry's Path is repository-relative (".", "plugins/acme-tool", ...), never
+// a Library-relative plugin manifest path, so the checkout is the only
+// faithful source. The pinned ref is fetched without reachability
+// validation: the catalog already pins a full commit SHA.
+func checkoutGitDependency(dependency *GitDependency, entry CatalogEntry, runner CommandRunner) (string, func(), error) {
+	noop := func() {}
+	repository, packagePath, ref := dependency.Repository, dependency.Path, dependency.Ref
+	if strings.TrimSpace(repository) == "" {
+		repository = entry.Repository
+	}
+	if packagePath == "" {
+		packagePath = remotePackageGitPath(entry.Path)
+	}
+	if strings.TrimSpace(ref) == "" {
+		ref = entry.Ref
+	}
+	rel, err := normalizeRepositoryRelativePath(packagePath)
+	if err != nil {
+		if packagePath == "" || packagePath == "." {
+			rel = "."
+		} else {
+			return "", noop, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteGitTimeout)
+	snapshot, _, err := openGitSnapshotWithOptions(ctx, repository, ref, runner, false)
+	if err != nil {
+		cancel()
+		return "", noop, err
+	}
+	staging, err := os.MkdirTemp("", "instill-overwrite-")
+	if err != nil {
+		snapshot.close()
+		cancel()
+		return "", noop, NewExitError(ExitFilesystem, "error: cannot create overwrite staging directory: "+err.Error())
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(staging)
+		snapshot.close()
+		cancel()
+	}
+	if err := snapshot.checkoutTo(staging); err != nil {
+		cleanup()
+		return "", noop, err
+	}
+	source := staging
+	if rel != "." {
+		source = filepath.Join(staging, filepath.FromSlash(rel))
+		if info, statErr := os.Stat(source); statErr != nil || !info.IsDir() {
+			cleanup()
+			return "", noop, NewExitError(ExitGeneral, "error: pinned package path not found in remote repository: "+packagePath)
+		}
+	}
+	return source, cleanup, nil
 }
 
 func overwritePluginMCPServers(root string) (map[string]json.RawMessage, string, error) {
@@ -393,36 +409,18 @@ func readOverwritePluginMCPObject(pkgRoot, path string) (map[string]json.RawMess
 	return mcpJSONObject(path, data, "root")
 }
 
-func captureOverwriteOpenCode(root string) (map[string]mcpEnableValue, error) {
-	paths := []string{"opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"}
-	merged := make(map[string]mcpEnableValue)
-	for _, rel := range paths {
-		path := filepath.Join(root, rel)
-		data, _, err := readMCPFile(path, true)
-		if err != nil {
-			return nil, err
-		}
-		if data == nil {
+// overwriteAPMTargets maps APM targets that overwrite resets through the
+// shared .agents/skills namespace onto agent-skills.
+func overwriteAPMTargets(targets []string) []string {
+	mapped := make([]string, 0, len(targets))
+	for _, target := range normalizeStringSlice(targets) {
+		if target == "pi" || target == "omp" {
+			mapped = append(mapped, "agent-skills")
 			continue
 		}
-		state, err := projectMCPJSONState(path, data, "mcp", "enabled")
-		if err != nil {
-			return nil, err
-		}
-		if err := validateOverwriteMCPEnableState(path, "mcp", state); err != nil {
-			return nil, err
-		}
-		mergeMCPEnableValues(merged, state)
+		mapped = append(mapped, target)
 	}
-	return merged, nil
-}
-func (p *projectOverwritePlan) projectRoot() string { return p.root }
-
-func (p *projectOverwritePlan) detachLock() error {
-	if p.lock == nil {
-		return nil
-	}
-	return detachOverwriteLock(p.lock)
+	return normalizeStringSlice(mapped)
 }
 
 func resolveOverwriteTargets(root string, declared []string) ([]string, error) {
@@ -474,30 +472,6 @@ func resolveOverwriteTargets(root string, declared []string) ([]string, error) {
 		return nil, NewExitError(ExitEnvironment, "error: pick --overwrite requires project targets; run 'instill targets' first")
 	}
 	return out, nil
-}
-func isPiOnlyOverwriteTarget(hasPi bool, targets []string) bool {
-	return hasPi && len(targets) == 1 && targets[0] == "agent-skills"
-}
-func validateOverwritePiConfigPath(root, path string) error {
-	directory := filepath.Join(root, ".pi")
-	info, err := os.Lstat(directory)
-	if err != nil {
-		return filesystemError("error: cannot inspect project Pi config directory: "+directory, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return filesystemError("error: project Pi config directory is not a real directory: " + directory)
-	}
-	info, err = os.Lstat(path)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return filesystemError("error: cannot inspect project Pi config: "+path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return filesystemError("error: project Pi config is not a regular file: " + path)
-	}
-	return nil
 }
 
 func checkOverwritePath(root, path, library string, selection ProjectSelection, dependencies []APMDependency) error {
@@ -733,6 +707,75 @@ func (p *projectOverwritePlan) prepareConfigResets() error {
 			p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
 		}
 	}
+	if err := p.preparePiOMPResets(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (p *projectOverwritePlan) preparePiOMPResets() error {
+	for _, rel := range []string{".pi/mcp.json", ".omp/mcp.json", ".omp/.instill-mcp.json"} {
+		path := filepath.Join(p.root, rel)
+		data, mode, err := readMCPFile(path, true)
+		if err != nil {
+			return err
+		}
+		if data != nil {
+			p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
+		}
+	}
+	for _, harness := range []string{"pi", "omp"} {
+		ledger, err := loadLedger(ledgerPath(p.root, harness))
+		if err != nil {
+			return err
+		}
+		for _, entry := range ledger.Entries {
+			if entry.Path == "" {
+				continue
+			}
+			rel := filepath.Clean(entry.Path)
+			if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return NewExitError(ExitGeneral, "error: extension ledger entry outside project: "+entry.Path)
+			}
+			if !strings.HasPrefix(rel, "."+harness+string(filepath.Separator)) {
+				continue
+			}
+			path := filepath.Join(p.root, rel)
+			info, err := os.Lstat(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return filesystemError("error: cannot inspect extension ledger entry: "+path, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(path)
+				if err != nil {
+					return filesystemError("error: cannot inspect extension ledger entry: "+path, err)
+				}
+				p.files = append(p.files, overwriteFile{path: path, before: []byte(target), mode: info.Mode().Perm(), remove: true, symlink: true})
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			data, mode, err := readMCPFile(path, true)
+			if err != nil {
+				return err
+			}
+			if data != nil {
+				p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
+			}
+		}
+		path := indexPath(p.root, harness)
+		data, mode, err := readMCPFile(path, true)
+		if err != nil {
+			return err
+		}
+		if data != nil {
+			p.files = append(p.files, overwriteFile{path: path, before: data, mode: mode, remove: true})
+		}
+	}
 	return nil
 }
 
@@ -835,188 +878,6 @@ func clearManagedContextSection(data []byte, start, end string) ([]byte, error) 
 	return next, nil
 }
 
-func (p *projectOverwritePlan) prepareLock() error {
-	path := filepath.Join(p.root, "apm.lock.yaml")
-	data, mode, err := readMCPFile(path, true)
-	if err != nil {
-		return err
-	}
-	if data == nil {
-		return nil
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return NewExitError(ExitFilesystem, "error: malformed apm.lock.yaml: "+err.Error())
-	}
-	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
-		return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml structure")
-	}
-	if err := validateOverwriteLockNode(doc.Content[0]); err != nil {
-		return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml structure: "+err.Error())
-	}
-	root := doc.Content[0]
-	if err := validateOverwriteLockSchema(root); err != nil {
-		return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml structure: "+err.Error())
-	}
-	if deps := mappingValue(root, "dependencies"); deps != nil {
-		if deps.Kind != yaml.SequenceNode {
-			return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml dependencies structure")
-		}
-		for _, dep := range deps.Content {
-			if dep.Kind != yaml.MappingNode {
-				return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml dependency structure")
-			}
-			if scope := mappingValue(dep, "scope"); scope != nil {
-				if scope.Kind != yaml.ScalarNode || scope.Tag != "!!str" || strings.ToLower(strings.TrimSpace(scope.Value)) != "project" {
-					return NewExitError(ExitFilesystem, "error: apm.lock.yaml contains an unsupported dependency scope")
-				}
-			}
-			files := mappingValue(dep, "deployed_files")
-			if files == nil {
-				continue
-			}
-			if files.Kind != yaml.SequenceNode {
-				return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml deployed_files structure")
-			}
-			for _, item := range files.Content {
-				if item.Kind != yaml.ScalarNode || item.Tag != "!!str" || !projectLockPathInside(p.root, item.Value) {
-					return NewExitError(ExitFilesystem, "error: apm.lock.yaml contains a deployment path outside the project")
-				}
-			}
-		}
-	}
-	if deployments := mappingValue(root, "deployments"); deployments != nil {
-		if deployments.Kind != yaml.SequenceNode {
-			return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml deployments structure")
-		}
-		for _, row := range deployments.Content {
-			if row.Kind != yaml.MappingNode {
-				return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml deployment structure")
-			}
-			target, value, scope := mappingValue(row, "target"), mappingValue(row, "value"), mappingValue(row, "scope")
-			if target == nil || target.Kind != yaml.ScalarNode || target.Tag != "!!str" || value == nil || value.Kind != yaml.ScalarNode || value.Tag != "!!str" || scope == nil || scope.Kind != yaml.ScalarNode || scope.Tag != "!!str" {
-				return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml deployment target/value/scope")
-			}
-			if target.Value == "mcp" {
-				continue
-			}
-			if strings.ToLower(strings.TrimSpace(scope.Value)) != "project" || !projectLockPathInside(p.root, value.Value) {
-				return NewExitError(ExitFilesystem, "error: apm.lock.yaml contains a non-project deployment")
-			}
-			if legacyPath := mappingValue(row, "path"); legacyPath != nil && (legacyPath.Kind != yaml.ScalarNode || legacyPath.Tag != "!!str" || !projectLockPathInside(p.root, legacyPath.Value)) {
-				return NewExitError(ExitFilesystem, "error: apm.lock.yaml contains an unsupported deployment path")
-			}
-		}
-	}
-	p.lock = &overwriteFile{path: path, before: data, mode: mode}
-	return nil
-}
-
-func validateOverwriteLockSchema(root *yaml.Node) error {
-	version := mappingValue(root, "lockfile_version")
-	if version == nil || version.Kind != yaml.ScalarNode || version.Tag != "!!str" ||
-		version.Value != "1" && version.Value != "2" && version.Value != "3" && version.Value != "4" {
-		return fmt.Errorf("lockfile_version must be a supported string")
-	}
-	for _, key := range []string{"dependencies", "deployments", "mcp_servers", "lsp_servers", "local_deployed_files"} {
-		node := mappingValue(root, key)
-		if node != nil && node.Tag != "!!null" && node.Kind != yaml.SequenceNode {
-			return fmt.Errorf("%s must be a list", key)
-		}
-	}
-	for _, key := range []string{"mcp_configs", "mcp_target_servers", "mcp_config_provenance", "mcp_omissions", "lsp_configs", "lsp_target_servers", "lsp_config_provenance", "local_deployed_file_hashes"} {
-		node := mappingValue(root, key)
-		if node == nil || node.Tag == "!!null" {
-			continue
-		}
-		if node.Kind != yaml.MappingNode {
-			return fmt.Errorf("%s must be a mapping", key)
-		}
-		for index := 0; index+1 < len(node.Content); index += 2 {
-			name := node.Content[index]
-			if name.Kind != yaml.ScalarNode || name.Tag != "!!str" || name.Value == "" {
-				return fmt.Errorf("%s keys must be non-empty strings", key)
-			}
-		}
-	}
-	for _, key := range []string{"mcp_target_servers", "lsp_target_servers"} {
-		node := mappingValue(root, key)
-		if node == nil || node.Tag == "!!null" {
-			continue
-		}
-		for index := 0; index+1 < len(node.Content); index += 2 {
-			values := node.Content[index+1]
-			if values.Kind != yaml.SequenceNode {
-				return fmt.Errorf("%s values must be lists", key)
-			}
-			for _, value := range values.Content {
-				if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || value.Value == "" {
-					return fmt.Errorf("%s entries must be non-empty strings", key)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func validateOverwriteLockNode(node *yaml.Node) error {
-	if node == nil {
-		return nil
-	}
-	if node.Kind == yaml.AliasNode || node.Anchor != "" {
-		return fmt.Errorf("anchors and aliases are not safe to mutate")
-	}
-	switch node.Kind {
-	case yaml.MappingNode:
-		seen := make(map[string]struct{}, len(node.Content)/2)
-		for index := 0; index+1 < len(node.Content); index += 2 {
-			key := node.Content[index]
-			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
-				return fmt.Errorf("mapping keys must be strings")
-			}
-			if _, exists := seen[key.Value]; exists {
-				return fmt.Errorf("duplicate mapping key %q", key.Value)
-			}
-			seen[key.Value] = struct{}{}
-			if err := validateOverwriteLockNode(key); err != nil {
-				return err
-			}
-			if err := validateOverwriteLockNode(node.Content[index+1]); err != nil {
-				return err
-			}
-		}
-	case yaml.SequenceNode:
-		for _, child := range node.Content {
-			if err := validateOverwriteLockNode(child); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func projectRelativeLockPath(path string) bool {
-	if path == "" || filepath.IsAbs(path) || strings.Contains(path, "\\") {
-		return false
-	}
-	clean := filepath.Clean(filepath.FromSlash(path))
-	return clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator))
-}
-func projectLockPathInside(root, path string) bool {
-	if !projectRelativeLockPath(path) {
-		return false
-	}
-	canonicalRoot, err := canonicalOverwritePath(root)
-	if err != nil {
-		return false
-	}
-	candidate, err := canonicalOverwritePath(filepath.Join(root, filepath.FromSlash(path)))
-	if err != nil {
-		return false
-	}
-	return candidate == canonicalRoot || strings.HasPrefix(candidate, canonicalRoot+string(filepath.Separator))
-}
-
 func (p *projectOverwritePlan) apply(ctx context.Context, held *heldLocks) error {
 	if held == nil {
 		return filesystemError("error: project lock is required for overwrite reset")
@@ -1024,15 +885,14 @@ func (p *projectOverwritePlan) apply(ctx context.Context, held *heldLocks) error
 	if err := held.requireContext(ctx, p.root); err != nil {
 		return err
 	}
-	if err := p.validateLockSnapshot(); err != nil {
-		return err
-	}
-	if err := p.validatePiConfigSnapshot(); err != nil {
-		return err
-	}
-
 	// Detect concurrent edits before the first destructive namespace mutation.
 	for _, file := range p.files {
+		if file.symlink {
+			if err := verifyOverwriteSymlink(file); err != nil {
+				return err
+			}
+			continue
+		}
 		current, _, err := readMCPFile(file.path, true)
 		if err != nil {
 			return err
@@ -1058,6 +918,15 @@ func (p *projectOverwritePlan) apply(ctx context.Context, held *heldLocks) error
 		}
 	}
 	for _, file := range p.files {
+		if file.symlink {
+			if err := verifyOverwriteSymlink(file); err != nil {
+				return err
+			}
+			if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
+				return filesystemError("error: cannot remove project configuration: "+file.path, err)
+			}
+			continue
+		}
 		current, _, err := readMCPFile(file.path, true)
 		if err != nil {
 			return err
@@ -1077,36 +946,29 @@ func (p *projectOverwritePlan) apply(ctx context.Context, held *heldLocks) error
 	}
 	return nil
 }
-func (p *projectOverwritePlan) validatePiConfigSnapshot() error {
-	if p.piConfigSnapshot == nil {
-		return nil
-	}
-	if err := validateOverwritePiConfigPath(p.root, p.piConfigSnapshot.path); err != nil {
-		return err
-	}
-	current, _, err := readMCPFile(p.piConfigSnapshot.path, true)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(current, p.piConfigSnapshot.before) {
-		return filesystemError("error: Pi MCP configuration changed during overwrite: " + p.piConfigSnapshot.path)
-	}
-	return nil
-}
-func (p *projectOverwritePlan) validateLockSnapshot() error {
-	if p.lock == nil {
-		return nil
-	}
-	current, _, err := readMCPFile(p.lock.path, true)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(current, p.lock.before) {
-		return filesystemError("error: apm.lock.yaml changed during overwrite")
-	}
-	return nil
-}
 
+// verifyOverwriteSymlink confirms a remove-only entry is still the symlink
+// captured at preparation time, without following it.
+func verifyOverwriteSymlink(file overwriteFile) error {
+	info, err := os.Lstat(file.path)
+	if os.IsNotExist(err) {
+		return filesystemError("error: project configuration changed during overwrite: " + file.path)
+	}
+	if err != nil {
+		return filesystemError("error: cannot inspect overwrite symlink: "+file.path, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return filesystemError("error: project configuration changed during overwrite: " + file.path)
+	}
+	target, err := os.Readlink(file.path)
+	if err != nil {
+		return filesystemError("error: cannot inspect overwrite symlink: "+file.path, err)
+	}
+	if !bytes.Equal([]byte(target), file.before) {
+		return filesystemError("error: project configuration changed during overwrite: " + file.path)
+	}
+	return nil
+}
 func snapshotOverwriteDirectory(path string) (overwriteDirectory, error) {
 	snapshot := overwriteDirectory{path: path}
 	info, err := os.Lstat(path)
@@ -1202,72 +1064,99 @@ func clearOverwriteDirectory(path string) error {
 	return nil
 }
 
-func detachOverwriteLock(file *overwriteFile) error {
-	current, _, err := readMCPFile(file.path, true)
+func packageMCPDependencies(document *manifestDocument) ([]MCPDependency, error) {
+	root, err := apmManifestMapping(document.document)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !bytes.Equal(current, file.before) {
-		return filesystemError("error: apm.lock.yaml changed during overwrite")
+	dependencies := mappingValue(root, "dependencies")
+	if dependencies == nil || dependencies.Tag == "!!null" {
+		return nil, nil
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(current, &doc); err != nil {
-		return err
+	if dependencies.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("dependencies must be a mapping")
 	}
-	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
-		return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml structure")
+	mcp := mappingValue(dependencies, "mcp")
+	if mcp == nil || mcp.Tag == "!!null" {
+		return nil, nil
 	}
-	if err := validateOverwriteLockNode(doc.Content[0]); err != nil {
-		return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml structure: "+err.Error())
+	if mcp.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("dependencies.mcp must be a list")
 	}
-	root := doc.Content[0]
-	set := func(key string, value *yaml.Node) {
-		for i := 0; i+1 < len(root.Content); i += 2 {
-			if root.Content[i].Value == key {
-				root.Content[i+1] = value
-				return
-			}
+	result := make([]MCPDependency, 0, len(mcp.Content))
+	for index, node := range mcp.Content {
+		if err := validatePackageMCPDependencyNode(node); err != nil {
+			return nil, fmt.Errorf("unsupported dependencies.mcp declaration at index %d: %w", index, err)
 		}
-		root.Content = append(root.Content, scalarNode(key), value)
-	}
-	set("mcp_target_servers", &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"})
-	set("mcp_servers", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"})
-	set("mcp_configs", &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"})
-	set("mcp_config_provenance", &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"})
-	set("mcp_omissions", &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"})
-	if deployments := mappingValue(root, "deployments"); deployments != nil {
-		if deployments.Kind != yaml.SequenceNode {
-			return NewExitError(ExitFilesystem, "error: unsupported apm.lock.yaml deployments structure")
+		dependency, ok := projectMCPDependency(node)
+		if !ok {
+			return nil, fmt.Errorf("unsupported dependencies.mcp declaration at index %d; expected a mapping with a name", index)
 		}
-		kept := deployments.Content[:0]
-		for _, row := range deployments.Content {
-			target := mappingValue(row, "target")
-			if target != nil && target.Value == "mcp" {
-				continue
-			}
-			kept = append(kept, row)
-		}
-		deployments.Content = kept
+		result = append(result, dependency)
 	}
-	var out bytes.Buffer
-	encoder := yaml.NewEncoder(&out)
-	encoder.SetIndent(2)
-	if err := encoder.Encode(&doc); err != nil {
-		return err
-	}
-	if bytes.Equal(current, out.Bytes()) {
-		return nil
-	}
-	return writeOverwriteLockAtomic(file.path, file.before, out.Bytes(), file.mode)
+	return result, nil
 }
-func writeOverwriteLockAtomic(path string, before, next []byte, mode os.FileMode) error {
-	emitMutationTestEvent("overwrite-lock-before-write:" + path)
-	current, _, err := readMCPFile(path, true)
-	if err != nil {
-		return err
+func validatePackageMCPDependencyNode(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("expected an object")
 	}
-	if !bytes.Equal(current, before) {
-		return filesystemError("error: apm.lock.yaml changed during overwrite")
+	for _, key := range []string{"name", "transport", "command", "url"} {
+		value := mappingValue(node, key)
+		if value == nil || value.Tag == "!!null" {
+			continue
+		}
+		if value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+			return fmt.Errorf("%s must be a string", key)
+		}
+		if key == "name" && strings.TrimSpace(value.Value) == "" {
+			return fmt.Errorf("name must be a non-empty string")
+		}
 	}
-	return writeFileAtomic(path, next, mode)
+	if args := mappingValue(node, "args"); args != nil && args.Tag != "!!null" {
+		if args.Kind != yaml.SequenceNode {
+			return fmt.Errorf("args must be a list of strings")
+		}
+		for _, value := range args.Content {
+			if value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+				return fmt.Errorf("args must be a list of strings")
+			}
+		}
+	}
+	for _, key := range []string{"env", "headers"} {
+		values := mappingValue(node, key)
+		if values == nil || values.Tag == "!!null" {
+			continue
+		}
+		if values.Kind != yaml.MappingNode {
+			return fmt.Errorf("%s must be a mapping of strings", key)
+		}
+		for index := 0; index+1 < len(values.Content); index += 2 {
+			entryKey, value := values.Content[index], values.Content[index+1]
+			if entryKey.Kind != yaml.ScalarNode || entryKey.Tag != "!!str" || value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+				return fmt.Errorf("%s must be a mapping of strings", key)
+			}
+		}
+	}
+	if registry := mappingValue(node, "registry"); registry != nil && registry.Tag != "!!null" {
+		if registry.Kind != yaml.ScalarNode || registry.Tag != "!!str" && registry.Tag != "!!bool" {
+			return fmt.Errorf("registry must be a boolean or string")
+		}
+	}
+	return nil
+}
+
+func validateOverwritePiMCPEntry(entry CatalogEntry) error {
+	switch entry.Transport {
+	case "stdio":
+		if strings.TrimSpace(entry.Command) == "" {
+			return fmt.Errorf("stdio definition has no command")
+		}
+	case "http", "sse":
+		if strings.TrimSpace(entry.URL) == "" {
+			return fmt.Errorf("%s definition has no URL", entry.Transport)
+		}
+	default:
+		return fmt.Errorf("cannot represent transport %q in Pi", entry.Transport)
+	}
+	return nil
 }

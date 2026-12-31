@@ -1,7 +1,6 @@
 package instill
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -23,14 +22,12 @@ func TestTypedGitDependencyOwnershipIsPreserved(t *testing.T) {
 		t.Run(string(removeType), func(t *testing.T) {
 			library := t.TempDir()
 			skill := CatalogEntry{Type: LibraryTypeSkill, Name: "skill-repo", Path: "skills/skill-repo", Source: "git", Repository: "https://github.com/owner/skill-repo.git", Ref: otherRemoteSHA}
-			plugin := CatalogEntry{Type: LibraryTypePlugin, Name: "mkt/plugin", Category: "mkt", Path: "marketplaces/mkt/plugin/.claude-plugin/plugin.json", Source: "marketplace", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
+			plugin := CatalogEntry{Type: LibraryTypePlugin, Name: "mkt/plugin", Category: "mkt", Path: "plugins/plugin", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA, MarketplaceFormat: PluginMarketplaceFormatClaude}
 			requireNoError(t, WriteCatalog(library, LibraryTypeSkill, []CatalogEntry{skill}))
 			requireNoError(t, WriteCatalog(library, LibraryTypePlugin, []CatalogEntry{plugin}))
-			requireNoError(t, os.MkdirAll(filepath.Join(library, "plugins", "marketplaces", "mkt", "plugin", ".claude-plugin"), 0o755))
-			requireNoError(t, os.WriteFile(filepath.Join(library, "plugins", "marketplaces", "mkt", "plugin", ".claude-plugin", "plugin.json"), []byte(`{"name":"plugin"}`), 0o644))
 			unknown := APMDependency{Git: &GitDependency{Repository: "https://github.com/other/unknown.git", Path: "package", Ref: otherRemoteSHA}}
 			skillDependency := APMDependency{Git: &GitDependency{Repository: skill.Repository, Path: skill.Path, Ref: skill.Ref}}
-			pluginDependency := APMDependency{Local: filepath.Join(library, "plugins", "marketplaces", "mkt", "plugin")}
+			pluginDependency := APMDependency{Git: &GitDependency{Repository: plugin.Repository, Path: plugin.Path, Ref: plugin.Ref}}
 			project := createAPMProject(t, APMManifest{Dependencies: APMDependencies{APM: []APMDependency{skillDependency, pluginDependency, unknown}}})
 			name := skill.Name
 			want := []APMDependency{pluginDependency, unknown}

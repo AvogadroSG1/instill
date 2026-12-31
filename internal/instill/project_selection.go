@@ -25,8 +25,11 @@ type ProjectSelectionOptions struct {
 	Project     Project
 	LibraryPath string
 	Selection   ProjectSelection
+	Targets     []string
+	TargetsSet  bool
 	Runner      CommandRunner
 	Stdout      io.Writer
+	Stdin       *os.File
 }
 
 // projectContentFileSnapshot records one matching output without following symlinks.
@@ -55,6 +58,9 @@ type projectSelectionPlan struct {
 }
 
 func buildProjectSelectionPlan(opts ProjectSelectionOptions) (*projectSelectionPlan, error) {
+	if len(normalizeSkills(opts.Selection.Prompts)) > 0 {
+		return nil, ValidateLibraryType(LibraryTypePrompt)
+	}
 	skills, err := LoadCatalog(opts.LibraryPath, LibraryTypeSkill)
 	if err != nil {
 		return nil, err
@@ -71,11 +77,6 @@ func buildProjectSelectionPlan(opts ProjectSelectionOptions) (*projectSelectionP
 	if err != nil {
 		return nil, err
 	}
-	prompts, err := LoadCatalog(opts.LibraryPath, LibraryTypePrompt)
-	if err != nil {
-		return nil, err
-	}
-
 	// Validate the entire selection before resolving any selected entries into output.
 	for _, group := range []struct {
 		typ     LibraryType
@@ -86,7 +87,6 @@ func buildProjectSelectionPlan(opts ProjectSelectionOptions) (*projectSelectionP
 		{LibraryTypePlugin, opts.Selection.Plugins, plugins},
 		{LibraryTypeMCP, opts.Selection.MCPs, mcps},
 		{LibraryTypeInstruction, opts.Selection.Instructions, instructions},
-		{LibraryTypePrompt, opts.Selection.Prompts, prompts},
 	} {
 		byName := catalogEntriesByName(group.entries)
 		for _, name := range normalizeSkills(group.names) {
@@ -124,7 +124,6 @@ func buildProjectSelectionPlan(opts ProjectSelectionOptions) (*projectSelectionP
 		entries []CatalogEntry
 	}{
 		{LibraryTypeInstruction, opts.Selection.Instructions, instructions},
-		{LibraryTypePrompt, opts.Selection.Prompts, prompts},
 	} {
 		snapshot, err := captureProjectContent(opts.Project.Root, opts.LibraryPath, group.typ, group.names, group.entries)
 		if err != nil {

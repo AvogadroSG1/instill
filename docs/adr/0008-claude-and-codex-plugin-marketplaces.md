@@ -1,3 +1,5 @@
+> **Status: superseded by ADR 0011** — [ADR 0011: APM Delegation, Pi/OMP Targeting, and the MCP Split](0011-apm-delegation-pi-omp-targeting-mcp-split.md) replaces Claude/Codex marketplace discovery with APM 1.0.2 delegation. The original decision is preserved below for history.
+
 # Claude and Codex Plugin Marketplace Discovery
 
 **Status:** accepted  

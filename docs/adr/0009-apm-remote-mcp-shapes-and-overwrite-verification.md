@@ -1,3 +1,5 @@
+> **Status: superseded by ADR 0011** — [ADR 0011: APM Delegation, Pi/OMP Targeting, and the MCP Split](0011-apm-delegation-pi-omp-targeting-mcp-split.md) replaces the APM 0.39.0 remote-MCP shape table and overwrite-verification contract with APM 1.0.2 delegation. The original decision is preserved below for history.
+
 # ADR 0009: APM 0.39.0 Remote MCP Shapes & Overwrite Verification Contract
 
 - **Status:** Accepted

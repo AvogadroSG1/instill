@@ -12,71 +12,8 @@ func newImportCommand(cfg commandConfig) *cobra.Command {
 		Use:   "import",
 		Short: "Import existing skill and MCP state into instill catalogs",
 	}
-	command.AddCommand(newImportOldInstillCommand(cfg))
-	command.AddCommand(newImportGraftCommand(cfg))
-	command.AddCommand(newImportClaudeCommand(cfg))
 	command.AddCommand(newImportDirectoryCommand(cfg))
 	return command
-}
-
-func newImportOldInstillCommand(cfg commandConfig) *cobra.Command {
-	return &cobra.Command{
-		Use:   "old-instill",
-		Short: "Import a legacy instill project manifest into apm.yml",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			libraryPath, project, err := importContext(cfg)
-			if err != nil {
-				return err
-			}
-			if err := instill.EnsureAPM(cfg.runner); err != nil {
-				return err
-			}
-			return instill.ImportOldInstill(instill.ImportOptions{
-				Project:     project,
-				LibraryPath: libraryPath,
-			})
-		},
-	}
-}
-
-func newImportGraftCommand(cfg commandConfig) *cobra.Command {
-	return &cobra.Command{
-		Use:   "graft",
-		Short: "Import graft MCP state into apm.yml and the library catalog",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			libraryPath, project, err := importContext(cfg)
-			if err != nil {
-				return err
-			}
-			if err := instill.EnsureAPM(cfg.runner); err != nil {
-				return err
-			}
-			return instill.ImportGraft(instill.ImportOptions{
-				Project:     project,
-				LibraryPath: libraryPath,
-			})
-		},
-	}
-}
-
-func newImportClaudeCommand(cfg commandConfig) *cobra.Command {
-	return &cobra.Command{
-		Use:   "claude",
-		Short: "Import Claude MCP configuration into the library catalog",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			libraryPath, _, err := importContext(cfg)
-			if err != nil {
-				return err
-			}
-			if err := instill.EnsureAPM(cfg.runner); err != nil {
-				return err
-			}
-			return instill.ImportClaude(instill.ImportOptions{LibraryPath: libraryPath})
-		},
-	}
 }
 
 func newImportDirectoryCommand(cfg commandConfig) *cobra.Command {

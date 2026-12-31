@@ -2,6 +2,7 @@ package instill
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -112,7 +113,7 @@ func TestPickAddsSkillPathAndRunsAPMInstall(t *testing.T) {
 	requireEqual(t, localDependencies(filepath.Join(library, "skills", "docker")), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
@@ -144,7 +145,7 @@ func TestPickAddsPluginPathAndRunsAPMInstall(t *testing.T) {
 	requireEqual(t, localDependencies(filepath.Join(library, "plugins", "shortcuts-playground", "claude")), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
@@ -268,7 +269,7 @@ func TestPickAddsMCPBlockAndRunsAPMInstall(t *testing.T) {
 	}}, manifest.Dependencies.MCP)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
@@ -357,11 +358,135 @@ func TestPickCopiesInstructionAndRunsAPMInstall(t *testing.T) {
 	requireContains(t, got, "# instruction python-rules")
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 	})
 }
 
-func TestPickCopiesPromptAndRunsAPMInstall(t *testing.T) {
+func TestPickInstructionFirstPickInstallFailureRollsBackContent(t *testing.T) {
+	t.Parallel()
+
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		instructions: []CatalogEntry{{
+			Type:    LibraryTypeInstruction,
+			Name:    "python-rules",
+			Path:    "python-rules/INSTRUCTION.md",
+			ApplyTo: "**/*.py",
+		}},
+	})
+	root := t.TempDir()
+	project := Project{Root: root, ManifestPath: filepath.Join(root, "apm.yml")}
+	// Pre-existing instruction content must survive the rollback.
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".apm", "instructions"), 0o750))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".apm", "instructions", "keep.instructions.md"), []byte("keep me\n"), 0o644))
+
+	err := Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Type:        LibraryTypeInstruction,
+		Add:         []string{"python-rules"},
+		Targets:     []string{"claude"},
+		TargetsSet:  true,
+		Runner: func(name string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "install" {
+				return []byte("install exploded\n"), errors.New("exit status 1")
+			}
+			return []byte("apm 1.0.2\n"), nil
+		},
+		Stdout: &bytes.Buffer{},
+	})
+	if err == nil {
+		t.Fatal("Pick() error = nil, want install failure")
+	}
+	requireContains(t, ErrorMessage(err), "install exploded")
+	assertPathMissing(t, filepath.Join(root, "apm.yml"))
+	assertPathMissing(t, filepath.Join(root, ".apm", "instructions", "python-rules.instructions.md"))
+	requireEqual(t, "keep me\n", readFile(t, filepath.Join(root, ".apm", "instructions", "keep.instructions.md")))
+}
+
+func TestPickUnknownInstructionMidListLeavesNoPartialContent(t *testing.T) {
+	t.Parallel()
+
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		instructions: []CatalogEntry{{
+			Type:    LibraryTypeInstruction,
+			Name:    "python-rules",
+			Path:    "python-rules/INSTRUCTION.md",
+			ApplyTo: "**/*.py",
+		}},
+	})
+	project := createAPMProject(t, APMManifest{})
+	before, err := os.ReadFile(project.ManifestPath)
+	requireNoError(t, err)
+
+	err = Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Type:        LibraryTypeInstruction,
+		Add:         []string{"python-rules", "missing-rules"},
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      &bytes.Buffer{},
+	})
+	if err == nil {
+		t.Fatal("Pick() error = nil, want unknown instruction error")
+	}
+	requireContains(t, ErrorMessage(err), "unknown instruction: missing-rules")
+	assertPathMissing(t, filepath.Join(project.Root, ".apm", "instructions", "python-rules.instructions.md"))
+	after, err := os.ReadFile(project.ManifestPath)
+	requireNoError(t, err)
+	requireEqual(t, string(before), string(after))
+}
+
+func TestPickInstructionOnlyInstallFailureRestoresContentOnExistingProject(t *testing.T) {
+	t.Parallel()
+
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		instructions: []CatalogEntry{
+			{
+				Type:    LibraryTypeInstruction,
+				Name:    "python-rules",
+				Path:    "python-rules/INSTRUCTION.md",
+				ApplyTo: "**/*.py",
+			},
+			{
+				Type:    LibraryTypeInstruction,
+				Name:    "go-rules",
+				Path:    "go-rules/INSTRUCTION.md",
+				ApplyTo: "**/*.go",
+			},
+		},
+	})
+	project := createAPMProject(t, APMManifest{})
+	instructionsDir := filepath.Join(project.Root, ".apm", "instructions")
+	requireNoError(t, os.MkdirAll(instructionsDir, 0o750))
+	requireNoError(t, os.WriteFile(filepath.Join(instructionsDir, "python-rules.instructions.md"), []byte("pre-existing python rules\n"), 0o644))
+	before, err := os.ReadFile(project.ManifestPath)
+	requireNoError(t, err)
+
+	err = Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Type:        LibraryTypeInstruction,
+		Add:         []string{"python-rules", "go-rules"},
+		Runner: func(name string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "install" {
+				return []byte("install exploded\n"), errors.New("exit status 1")
+			}
+			return []byte("apm 1.0.2\n"), nil
+		},
+		Stdout: &bytes.Buffer{},
+	})
+	if err == nil {
+		t.Fatal("Pick() error = nil, want install failure")
+	}
+	requireContains(t, ErrorMessage(err), "install exploded")
+	requireEqual(t, "pre-existing python rules\n", readFile(t, filepath.Join(instructionsDir, "python-rules.instructions.md")))
+	assertPathMissing(t, filepath.Join(instructionsDir, "go-rules.instructions.md"))
+	after, err := os.ReadFile(project.ManifestPath)
+	requireNoError(t, err)
+	requireEqual(t, string(before), string(after))
+}
+
+func TestPickRejectsPromptAdd(t *testing.T) {
 	t.Parallel()
 
 	library := createCatalogLibrary(t, catalogLibrarySeed{
@@ -383,13 +508,11 @@ func TestPickCopiesPromptAndRunsAPMInstall(t *testing.T) {
 		Stdout:      &bytes.Buffer{},
 	})
 
-	requireNoError(t, err)
-	got := readFile(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md"))
-	requireContains(t, got, "# prompt debug")
-	assertCommands(t, calls, []string{
-		"apm --version",
-		"apm install --root " + project.Root,
-	})
+	if err == nil || !strings.Contains(err.Error(), "prompt has been retired") {
+		t.Fatalf("Pick(prompt add) error = %v, want retirement error", err)
+	}
+	assertPathMissing(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md"))
+	assertCommands(t, calls, []string{})
 }
 
 func TestPickRemovalUpdatesManifestAndCallsAPMPrune(t *testing.T) {
@@ -461,7 +584,7 @@ func TestPickMixedAddAndRemoveRunsInstallThenPrune(t *testing.T) {
 	requireEqual(t, localDependencies(filepath.Join(library, "skills", "golang")), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
-		"apm install --root " + project.Root,
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
 	})
 }
@@ -665,7 +788,7 @@ func TestPickRemovalDeletesCopiedInstructionMissingFromCatalog(t *testing.T) {
 	})
 }
 
-func TestPickRemovalDeletesCopiedPromptMissingFromCatalog(t *testing.T) {
+func TestPickRejectsPromptRemoval(t *testing.T) {
 	t.Parallel()
 
 	library := createCatalogLibrary(t, catalogLibrarySeed{})
@@ -687,12 +810,13 @@ func TestPickRemovalDeletesCopiedPromptMissingFromCatalog(t *testing.T) {
 		Stdout:      &bytes.Buffer{},
 	})
 
-	requireNoError(t, err)
-	assertPathMissing(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md"))
-	assertCommands(t, calls, []string{
-		"apm --version",
-		"apm prune",
-	})
+	if err == nil || !strings.Contains(err.Error(), "prompt has been retired") {
+		t.Fatalf("Pick(prompt removal) error = %v, want retirement error", err)
+	}
+	if got := readFile(t, filepath.Join(project.Root, ".apm", "prompts", "debug.prompt.md")); got != "old" {
+		t.Fatalf("prompt file = %q, want unchanged %q", got, "old")
+	}
+	assertCommands(t, calls, []string{})
 }
 
 func TestPickInstallManifestRollback(t *testing.T) {
@@ -721,7 +845,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 				*calls = append(*calls, cmd)
 			}
 			if cmd == "apm --version" {
-				return []byte("apm 0.40.0\n"), nil
+				return []byte("apm 1.0.2\n"), nil
 			}
 			if len(args) > 0 && args[0] == "install" {
 				if onInstall != nil {
@@ -772,7 +896,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		}
 		assertCommands(t, calls, []string{
 			"apm --version",
-			"apm install --root " + root,
+			"apm install --no-frozen --root " + root,
 		})
 	})
 
@@ -797,7 +921,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		requireEqual(t, original, readFile(t, manifestPath))
 		assertCommands(t, calls, []string{
 			"apm --version",
-			"apm install --root " + root,
+			"apm install --no-frozen --root " + root,
 		})
 	})
 
@@ -811,6 +935,8 @@ func TestPickInstallManifestRollback(t *testing.T) {
 			LibraryPath: library,
 			Type:        LibraryTypePlugin,
 			Add:         []string{"legacy-hooks"},
+			Targets:     []string{"codex"},
+			TargetsSet:  true,
 			Runner:      newFailingInstallRunner(&calls, nil),
 			Stdout:      ioDiscard(),
 		})
@@ -935,40 +1061,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		requireEqual(t, os.FileMode(0o600), info.Mode().Perm())
 	})
 
-	t.Run("post-install MCP reconciliation error keeps published manifest", func(t *testing.T) {
-		isolateMCPEnvironment(t)
-		root := t.TempDir()
-		manifestPath := filepath.Join(root, "apm.yml")
-		original := "name: post-install\nversion: 0.1.0\ntargets: [opencode]\ndependencies:\n  apm: []\n  mcp: []\n"
-		requireNoError(t, os.WriteFile(manifestPath, []byte(original), 0o644))
-		project := Project{Root: root, ManifestPath: manifestPath}
-		runner := func(name string, args ...string) ([]byte, error) {
-			if len(args) == 1 && args[0] == "--version" {
-				return []byte("apm 0.40.0\n"), nil
-			}
-			if len(args) > 0 && args[0] == "install" {
-				// Write invalid OpenCode JSON during successful install so post-install MCP reconciliation fails.
-				requireNoError(t, os.WriteFile(filepath.Join(root, "opencode.json"), []byte("{invalid json"), 0o644))
-				return []byte("ok\n"), nil
-			}
-			return []byte("ok\n"), nil
-		}
-		err := Pick(PickOptions{
-			Project:     project,
-			LibraryPath: library,
-			Type:        LibraryTypePlugin,
-			Add:         []string{"legacy-hooks"},
-			Runner:      runner,
-			Stdout:      ioDiscard(),
-		})
-		if err == nil {
-			t.Fatal("Pick() error = nil, want post-install MCP error")
-		}
-		requireNotContains(t, ErrorMessage(err), "restored apm.yml")
-		requireContains(t, readFile(t, manifestPath), "legacy-hooks")
-	})
-
-	t.Run("removal-only failure retains removal and does not restore", func(t *testing.T) {
+	t.Run("removal-only failure restores manifest and does not keep removal", func(t *testing.T) {
 		root := t.TempDir()
 		manifestPath := filepath.Join(root, "apm.yml")
 		pluginPath := filepath.Join(library, "plugins", "legacy-hooks")
@@ -980,7 +1073,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 			cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
 			calls = append(calls, cmd)
 			if cmd == "apm --version" {
-				return []byte("apm 0.40.0\n"), nil
+				return []byte("apm 1.0.2\n"), nil
 			}
 			if len(args) > 0 && args[0] == "prune" {
 				return []byte("prune boom\n"), sentinelErr
@@ -998,11 +1091,89 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		if err == nil {
 			t.Fatal("Pick() error = nil, want prune failure")
 		}
-		requireNotContains(t, ErrorMessage(err), "restored apm.yml")
-		requireNotContains(t, readFile(t, manifestPath), "legacy-hooks")
+		requireContains(t, readFile(t, manifestPath), "legacy-hooks")
+		requireEqual(t, original, readFile(t, manifestPath))
 		assertCommands(t, calls, []string{
 			"apm --version",
 			"apm prune",
 		})
 	})
+}
+
+func TestPickNoSyncMakesZeroRunnerCalls(t *testing.T) {
+	t.Parallel()
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		skills:       []CatalogEntry{{Type: LibraryTypeSkill, Name: "docker", Path: "docker/SKILL.md"}},
+		instructions: []CatalogEntry{{Type: LibraryTypeInstruction, Name: "python-rules", Path: "python-rules/INSTRUCTION.md"}},
+	})
+	project := createAPMProject(t, APMManifest{})
+	var calls []string
+	requireNoError(t, Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Entries: []PickEntry{
+			{Type: LibraryTypeSkill, Name: "docker"},
+			{Type: LibraryTypeInstruction, Name: "python-rules"},
+		},
+		NoSync: true,
+		Runner: recordingRunner(&calls, nil),
+		Stdout: ioDiscard(),
+	}))
+	if len(calls) != 0 {
+		t.Fatalf("runner calls = %v, want zero with NoSync", calls)
+	}
+	if _, err := os.Stat(filepath.Join(project.Root, ".apm", "instructions", "python-rules.instructions.md")); err != nil {
+		t.Fatalf("instruction file missing: %v", err)
+	}
+}
+
+func TestPickMixedTypeRemoveUsesSinglePrunePass(t *testing.T) {
+	t.Parallel()
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		skills: []CatalogEntry{{Type: LibraryTypeSkill, Name: "docker", Path: "docker/SKILL.md"}},
+		mcp:    []CatalogEntry{{Type: LibraryTypeMCP, Name: "local-db", Transport: "stdio", Command: "sqlite-mcp"}},
+	})
+	project := createAPMProject(t, APMManifest{Dependencies: APMDependencies{
+		APM: localDependencies(skillDependencyPath(library, CatalogEntry{Name: "docker", Path: "docker/SKILL.md"})),
+		MCP: []MCPDependency{{Name: "local-db", Transport: "stdio", Command: "sqlite-mcp"}},
+	}})
+	var calls []string
+	requireNoError(t, Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Entries: []PickEntry{
+			{Type: LibraryTypeSkill, Name: "docker", Remove: true},
+			{Type: LibraryTypeMCP, Name: "local-db", Remove: true},
+		},
+		Runner: recordingRunner(&calls, nil),
+		Stdout: ioDiscard(),
+	}))
+	assertCommands(t, calls, []string{"apm --version", "apm prune"})
+}
+
+func TestRestoreContentSnapshotRestoresSymlinkAtInstructionPath(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	target := filepath.Join(root, "elsewhere.md")
+	requireNoError(t, os.WriteFile(target, []byte("target content"), 0o644))
+	destination := projectContentPath(root, LibraryTypeInstruction, "python-rules")
+	requireNoError(t, os.MkdirAll(filepath.Dir(destination), 0o750))
+	requireNoError(t, os.Symlink(target, destination))
+
+	snap := snapshotContentFiles(root, []string{"python-rules"}, nil)
+	requireNoError(t, writeFileAtomic(destination, []byte("replacement"), 0o644))
+
+	requireNoError(t, withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
+		return restoreContentSnapshot(ctx, held, root, snap)
+	}))
+
+	info, err := os.Lstat(destination)
+	requireNoError(t, err)
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("destination mode = %v, want symlink", info.Mode())
+	}
+	got, err := os.Readlink(destination)
+	requireNoError(t, err)
+	requireEqual(t, target, got)
 }

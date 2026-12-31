@@ -1,14 +1,13 @@
 package instill
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
 
 func TestResolveOverwriteTargets(t *testing.T) {
@@ -107,7 +106,6 @@ func TestPrepareProjectOverwriteDetectsAuditedTargetBeforePiFallback(t *testing.
 }
 
 func TestApplyProjectSelectionRejectsUnsupportedSSEBeforeReset(t *testing.T) {
-	isolateMCPEnvironment(t)
 	library := overwriteTestLibrary(t, []CatalogEntry{
 		{Type: LibraryTypeMCP, Name: "sse-probe", Transport: "sse", URL: "https://example.invalid/events"},
 	})
@@ -129,7 +127,10 @@ func TestApplyProjectSelectionRejectsUnsupportedSSEBeforeReset(t *testing.T) {
 				Selection: ProjectSelection{MCPs: []string{"sse-probe"}},
 				Runner: func(name string, args ...string) ([]byte, error) {
 					if name == "apm" && len(args) == 1 && args[0] == "--version" {
-						return []byte("apm 0.39.0\n"), nil
+						return []byte("apm 1.0.2\n"), nil
+					}
+					if name == "apm" && len(args) > 0 && args[0] == "audit" {
+						return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
 					}
 					t.Errorf("APM called after version check: %s %v", name, args)
 					return nil, nil
@@ -149,7 +150,6 @@ func TestApplyProjectSelectionRejectsUnsupportedSSEBeforeReset(t *testing.T) {
 }
 
 func TestApplyProjectSelectionRejectsPackageSSEBeforeReset(t *testing.T) {
-	isolateMCPEnvironment(t)
 	const packageManifest = `name: events-package
 version: 1.0.0
 dependencies:
@@ -165,8 +165,9 @@ dependencies:
 	plugin := CatalogEntry{Type: LibraryTypePlugin, Name: "events-plugin", Path: "events-plugin/.claude-plugin/plugin.json"}
 	marketplace := CatalogEntry{
 		Type: LibraryTypePlugin, Name: "fixtures/events-plugin", Category: "fixtures",
-		Path: "marketplaces/fixtures/events-plugin/.claude-plugin/plugin.json", Source: pluginMarketplaceSource,
+		Path: "events-plugin", Source: "git",
 		Repository: "https://github.com/example/plugins.git", Ref: strings.Repeat("a", 40),
+		MarketplaceFormat: PluginMarketplaceFormatClaude,
 	}
 	for _, tt := range []struct {
 		label, sourceDir string
@@ -175,6 +176,7 @@ dependencies:
 		files            map[string]string
 		rootShadows      bool
 		allowInstall     bool
+		gitFiles         map[string]string
 	}{
 		{
 			label:     "local plugin",
@@ -185,8 +187,9 @@ dependencies:
 		{
 			label:     "marketplace plugin",
 			entry:     marketplace,
-			sourceDir: "plugins/marketplaces/fixtures/events-plugin",
+			sourceDir: "plugins/events-plugin",
 			selection: ProjectSelection{Plugins: []string{"fixtures/events-plugin"}},
+			gitFiles:  map[string]string{"events-plugin/apm.yml": packageManifest},
 		},
 		{
 			label:     "local skill",
@@ -259,9 +262,9 @@ dependencies:
 		{
 			label:     "native marketplace plugin inline MCP",
 			entry:     marketplace,
-			sourceDir: "plugins/marketplaces/fixtures/events-plugin",
+			sourceDir: "plugins/events-plugin",
 			selection: ProjectSelection{Plugins: []string{"fixtures/events-plugin"}},
-			files:     map[string]string{".claude-plugin/plugin.json": inlineMCP},
+			gitFiles:  map[string]string{"events-plugin/.claude-plugin/plugin.json": inlineMCP},
 		},
 		{
 			label:     "native root plugin manifest inline MCP",
@@ -315,15 +318,17 @@ dependencies:
 				tt.selection.MCPs = []string{"package-events"}
 			}
 			library := overwriteTestLibrary(t, entries)
-			source := filepath.Join(library, tt.sourceDir)
-			if tt.files == nil {
-				writeOverwriteFile(t, filepath.Join(source, "apm.yml"), []byte(packageManifest), 0644)
-			} else {
-				if err := os.Remove(filepath.Join(source, "apm.yml")); err != nil && !os.IsNotExist(err) {
-					t.Fatal(err)
-				}
-				for name, contents := range tt.files {
-					writeOverwriteFile(t, filepath.Join(source, name), []byte(contents), 0644)
+			if tt.gitFiles == nil {
+				source := filepath.Join(library, tt.sourceDir)
+				if tt.files == nil {
+					writeOverwriteFile(t, filepath.Join(source, "apm.yml"), []byte(packageManifest), 0644)
+				} else {
+					if err := os.Remove(filepath.Join(source, "apm.yml")); err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+					for name, contents := range tt.files {
+						writeOverwriteFile(t, filepath.Join(source, name), []byte(contents), 0644)
+					}
 				}
 			}
 			const manifest = "name: example\nversion: 1.0.0\ntargets: [claude, codex]\n"
@@ -333,19 +338,28 @@ dependencies:
 			writeOverwriteFile(t, configPath, []byte(sentinel), 0600)
 			const reachedInstall = "APM install reached after SSE validation"
 			allowInstall := tt.rootShadows || tt.allowInstall
+			runner := func(name string, args ...string) ([]byte, error) {
+				if tt.gitFiles != nil {
+					if out, ok, err := overwriteGitRunner(t, tt.gitFiles, name, args...); ok {
+						return out, err
+					}
+				}
+				if name == "apm" && len(args) == 1 && args[0] == "--version" {
+					return []byte("apm 1.0.2\n"), nil
+				}
+				if name == "apm" && len(args) > 0 && args[0] == "audit" {
+					return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
+				}
+				if allowInstall && name == "apm" && len(args) > 0 && args[0] == "install" {
+					return []byte(reachedInstall), os.ErrPermission
+				}
+				t.Errorf("APM called after version check: %s %v", name, args)
+				return nil, nil
+			}
 			err := ApplyProjectSelection(ProjectSelectionOptions{
 				Project: project, LibraryPath: library,
 				Selection: tt.selection,
-				Runner: func(name string, args ...string) ([]byte, error) {
-					if name == "apm" && len(args) == 1 && args[0] == "--version" {
-						return []byte("apm 0.39.0\n"), nil
-					}
-					if allowInstall && name == "apm" && len(args) > 0 && args[0] == "install" {
-						return []byte(reachedInstall), os.ErrPermission
-					}
-					t.Errorf("APM called after version check: %s %v", name, args)
-					return nil, nil
-				},
+				Runner:    runner,
 			})
 			message := ErrorMessage(err)
 			if allowInstall {
@@ -367,37 +381,71 @@ dependencies:
 	}
 }
 
-func TestDetachOverwriteLockPreservesOtherLockFields(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "apm.lock.yaml")
-	before := []byte("lockfile_version: \"3\"\nmcp_target_servers:\n  windsurf: [old]\nmcp_servers: [old]\nmcp_configs: {old: {command: stale}}\nmcp_config_provenance: {old: stale}\nmcp_omissions: {old: stale}\ndependencies: [{name: pkg, resolved: abc}]\ndeployments:\n  - target: mcp\n    name: old\n  - target: codex\n    name: skill\n")
-	if err := os.WriteFile(path, before, 0600); err != nil {
-		t.Fatal(err)
+// overwriteGitRunner answers the git invocations openGitSnapshotWithOptions
+// and gitSnapshot.checkoutTo issue, serving files from an in-memory tree
+// keyed by repository-relative path. ok is false for non-git calls.
+func overwriteGitRunner(t *testing.T, files map[string]string, name string, args ...string) ([]byte, bool, error) {
+	t.Helper()
+	if name != "git" || len(args) < 1 {
+		return nil, false, nil
 	}
-	file := &overwriteFile{path: path, before: before, mode: 0600}
-	if err := detachOverwriteLock(file); err != nil {
-		t.Fatal(err)
+	// Commands may carry a leading "-C <dir>" or "--git-dir=... --work-tree=..."
+	// prefix; locate the subcommand token instead of assuming a fixed index.
+	sub := -1
+	for i, a := range args {
+		switch a {
+		case "ls-remote", "init", "remote", "fetch", "checkout", "rev-parse", "ls-tree", "show", "cat-file":
+			sub = i
+		}
 	}
-	var got map[string]any
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	if sub < 0 {
+		t.Errorf("unexpected git call: %v", args)
+		return nil, true, errors.New("unexpected git call")
 	}
-	if err := yaml.Unmarshal(data, &got); err != nil {
-		t.Fatal(err)
+	switch args[sub] {
+	case "ls-remote":
+		return []byte(strings.Repeat("a", 40) + "\tHEAD\n"), true, nil
+	case "init", "remote", "fetch":
+		return nil, true, nil
+	case "checkout":
+		// checkoutTo passes --git-dir=... --work-tree=<dest> before -c.
+		for _, a := range args {
+			if strings.HasPrefix(a, "--work-tree=") {
+				dest := strings.TrimPrefix(a, "--work-tree=")
+				for rel, body := range files {
+					p := filepath.Join(dest, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		return nil, true, nil
+	case "rev-parse":
+		return []byte(strings.Repeat("a", 40) + "\n"), true, nil
+	case "ls-tree":
+		var out strings.Builder
+		for rel := range files {
+			fmt.Fprintf(&out, "100644 blob %s\t%s\n", strings.Repeat("b", 40), rel)
+		}
+		return []byte(out.String()), true, nil
+	case "show":
+		if sub+1 < len(args) {
+			if idx := strings.Index(args[sub+1], ":"); idx >= 0 {
+				if body, ok := files[args[sub+1][idx+1:]]; ok {
+					return []byte(body), true, nil
+				}
+			}
+		}
+		return nil, true, errors.New("unknown file")
+	case "cat-file":
+		return []byte("1\n"), true, nil
 	}
-	if _, ok := got["mcp_target_servers"]; !ok {
-		t.Fatal("mcp_target_servers key was not retained")
-	}
-	if len(got["mcp_servers"].([]any)) != 0 || len(got["mcp_configs"].(map[string]any)) != 0 || len(got["mcp_config_provenance"].(map[string]any)) != 0 || len(got["mcp_omissions"].(map[string]any)) != 0 {
-		t.Fatalf("stale MCP lock state was not cleared: %#v", got)
-	}
-	if got["dependencies"] == nil {
-		t.Fatalf("unrelated fields lost: %#v", got)
-	}
-	deployments := got["deployments"].([]any)
-	if len(deployments) != 1 || deployments[0].(map[string]any)["target"] != "codex" {
-		t.Fatalf("deployments=%#v", deployments)
-	}
+	t.Errorf("unexpected git call: %v", args)
+	return nil, true, errors.New("unexpected git call")
 }
 
 func TestClearOverwriteDirectoryUnlinksSymlinkWithoutFollowing(t *testing.T) {
@@ -442,31 +490,6 @@ func TestClearManagedContextSectionPreservesOutsideBytes(t *testing.T) {
 	} {
 		if _, err := clearManagedContextSection(malformed, "<!-- apm:start -->", "<!-- apm:end -->"); err == nil {
 			t.Fatalf("clearManagedContextSection(%q) succeeded, want malformed marker error", malformed)
-		}
-	}
-}
-func TestPrepareLockRejectsEscapingDeploymentPaths(t *testing.T) {
-	tests := []struct{ name, lock string }{
-		{name: "absolute deployed file", lock: "dependencies: [{name: x, deployed_files: [/tmp/global]}]"},
-		{name: "parent traversal", lock: "dependencies: [{name: x, deployed_files: [../../outside]}]"},
-		{name: "global deployment scope", lock: "deployments: [{target: codex, value: .codex/agents, scope: global}]"},
-		{name: "absolute deployment value", lock: "deployments: [{target: codex, value: /outside, scope: project}]"},
-		{name: "dependency scope type", lock: "dependencies: [{name: x, scope: [project]}]"},
-		{name: "duplicate root key", lock: "dependencies: []\ndependencies: []"},
-		{name: "anchor", lock: "x: &x []\ndependencies: *x"},
-	}
-	for _, version := range []string{"3", "4"} {
-		for _, test := range tests {
-			t.Run("v"+version+"/"+test.name, func(t *testing.T) {
-				root := t.TempDir()
-				if err := os.WriteFile(filepath.Join(root, "apm.lock.yaml"), []byte("lockfile_version: \""+version+"\"\n"+test.lock), 0600); err != nil {
-					t.Fatal(err)
-				}
-				plan := &projectOverwritePlan{root: root}
-				if err := plan.prepareLock(); err == nil {
-					t.Fatal("prepareLock succeeded for unsafe deployment")
-				}
-			})
 		}
 	}
 }
@@ -520,134 +543,6 @@ func TestPrepareConfigResetsCopilotEnabledPluginsAsObject(t *testing.T) {
 	}
 	if len(plugins) != 0 || string(result["other"]) != "7" {
 		t.Fatalf("reset settings = %s, want empty enabledPlugins and preserved other value", plan.files[0].after)
-	}
-}
-
-func TestPrepareLockRejectsUnsupportedSchema(t *testing.T) {
-	tests := []struct {
-		name string
-		lock string
-	}{
-		{name: "unknown lockfile version", lock: `lockfile_version: "5"`},
-		{name: "invalid MCP config map", lock: "lockfile_version: \"3\"\nmcp_configs: []"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			if err := os.WriteFile(filepath.Join(root, "apm.lock.yaml"), []byte(test.lock), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := (&projectOverwritePlan{root: root}).prepareLock(); err == nil {
-				t.Fatal("prepareLock succeeded for unsupported lock schema")
-			}
-		})
-	}
-}
-
-func TestOverwriteApplyChecksLockSnapshotBeforeClearingNamespaces(t *testing.T) {
-	root := t.TempDir()
-	namespace := filepath.Join(root, ".agents", "skills")
-	if err := os.MkdirAll(namespace, 0700); err != nil {
-		t.Fatal(err)
-	}
-	sentinel := filepath.Join(namespace, "manual.md")
-	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	lockPath := filepath.Join(root, "apm.lock.yaml")
-	if err := os.WriteFile(lockPath, []byte("lockfile_version: \"3\"\ndependencies: []\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	directory, err := snapshotOverwriteDirectory(namespace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan := &projectOverwritePlan{root: root, directories: []overwriteDirectory{directory}}
-	if err := plan.prepareLock(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(lockPath, []byte("lockfile_version: \"3\"\ndependencies: [{name: changed}]\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	err = withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
-		return plan.apply(ctx, held)
-	})
-	if err == nil || !strings.Contains(ErrorMessage(err), "apm.lock.yaml changed during overwrite") {
-		t.Fatalf("apply error = %v, want lock snapshot conflict", err)
-	}
-	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
-		t.Fatalf("namespace changed before lock conflict: %q, %v", data, err)
-	}
-}
-
-func TestCaptureOverwriteOpenCodeUsesEffectiveProjectLayer(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "opencode.json"), []byte(`{"mcp":{"server":{"enabled":true}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "opencode.jsonc"), []byte(`{"mcp":{"server":{"enabled":false}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	state, err := captureOverwriteOpenCode(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	value, exists := state["server"]
-	if !exists || !value.Present || string(value.Value) != "false" {
-		t.Fatalf("effective project preference = %#v, want explicit false from later layer", value)
-	}
-}
-
-func TestReconcileOverwritePiMCPConfigMigratesLegacyNamespace(t *testing.T) {
-	t.Setenv("PI_MCP_CONFIG_MODE", "")
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := piProjectMCPPath(root)
-	before := `{"mcp-servers":{"keep":{"command":"old","args":[],"disabled":true,"custom":"preserve"},"stale":{"command":"stale","args":[]}},"_instillManagedServers":["keep","stale"]}`
-	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
-		t.Fatal(err)
-	}
-	previous, err := capturePiMCPEnableState(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "keep", Transport: "stdio", Command: "new"}
-	if err := reconcileOverwritePiMCPConfig(root, []CatalogEntry{entry}, []byte(before)); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyOverwritePiMCPConfig(root, []CatalogEntry{entry}, previous); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(data, &object); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := object[piLegacyServersKey]; exists {
-		t.Fatalf("legacy Pi namespace remains: %s", data)
-	}
-	var servers map[string]json.RawMessage
-	if err := json.Unmarshal(object[piMCPServersKey], &servers); err != nil {
-		t.Fatal(err)
-	}
-	if len(servers) != 1 {
-		t.Fatalf("canonical servers = %s, want only selected server", object[piMCPServersKey])
-	}
-	var server map[string]json.RawMessage
-	if err := json.Unmarshal(servers["keep"], &server); err != nil {
-		t.Fatal(err)
-	}
-	if string(server["command"]) != `"new"` || string(server["disabled"]) != "true" || string(server["custom"]) != `"preserve"` {
-		t.Fatalf("migrated server = %s, want updated definition and preserved user metadata/enabled state", servers["keep"])
-	}
-	var managed []string
-	if err := json.Unmarshal(object[piManagedKey], &managed); err != nil || len(managed) != 1 || managed[0] != "keep" {
-		t.Fatalf("managed names = %v, %v; want [keep]", managed, err)
 	}
 }
 
@@ -709,105 +604,155 @@ func TestPrepareConfigResetsUsesPiExclusiveModeSemantics(t *testing.T) {
 	}
 }
 
-func TestOverwriteApplyChecksPiSnapshotBeforeClearingNamespaces(t *testing.T) {
-	t.Setenv("PI_MCP_CONFIG_MODE", "")
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	manifestPath := filepath.Join(root, "apm.yml")
-	manifestBytes := []byte("name: p\nversion: 1.0.0\ntargets: [claude]\ndependencies: {apm: [], mcp: []}\n")
-	if err := os.WriteFile(manifestPath, manifestBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	project := Project{Root: root, ManifestPath: manifestPath}
-	document, err := loadManifestDocument(manifestPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	piPath := piProjectMCPPath(root)
-	if err := os.WriteFile(piPath, []byte(`{"mcpServers":{"manual":{"command":"old"}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	sentinel := filepath.Join(root, ".agents", "skills", "manual", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(sentinel), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	library := t.TempDir()
-	plan, err := prepareProjectOverwrite(ProjectSelectionOptions{Project: project, LibraryPath: library}, document.projection, nil, document)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(piPath, []byte(`{"mcpServers":{"manual":{"command":"changed"}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	err = withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
-		return plan.apply(ctx, held)
+// TestApplyProjectSelectionRemovesSymlinkedManagedExtension covers the
+// default install form: ledger-tracked extensions are symlinks, and the
+// reset must remove them instead of refusing the symlink as a writable MCP
+// configuration.
+func TestApplyProjectSelectionRemovesSymlinkedManagedExtension(t *testing.T) {
+	t.Parallel()
+
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeMCP, Name: "chosen-server", Transport: "stdio", Command: "/usr/bin/true", Args: []string{"chosen"}},
 	})
-	if err == nil || !strings.Contains(ErrorMessage(err), "Pi MCP configuration changed during overwrite") {
-		t.Fatalf("apply error = %v, want Pi snapshot conflict", err)
+	project := overwriteTestProject(t, []byte(`name: pi-overwrite-symlink
+version: 0.1.0
+targets: [pi]
+dependencies:
+  apm: []
+  mcp:
+    - name: old-server
+      transport: stdio
+      command: /old
+`))
+	piMCP := filepath.Join(project.Root, ".pi", "mcp.json")
+	writeOverwriteJSON(t, piMCP, map[string]any{"mcpServers": map[string]any{"stale-server": map[string]any{"command": "/stale"}}})
+	manualExt := filepath.Join(project.Root, ".pi", "extensions", "manual.ts")
+	writeOverwriteFile(t, manualExt, []byte("// hand-authored extension"), 0644)
+	target := filepath.Join(project.Root, ".agents", "skills", "x", "managed.ts")
+	writeOverwriteFile(t, target, []byte("// managed extension"), 0644)
+	managedExt := filepath.Join(project.Root, ".pi", "extensions", "managed.ts")
+	if err := os.Symlink(target, managedExt); err != nil {
+		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
-		t.Fatalf("namespace changed before Pi snapshot conflict: %q, %v", data, err)
+	writeOverwriteJSON(t, filepath.Join(project.Root, ".pi", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{{"path": ".pi/extensions/managed.ts", "target": ".agents/skills/x/managed.ts"}},
+	})
+	manualBefore, err := os.ReadFile(manualExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner := ahq12NewRunner(t, project.Root, library)
+	var output strings.Builder
+	err = ApplyProjectSelection(ProjectSelectionOptions{
+		Project:     project,
+		LibraryPath: library,
+		Selection:   ProjectSelection{MCPs: []string{"chosen-server"}},
+		Runner:      runner.Run,
+		Stdout:      &output,
+	})
+	if err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v, want symlinked managed extension reset to succeed", err)
+	}
+	data, readErr := os.ReadFile(piMCP)
+	if readErr == nil && strings.Contains(string(data), "stale-server") {
+		t.Fatalf(".pi/mcp.json = %q, want stale-server reset", data)
+	}
+	manualAfter, err := os.ReadFile(manualExt)
+	if err != nil || string(manualAfter) != string(manualBefore) {
+		t.Fatalf("unmanaged extension changed: got %q (%v), want %q", manualAfter, err, manualBefore)
+	}
+	if _, err := os.Lstat(managedExt); !os.IsNotExist(err) {
+		t.Fatalf("managed extension symlink %s still present (stat err = %v), want ledger-tracked symlink wiped", managedExt, err)
 	}
 }
 
-func TestReconcileOverwritePiMCPConfigRejectsChangedSnapshot(t *testing.T) {
-	t.Setenv("PI_MCP_CONFIG_MODE", "")
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
+func TestApplyProjectSelectionRootGitPluginSSEPreflight(t *testing.T) {
+	// A root-level git plugin has catalog Path "." and therefore dependency
+	// Path "" (remotePackageGitPath maps "." to ""). The SSE preflight must
+	// scan the ephemeral checkout root instead of rejecting the empty path.
+	const sseManifest = `name: root-events
+version: 1.0.0
+dependencies:
+  mcp:
+    - name: root-events-server
+      transport: sse
+      registry: false
+      url: https://example.invalid/events
+`
+	const httpManifest = `name: root-events
+version: 1.0.0
+dependencies:
+  mcp:
+    - name: root-events-server
+      transport: http
+      registry: false
+      url: https://example.invalid/http
+`
+	entry := CatalogEntry{
+		Type: LibraryTypePlugin, Name: "fixtures/root-events", Category: "fixtures",
+		Path: ".", Source: "git",
+		Repository: "https://github.com/example/root-plugins.git", Ref: strings.Repeat("a", 40),
+		MarketplaceFormat: PluginMarketplaceFormatClaude,
 	}
-	path := piProjectMCPPath(root)
-	before := []byte(`{"mcpServers":{"manual":{"command":"changed"}}}`)
-	if err := os.WriteFile(path, before, 0600); err != nil {
-		t.Fatal(err)
-	}
-	err := reconcileOverwritePiMCPConfig(root, nil, []byte(`{"mcpServers":{"manual":{"command":"old"}}}`))
-	if err == nil || !strings.Contains(ErrorMessage(err), "Pi MCP configuration changed during overwrite") {
-		t.Fatalf("reconcile error = %v, want Pi snapshot conflict", err)
-	}
-	if data, readErr := os.ReadFile(path); readErr != nil || string(data) != string(before) {
-		t.Fatalf("Pi config changed on snapshot conflict: %q, %v", data, readErr)
-	}
-}
-
-func TestVerifyOverwriteMCPOutputsSkipsAPMOnlyAggregatesForPi(t *testing.T) {
-	root := t.TempDir()
-	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "root-server", Transport: "stdio", Command: "/usr/bin/true"}
-	lock := overwriteLockState{
-		mcpServers:       []string{},
-		mcpConfigs:       map[string]*yaml.Node{},
-		mcpTargetServers: map[string][]string{},
-	}
-	if err := verifyOverwriteMCPOutputs(root, []string{"agent-skills"}, lock, []CatalogEntry{entry}, true); err != nil {
-		t.Fatalf("Pi-only output verification = %v, want no unavailable APM service metadata requirement", err)
-	}
-	if err := verifyOverwriteMCPOutputs(root, []string{"agent-skills"}, lock, []CatalogEntry{entry}, false); err == nil || !strings.Contains(err.Error(), "lock MCP servers do not match") {
-		t.Fatalf("non-Pi verification error = %v, want missing aggregate service lock rejection", err)
-	}
-}
-
-func TestValidateOverwritePiConfigPathRejectsSymlink(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, ".pi"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(t.TempDir(), "outside.json")
-	if err := os.WriteFile(outside, []byte("keep"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	path := piProjectMCPPath(root)
-	if err := os.Symlink(outside, path); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateOverwritePiConfigPath(root, path); err == nil {
-		t.Fatal("symlinked Pi config path was accepted")
-	}
-	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
-		t.Fatalf("outside Pi target changed: %q, %v", data, err)
+	for _, tt := range []struct {
+		label    string
+		gitFiles map[string]string
+		wantSSE  bool
+	}{
+		{
+			label:    "root package with SSE declaration is rejected",
+			gitFiles: map[string]string{"apm.yml": sseManifest},
+			wantSSE:  true,
+		},
+		{
+			label:    "root package without SSE passes preflight",
+			gitFiles: map[string]string{"apm.yml": httpManifest},
+		},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			library := overwriteTestLibrary(t, []CatalogEntry{entry})
+			const manifest = "name: example\nversion: 1.0.0\ntargets: [claude, codex]\n"
+			const sentinel = "[mcp_servers.sentinel]\ncommand = \"/bin/true\"\n"
+			project := overwriteTestProject(t, []byte(manifest))
+			configPath := filepath.Join(project.Root, ".codex", "config.toml")
+			writeOverwriteFile(t, configPath, []byte(sentinel), 0600)
+			const reachedInstall = "APM install reached after SSE validation"
+			runner := func(name string, args ...string) ([]byte, error) {
+				if out, ok, err := overwriteGitRunner(t, tt.gitFiles, name, args...); ok {
+					return out, err
+				}
+				if name == "apm" && len(args) == 1 && args[0] == "--version" {
+					return []byte("apm 1.0.2\n"), nil
+				}
+				if name == "apm" && len(args) > 0 && args[0] == "audit" {
+					return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
+				}
+				if !tt.wantSSE && name == "apm" && len(args) > 0 && args[0] == "install" {
+					return []byte(reachedInstall), os.ErrPermission
+				}
+				t.Errorf("APM called after version check: %s %v", name, args)
+				return nil, nil
+			}
+			err := ApplyProjectSelection(ProjectSelectionOptions{
+				Project: project, LibraryPath: library,
+				Selection: ProjectSelection{Plugins: []string{"fixtures/root-events"}},
+				Runner:    runner,
+			})
+			message := ErrorMessage(err)
+			if tt.wantSSE {
+				if ExitCode(err) != ExitGeneral || !strings.Contains(message, "target codex") ||
+					!strings.Contains(message, "root-events-server") || !strings.Contains(message, "sse transport") {
+					t.Errorf("overwrite error = %v, want an SSE compatibility error naming codex and root-events-server", err)
+				}
+				if got, readErr := os.ReadFile(configPath); readErr != nil || string(got) != sentinel {
+					t.Errorf("%s changed: got %q (%v), want %q", configPath, got, readErr, sentinel)
+				}
+				return
+			}
+			if !strings.Contains(message, reachedInstall) {
+				t.Errorf("overwrite error = %v, want APM install to run after SSE preflight", err)
+			}
+		})
 	}
 }

@@ -45,6 +45,22 @@ func createCatalogLibrary(t *testing.T, seed cliCatalogLibrarySeed) string {
 	return root
 }
 
+func createLibrary(t *testing.T, names ...string) string {
+	t.Helper()
+
+	root := t.TempDir()
+	for _, name := range names {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s) error = %v", path, err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte("# "+name+"\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(SKILL.md) error = %v", err)
+		}
+	}
+	return root
+}
+
 func createAPMProjectRoot(t *testing.T, manifest instill.APMManifest) string {
 	t.Helper()
 
@@ -66,7 +82,10 @@ func recordingRunner(calls *[]string) instill.CommandRunner {
 			*calls = append(*calls, command)
 		}
 		if command == "apm --version" {
-			return []byte("apm 0.28.0\n"), nil
+			return []byte("apm 1.0.2\n"), nil
+		}
+		if name == "apm" && len(args) > 0 && args[0] == "audit" {
+			return []byte(`{"schema_version":1,"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`), nil
 		}
 		return []byte("ok\n"), nil
 	}

@@ -8,7 +8,7 @@ import (
 func newAddHooksCommand(cfg commandConfig) *cobra.Command {
 	return &cobra.Command{
 		Use:   "add-hooks",
-		Short: "Add the instill SessionStart hook to Claude Code settings",
+		Short: "Add the instill-sync session_start extension for pi/omp targets",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			isTTY := cfg.isTTY

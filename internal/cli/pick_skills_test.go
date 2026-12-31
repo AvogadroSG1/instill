@@ -140,6 +140,7 @@ func TestPickCLIOverwriteRoutesToCompleteInteractivePicker(t *testing.T) {
 		args:   []string{"pick", "--type", "plugin", "--overwrite"},
 		cwd:    root,
 		runner: recordingRunner(&calls),
+		isTTY:  func(*os.File) bool { return true },
 		pickTUI: func(opts instill.PickTUIOptions) error {
 			captured = opts
 			return nil
@@ -450,7 +451,7 @@ func TestPickCLIDependencyTargets(t *testing.T) {
 			stderr: &stderr,
 			args:   []string{"pick", "--type", "plugin", "--dep-targets", "codex,agent-skills", "--dep-targets", "agent-skills", "local-scoped", "remote-scoped"},
 			cwd:    root,
-			runner: versionRunner("0.40.0", &calls),
+			runner: versionRunner("1.0.2", &calls),
 		})
 		if code != 0 {
 			t.Fatalf("execute() = %d, want 0; stderr = %q", code, stderr.String())
@@ -492,7 +493,7 @@ func TestPickCLIDependencyTargets(t *testing.T) {
 			stderr: &stderr,
 			args:   []string{"pick", "--type", "plugin", "plain-plugin"},
 			cwd:    root,
-			runner: versionRunner("0.40.0", nil),
+			runner: versionRunner("1.0.2", nil),
 		})
 		if code != 0 {
 			t.Fatalf("plain pick execute() = %d, want 0; stderr = %q", code, stderr.String())
@@ -524,7 +525,7 @@ func TestPickCLIDependencyTargets(t *testing.T) {
 			stderr: &stderr,
 			args:   []string{"pick", "--type", "plugin", "--dep-targets", "agent-skills", "local-scoped", "plain-plugin"},
 			cwd:    root,
-			runner: versionRunner("0.40.0", nil),
+			runner: versionRunner("1.0.2", nil),
 		})
 		if code != 0 {
 			t.Fatalf("execute() = %d, want 0; stderr = %q", code, stderr.String())
@@ -587,7 +588,7 @@ func TestPickCLIDependencyTargets(t *testing.T) {
 					stderr: &stderr,
 					args:   tc.args,
 					cwd:    root,
-					runner: versionRunner("0.40.0", &calls),
+					runner: versionRunner("1.0.2", &calls),
 				})
 				if code != instill.ExitGeneral {
 					t.Fatalf("execute() = %d, want %d; stderr = %q", code, instill.ExitGeneral, stderr.String())
@@ -606,50 +607,81 @@ func TestPickCLIDependencyTargets(t *testing.T) {
 		}
 	})
 
-	t.Run("gates --dep-targets on APM 0.35.0", func(t *testing.T) {
+	t.Run("rejects --dep-targets below the APM floor", func(t *testing.T) {
 		root := t.TempDir()
 		manifestPath := filepath.Join(root, "apm.yml")
 		before := "name: gate\nversion: 0.1.0\ntargets: [codex]\ndependencies: {apm: [], mcp: []}\n"
 		if err := os.WriteFile(manifestPath, []byte(before), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		var calls034 []string
+		var calls []string
 		var stderr bytes.Buffer
 		code := execute(commandConfig{
 			stdout: &bytes.Buffer{},
 			stderr: &stderr,
 			args:   []string{"pick", "--type", "plugin", "--dep-targets", "agent-skills", "local-scoped"},
 			cwd:    root,
-			runner: versionRunner("0.34.0", &calls034),
+			runner: versionRunner("1.0.1", &calls),
 		})
 		if code != instill.ExitEnvironment {
-			t.Fatalf("0.34.0 execute() = %d, want %d; stderr = %q", code, instill.ExitEnvironment, stderr.String())
+			t.Fatalf("1.0.1 execute() = %d, want %d; stderr = %q", code, instill.ExitEnvironment, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "error: --dep-targets requires apm 0.35.0 or newer") {
-			t.Fatalf("stderr = %q, want version gate error", stderr.String())
+		if !strings.Contains(stderr.String(), "apm 1.0.1") || !strings.Contains(stderr.String(), "1.0.2") {
+			t.Fatalf("stderr = %q, want detected 1.0.1 and required 1.0.2", stderr.String())
 		}
-		if !slices.Equal(calls034, []string{"apm --version"}) {
-			t.Fatalf("0.34.0 calls = %#v, want exactly one version probe", calls034)
+		if !slices.Equal(calls, []string{"apm --version"}) {
+			t.Fatalf("calls = %#v, want exactly one version probe", calls)
 		}
 		after, err := os.ReadFile(manifestPath)
 		if err != nil || string(after) != before {
-			t.Fatalf("manifest changed on 0.34.0 failure: %q", after)
+			t.Fatalf("manifest changed on below-floor failure: %q", after)
 		}
 
-		var calls035 []string
+		var callsFloor []string
 		stderr.Reset()
 		code = execute(commandConfig{
 			stdout: &bytes.Buffer{},
 			stderr: &stderr,
 			args:   []string{"pick", "--type", "plugin", "--dep-targets", "agent-skills", "local-scoped"},
 			cwd:    root,
-			runner: versionRunner("0.35.0", &calls035),
+			runner: versionRunner("1.0.2", &callsFloor),
 		})
 		if code != 0 {
-			t.Fatalf("0.35.0 execute() = %d, want 0; stderr = %q", code, stderr.String())
+			t.Fatalf("1.0.2 execute() = %d, want 0; stderr = %q", code, stderr.String())
 		}
-		if len(calls035) != 2 || calls035[0] != "apm --version" || !strings.HasPrefix(calls035[1], "apm install ") {
-			t.Fatalf("0.35.0 calls = %#v, want one version probe and install", calls035)
+		if len(callsFloor) != 2 || callsFloor[0] != "apm --version" || !strings.HasPrefix(callsFloor[1], "apm install ") {
+			t.Fatalf("1.0.2 calls = %#v, want one version probe and install", callsFloor)
 		}
 	})
+}
+
+func TestPickCLIInteractivePassesTargetsToTUI(t *testing.T) {
+	library := createCatalogLibrary(t, cliCatalogLibrarySeed{})
+	root := t.TempDir()
+	t.Setenv("INSTILL_LIBRARY_PATH", library)
+
+	var captured instill.PickTUIOptions
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := execute(commandConfig{
+		stdout: &stdout,
+		stderr: &stderr,
+		args:   []string{"pick", "--targets", "claude,codex"},
+		cwd:    root,
+		runner: recordingRunner(nil),
+		pickTUI: func(opts instill.PickTUIOptions) error {
+			captured = opts
+			return nil
+		},
+	})
+
+	if code != 0 {
+		t.Fatalf("execute() = %d, want 0; stderr = %q", code, stderr.String())
+	}
+	if !captured.TargetsSet {
+		t.Fatal("captured.TargetsSet = false, want true when --targets is given")
+	}
+	if !slices.Equal(captured.Targets, []string{"claude", "codex"}) {
+		t.Fatalf("captured.Targets = %#v, want [claude codex]", captured.Targets)
+	}
 }

@@ -2,19 +2,43 @@ package instill
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 )
 
-const (
-	hookCommand       = "instill sync"
-	legacyHookCommand = "instill check-skills"
-)
+// generatedExtensionRelPath returns the project-relative destination of the
+// managed instill-sync extension for a harness ("pi" or "omp").
+func generatedExtensionRelPath(harness string) string {
+	return "." + harness + "/extensions/instill-sync.ts"
+}
 
-// AddHooks adds the instill SessionStart hook to .claude/settings.json.
+// generatedExtensionHarness reports whether path is a generated
+// instill-sync extension and, if so, its harness.
+func generatedExtensionHarness(path string) (string, bool) {
+	for _, harness := range []string{"pi", "omp"} {
+		if path == generatedExtensionRelPath(harness) {
+			return harness, true
+		}
+	}
+	return "", false
+}
+
+// generatedExtensionContent returns the deterministic bytes of the managed
+// instill-sync extension for a harness. The content is a pure function of
+// the harness so repeated AddHooks runs, reconcile, and frozen verification
+// all agree byte-for-byte.
+func generatedExtensionContent(harness string) []byte {
+	if harness == "omp" {
+		return []byte(ompInstillSyncExtension)
+	}
+	return []byte(piInstillSyncExtension)
+}
+
+// AddHooks generates the managed instill-sync session_start extension for
+// every pi/omp target in the project manifest and tracks each generated
+// file in its harness extension ledger. It never touches
+// .claude/settings.json.
 func AddHooks(project Project, stdout io.Writer) error {
 	return withRootLocks(context.Background(), []string{project.Root}, func(ctx context.Context, held *heldLocks) error {
 		return addHooksLocked(ctx, held, project, stdout)
@@ -30,147 +54,131 @@ func addHooksLocked(ctx context.Context, held *heldLocks, project Project, stdou
 		stdout = io.Discard
 	}
 
-	path := filepath.Join(project.Root, claudeDirName, "settings.json")
-	settings, mode, err := readSettingsTree(path)
+	manifest, err := ReadAPMManifest(project.ManifestPath)
 	if err != nil {
 		return err
 	}
-	if hasCommandHook(settings, hookCommand) {
-		return writeLine(stdout, "already configured")
+
+	var harnesses []string
+	if piTargetActive(manifest) {
+		harnesses = append(harnesses, "pi")
+	}
+	if ompActive(manifest) {
+		harnesses = append(harnesses, "omp")
+	}
+	if len(harnesses) == 0 {
+		return NewExitError(ExitGeneral, "error: add-hooks requires a pi or omp target: set targets to include pi or x-instill.targets to include omp")
 	}
 
-	replaceManagedCommandHook(settings)
+	for _, harness := range harnesses {
+		relPath := generatedExtensionRelPath(harness)
+		dest := filepath.Join(project.Root, filepath.FromSlash(relPath))
+		if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+			return filesystemError("error: cannot create directory for "+relPath, err)
+		}
+		if err := writeFileAtomic(dest, generatedExtensionContent(harness), 0o644); err != nil {
+			return filesystemError("error: cannot write "+relPath, err)
+		}
+		if err := upsertGeneratedLedgerEntry(project.Root, harness, relPath); err != nil {
+			return err
+		}
+		if err := writeLine(stdout, "added instill-sync extension: "+relPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	data, err := json.MarshalIndent(settings, "", "  ")
+// upsertGeneratedLedgerEntry records a generated extension in the harness
+// ledger, preserving every other existing entry. The write is a no-op when
+// the ledger already matches, keeping repeated runs byte-identical.
+func upsertGeneratedLedgerEntry(root, harness, relPath string) error {
+	path := ledgerPath(root, harness)
+	ledger, err := loadLedger(path)
 	if err != nil {
-		return NewExitError(ExitGeneral, "error: cannot encode settings: "+err.Error())
-	}
-	data = append(data, '\n')
-	if err := ensureSettingsLocalDir(filepath.Dir(path)); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(path, data, mode); err != nil {
-		return NewExitError(ExitFilesystem, "error: cannot write settings.json: "+err.Error())
-	}
-
-	return writeLine(stdout, "added SessionStart hook: instill sync")
-}
-
-func readSettingsTree(path string) (map[string]any, os.FileMode, error) {
-	mode := os.FileMode(0o644)
-	info, err := os.Lstat(path) //nolint:gosec // Settings path is constrained to the selected project root.
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, 0, NewExitError(ExitFilesystem, "error: refusing to replace symlinked settings.json")
-		}
-		mode = info.Mode().Perm()
-	} else if !os.IsNotExist(err) {
-		return nil, 0, NewExitError(ExitFilesystem, "error: cannot inspect settings.json: "+err.Error())
-	}
-
-	data, err := os.ReadFile(path) //nolint:gosec // Settings path is constrained to the selected project root.
-	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]any{}, mode, nil
-		}
-		return nil, 0, NewExitError(ExitFilesystem, "error: cannot read settings.json: "+err.Error())
-	}
-	if len(data) == 0 {
-		data = []byte("{}")
-	}
-
-	settings := map[string]any{}
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return nil, 0, NewExitError(ExitGeneral, fmt.Sprintf("error: malformed settings.json: %v", err))
-	}
-	return settings, mode, nil
-}
-
-func hasCommandHook(settings map[string]any, command string) bool {
-	for _, matcher := range sessionStartMatchers(settings) {
-		hooks, _ := matcher["hooks"].([]any)
-		for _, rawHook := range hooks {
-			hook, ok := rawHook.(map[string]any)
-			if !ok {
-				continue
-			}
-			if hook["command"] == command {
-				return true
-			}
+	entries := make([]extensionLedgerEntry, 0, len(ledger.Entries)+1)
+	for _, entry := range ledger.Entries {
+		if entry.Path != relPath {
+			entries = append(entries, entry)
 		}
 	}
-	return false
+	entries = append(entries, extensionLedgerEntry{Path: relPath, Target: ""})
+	return writeIfChanged(path, marshalLedger(entries))
 }
 
-func replaceManagedCommandHook(settings map[string]any) {
-	hooks := hooksMap(settings)
-	matchers := sessionStartMatchers(settings)
+const piInstillSyncExtension = `// Managed by instill add-hooks. Do not edit by hand.
+// Regenerate with: instill add-hooks
+//
+// Pi only loads project extensions after the project is trusted.
+// Approve this project once with "pi --approve" (or "/trust" in the TUI);
+// after that, every session_start runs "instill sync".
+//
+// Fail-soft: sync failures are reported with ctx.ui.notify and never
+// block the session. A missing instill binary, no network (offline),
+// or a PATH problem all surface the same way.
 
-	for _, matcher := range matchers {
-		if matcher["matcher"] == "" {
-			filtered := make([]any, 0, len(hooksSlice(matcher))+1)
-			for _, rawHook := range hooksSlice(matcher) {
-				hook, ok := rawHook.(map[string]any)
-				if !ok {
-					filtered = append(filtered, rawHook)
-					continue
-				}
-				if isManagedHookCommand(hook["command"]) {
-					continue
-				}
-				filtered = append(filtered, rawHook)
-			}
-			matcher["hooks"] = append(filtered, newCommandHook())
-			hooks["SessionStart"] = matchers
-			return
-		}
-	}
+const SYNC_TIMEOUT_MS = 120000;
 
-	hooks["SessionStart"] = append(matchers, map[string]any{
-		"matcher": "",
-		"hooks": []any{
-			newCommandHook(),
-		},
-	})
+export default function (pi) {
+  pi.on("session_start", async (_event, ctx) => {
+    try {
+      const proc = Bun.spawn(["instill", "sync"], {
+        timeout: SYNC_TIMEOUT_MS,
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const code = await proc.exited;
+      if (code !== 0) {
+        notify(ctx, "instill sync failed (exit " + code + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+      }
+    } catch (err) {
+      notify(ctx, "instill sync skipped: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+    }
+  });
 }
 
-func isManagedHookCommand(command any) bool {
-	value, _ := command.(string)
-	return value == hookCommand || value == legacyHookCommand
+function notify(ctx, message) {
+  if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
+    ctx.ui.notify(message, "warning");
+  }
+}
+`
+
+const ompInstillSyncExtension = `// Managed by instill add-hooks. Do not edit by hand.
+// Regenerate with: instill add-hooks
+//
+// On every session_start this extension runs "instill sync" with a
+// bounded timeout.
+//
+// Fail-soft: sync failures are reported with ctx.ui.notify and never
+// block the session. A missing instill binary, no network (offline),
+// or a PATH problem all surface the same way.
+
+const SYNC_TIMEOUT_MS = 120000;
+
+export default function (pi) {
+  pi.on("session_start", async (_event, ctx) => {
+    try {
+      const proc = Bun.spawn(["instill", "sync"], {
+        timeout: SYNC_TIMEOUT_MS,
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const code = await proc.exited;
+      if (code !== 0) {
+        notify(ctx, "instill sync failed (exit " + code + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+      }
+    } catch (err) {
+      notify(ctx, "instill sync skipped: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+    }
+  });
 }
 
-func hooksMap(settings map[string]any) map[string]any {
-	hooks, ok := settings["hooks"].(map[string]any)
-	if !ok {
-		hooks = map[string]any{}
-		settings["hooks"] = hooks
-	}
-	return hooks
+function notify(ctx, message) {
+  if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
+    ctx.ui.notify(message, "warning");
+  }
 }
-
-func sessionStartMatchers(settings map[string]any) []map[string]any {
-	rawMatchers, _ := hooksMap(settings)["SessionStart"].([]any)
-	matchers := make([]map[string]any, 0, len(rawMatchers))
-	for _, rawMatcher := range rawMatchers {
-		matcher, ok := rawMatcher.(map[string]any)
-		if ok {
-			matchers = append(matchers, matcher)
-		}
-	}
-	return matchers
-}
-
-func hooksSlice(matcher map[string]any) []any {
-	hooks, _ := matcher["hooks"].([]any)
-	if hooks == nil {
-		hooks = []any{}
-	}
-	return hooks
-}
-
-func newCommandHook() map[string]any {
-	return map[string]any{
-		"command": hookCommand,
-		"type":    "command",
-	}
-}
+`

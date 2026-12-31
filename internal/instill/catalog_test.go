@@ -619,25 +619,47 @@ func TestScanLibraryIgnoresNestedPluginMarkerInsidePluginDirectory(t *testing.T)
 	requireEqual(t, []string{"flat", "foo"}, names)
 }
 
-func TestScanLibraryIgnoresNestedInstructionAndPromptMarkers(t *testing.T) {
+func TestScanLibraryIgnoresLeftoverMarketplaceMirror(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writePluginMarker := func(rel string, name string) {
+		path := filepath.Join(root, "plugins", filepath.FromSlash(rel))
+		requireNoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		requireNoError(t, os.WriteFile(path, []byte(fmt.Sprintf("{\"name\":%q,\"description\":\"d\"}\n", name)), 0o644))
+	}
+	// A genuine local plugin alongside the retired mirror.
+	writePluginMarker("real/.claude-plugin/plugin.json", "real")
+	// Leftover from a pre-mirrorless library: a marketplace mirror whose
+	// plugin.json must not be resurrected as a local catalog entry.
+	writePluginMarker("marketplaces/legacy-mirror/.claude-plugin/plugin.json", "legacy-mirror")
+	writePluginMarker("marketplaces/legacy-mirror/flat/plugin.json", "legacy-flat")
+
+	var stdout bytes.Buffer
+	requireNoError(t, ScanLibrary(root, &stdout))
+
+	plugins, err := LoadCatalog(root, LibraryTypePlugin)
+	requireNoError(t, err)
+	requireEqual(t, []CatalogEntry{{
+		Type:        LibraryTypePlugin,
+		Name:        "real",
+		Path:        "real/.claude-plugin/plugin.json",
+		Description: "d",
+	}}, plugins)
+}
+
+func TestScanLibraryIgnoresNestedInstructionMarkers(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	mustWriteCatalogMarker(t, filepath.Join(root, "instructions", "x", "INSTRUCTION.md"))
 	mustWriteCatalogMarker(t, filepath.Join(root, "instructions", "x", "sub", "INSTRUCTION.md"))
-	mustWriteCatalogMarker(t, filepath.Join(root, "prompts", "y", "PROMPT.md"))
-	mustWriteCatalogMarker(t, filepath.Join(root, "prompts", "y", "sub", "PROMPT.md"))
-
 	var stdout bytes.Buffer
 	requireNoError(t, ScanLibrary(root, &stdout))
 
 	instructions, err := LoadCatalog(root, LibraryTypeInstruction)
 	requireNoError(t, err)
 	requireEqual(t, []CatalogEntry{{Type: LibraryTypeInstruction, Name: "x", Path: "x/INSTRUCTION.md"}}, instructions)
-
-	prompts, err := LoadCatalog(root, LibraryTypePrompt)
-	requireNoError(t, err)
-	requireEqual(t, []CatalogEntry{{Type: LibraryTypePrompt, Name: "y", Path: "y/PROMPT.md"}}, prompts)
 }
 
 func TestScanLibraryIgnoresNestedMCPConfigInsideServerDirectory(t *testing.T) {
@@ -736,13 +758,6 @@ func TestScanLibraryWritesCatalogsAndPreservesManualMetadata(t *testing.T) {
 		Description: "Shortcuts description",
 	}}, plugins)
 
-	prompts, err := LoadCatalog(root, LibraryTypePrompt)
-	requireNoError(t, err)
-	requireEqual(t, []CatalogEntry{{
-		Type: LibraryTypePrompt,
-		Name: "debug",
-		Path: "debug/PROMPT.md",
-	}}, prompts)
 }
 
 func TestScanLibraryIgnoresPersistentInstillLock(t *testing.T) {
@@ -768,18 +783,18 @@ func TestScanLibraryRemovesEntriesWhoseContentIsMissing(t *testing.T) {
 	t.Parallel()
 
 	root := createTypedLibrary(t)
-	requireNoError(t, WriteCatalog(root, LibraryTypePrompt, []CatalogEntry{
+	requireNoError(t, WriteCatalog(root, LibraryTypeInstruction, []CatalogEntry{
 		{
-			Type:        LibraryTypePrompt,
-			Name:        "debug",
-			Path:        "debug/PROMPT.md",
-			Description: "Debug helper",
+			Type:        LibraryTypeInstruction,
+			Name:        "python-rules",
+			Path:        "python-rules/INSTRUCTION.md",
+			Description: "Python rules",
 		},
 		{
-			Type:        LibraryTypePrompt,
+			Type:        LibraryTypeInstruction,
 			Name:        "stale",
-			Path:        "stale/PROMPT.md",
-			Description: "Old helper",
+			Path:        "stale/INSTRUCTION.md",
+			Description: "Old rules",
 		},
 	}))
 
@@ -789,14 +804,14 @@ func TestScanLibraryRemovesEntriesWhoseContentIsMissing(t *testing.T) {
 	requireNoError(t, err)
 	requireEqual(t, "removed: stale (content not found)\n", stdout.String())
 
-	prompts, err := LoadCatalog(root, LibraryTypePrompt)
+	instructions, err := LoadCatalog(root, LibraryTypeInstruction)
 	requireNoError(t, err)
 	requireEqual(t, []CatalogEntry{{
-		Type:        LibraryTypePrompt,
-		Name:        "debug",
-		Path:        "debug/PROMPT.md",
-		Description: "Debug helper",
-	}}, prompts)
+		Type:        LibraryTypeInstruction,
+		Name:        "python-rules",
+		Path:        "python-rules/INSTRUCTION.md",
+		Description: "Python rules",
+	}}, instructions)
 }
 
 func TestScanLibraryPreservesExistingEntryWhenPathMatchesDiscoveredContent(t *testing.T) {
@@ -1007,7 +1022,7 @@ func TestPluginCatalogReadsLegacyFourColumnRows(t *testing.T) {
 	requireEqual(t, "plugin", entries[0].Name)
 }
 
-func TestPluginCatalogDefaultsLegacyMarketplaceRowsToClaude(t *testing.T) {
+func TestPluginCatalogRejectsLegacyMarketplaceRows(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "plugins", "catalog.csv")
 	requireNoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
@@ -1015,14 +1030,12 @@ func TestPluginCatalogDefaultsLegacyMarketplaceRowsToClaude(t *testing.T) {
 		"mkt/plugin,mkt,marketplaces/mkt/.claude-plugin/plugin.json,marketplace,https://github.com/owner/repo.git," + otherRemoteSHA + ",legacy\n"
 	requireNoError(t, os.WriteFile(path, []byte(original), 0o644))
 
-	entries, err := LoadCatalog(root, LibraryTypePlugin)
-	requireNoError(t, err)
-	requireEqual(t, PluginMarketplaceFormatClaude, entries[0].MarketplaceFormat)
+	_, err := LoadCatalog(root, LibraryTypePlugin)
+	if err == nil {
+		t.Fatal("LoadCatalog() error = nil, want retired marketplace source rejection")
+	}
+	requireContains(t, err.Error(), "retired marketplace plugin source")
 	requireEqual(t, original, readFile(t, path))
-
-	requireNoError(t, WriteCatalog(root, LibraryTypePlugin, entries))
-	requireContains(t, readFile(t, path), "name,category,path,source,repository,ref,description,marketplace_format")
-	requireContains(t, readFile(t, path), "legacy,claude")
 }
 
 func TestPluginCatalogMigratesLegacyRowsOnlyOnWrite(t *testing.T) {

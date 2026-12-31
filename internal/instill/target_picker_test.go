@@ -78,15 +78,15 @@ func TestTargetPickerNavigationAndSelection(t *testing.T) {
 	// Toggle selection with space
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
 	m = updated.(targetPickerModel)
-	if !m.selected["codex"] {
-		t.Error("codex should be selected after space")
+	if !m.selected["omp"] {
+		t.Error("omp should be selected after space")
 	}
 
 	// Toggle selection off with space rune
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")})
 	m = updated.(targetPickerModel)
-	if m.selected["codex"] {
-		t.Error("codex should be deselected after space")
+	if m.selected["omp"] {
+		t.Error("omp should be deselected after space")
 	}
 
 	// Select all with 'a'
@@ -122,8 +122,8 @@ func TestTargetPickerConfirmAndCancel(t *testing.T) {
 	}
 
 	selected := m.selectedTargets()
-	if len(selected) != 2 || selected[0] != "codex" || selected[1] != "claude" {
-		t.Fatalf("selectedTargets() = %#v, want [codex, claude]", selected)
+	if len(selected) != 2 || selected[0] != "claude" || selected[1] != "codex" {
+		t.Fatalf("selectedTargets() = %#v, want [claude, codex]", selected)
 	}
 
 	// Esc cancels

@@ -24,12 +24,18 @@ func TestAddRemoteSkillPinsVerifiedDefaultBranch(t *testing.T) {
 		switch {
 		case command == "git ls-remote --symref https://github.com/owner/example.git HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + remoteSkillSHA + "\tHEAD\n"), nil
+		case command == "git ls-remote https://github.com/owner/example.git":
+			return []byte(remoteSkillSHA + "\trefs/heads/main\n"), nil
 		case strings.HasPrefix(command, "git init "):
 			return nil, nil
 		case strings.Contains(command, " remote add origin https://github.com/owner/example.git"):
 			return nil, nil
 		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " fetch --depth 1 origin "+remoteSkillSHA):
 			return nil, nil
+		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " ls-tree "+remoteSkillSHA+" -- SKILL.md"):
+			return []byte(""), nil
+		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " ls-tree -r --name-only "+remoteSkillSHA):
+			return []byte("skills/example/SKILL.md\n"), nil
 		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " ls-tree "+remoteSkillSHA+" -- skills/example/SKILL.md"):
 			return []byte("100644 blob abc\tskills/example/SKILL.md\n"), nil
 		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " show "+remoteSkillSHA+":skills/example/SKILL.md"):
@@ -49,7 +55,7 @@ func TestAddRemoteSkillPinsVerifiedDefaultBranch(t *testing.T) {
 		Type: LibraryTypeSkill, Name: "example", Path: "skills/example", Source: "git",
 		Repository: "https://github.com/owner/example.git", Ref: remoteSkillSHA,
 	}}, entries)
-	requireEqual(t, 6, len(calls))
+	requireEqual(t, 7, len(calls))
 }
 
 func TestAddRemoteSkillAcceptsGitSuffix(t *testing.T) {
@@ -207,7 +213,7 @@ func TestUpdateRemoteSkillRejectsStaleSnapshotAfterRemoteResolution(t *testing.T
 	finishRemote := make(chan struct{})
 	baseRunner := remoteSkillRunner(t, refreshedRemoteSkillSHA)
 	runner := func(name string, args ...string) ([]byte, error) {
-		if name == "git" && len(args) > 0 && args[0] == "ls-remote" {
+		if name == "git" && len(args) > 1 && args[0] == "ls-remote" && args[1] == "--symref" {
 			close(remoteStarted)
 			<-finishRemote
 		}
@@ -238,12 +244,18 @@ func remoteSkillRunner(t *testing.T, sha string) CommandRunner {
 		switch {
 		case command == "git ls-remote --symref https://github.com/owner/example.git HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + sha + "\tHEAD\n"), nil
+		case command == "git ls-remote https://github.com/owner/example.git":
+			return []byte(sha + "\trefs/heads/main\n"), nil
 		case strings.HasPrefix(command, "git init "):
 			return nil, nil
 		case strings.Contains(command, " remote add origin https://github.com/owner/example.git"):
 			return nil, nil
 		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " fetch --depth 1 origin "+sha):
 			return nil, nil
+		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " ls-tree "+sha+" -- SKILL.md"):
+			return []byte(""), nil
+		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " ls-tree -r --name-only "+sha):
+			return []byte("skills/example/SKILL.md\n"), nil
 		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " ls-tree "+sha+" -- skills/example/SKILL.md"):
 			return []byte("100644 blob abc\tskills/example/SKILL.md\n"), nil
 		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " show "+sha+":skills/example/SKILL.md"):
@@ -307,14 +319,14 @@ func TestAddRemoteSkillFallsBackToRootSkillMD(t *testing.T) {
 	}}, entries)
 }
 
-func TestAddRemoteSkillPrefersSkillsSubdirectoryOverRoot(t *testing.T) {
+func TestAddRemoteSkillPrefersRootOverSubdirectory(t *testing.T) {
 	root := t.TempDir()
 	runner := rootRemoteSkillRunner(t, remoteSkillSHA, true, true)
 
 	requireNoError(t, AddRemoteSkill(context.Background(), root, "owner/example", runner))
 	entries, err := LoadCatalog(root, LibraryTypeSkill)
 	requireNoError(t, err)
-	requireEqual(t, "skills/example", entries[0].Path)
+	requireEqual(t, ".", entries[0].Path)
 }
 
 func TestAddRemoteSkillMissingBothPathsReportsBoth(t *testing.T) {
@@ -325,8 +337,7 @@ func TestAddRemoteSkillMissingBothPathsReportsBoth(t *testing.T) {
 	if err == nil {
 		t.Fatal("AddRemoteSkill() error = nil, want missing SKILL.md error")
 	}
-	requireContains(t, err.Error(), "skills/example/SKILL.md")
-	requireContains(t, err.Error(), "or SKILL.md")
+	requireContains(t, err.Error(), "remote skill is missing SKILL.md")
 }
 
 func rootRemoteSkillRunner(t *testing.T, sha string, hasSubdir bool, hasRoot bool) CommandRunner {
@@ -336,6 +347,8 @@ func rootRemoteSkillRunner(t *testing.T, sha string, hasSubdir bool, hasRoot boo
 		switch {
 		case command == "git ls-remote --symref https://github.com/owner/example.git HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + sha + "\tHEAD\n"), nil
+		case command == "git ls-remote https://github.com/owner/example.git":
+			return []byte(sha + "\trefs/heads/main\n"), nil
 		case strings.HasPrefix(command, "git init "):
 			return nil, nil
 		case strings.Contains(command, " remote add origin https://github.com/owner/example.git"):
@@ -362,6 +375,15 @@ func rootRemoteSkillRunner(t *testing.T, sha string, hasSubdir bool, hasRoot boo
 				return []byte("# root example"), nil
 			}
 			return nil, errors.New("not found")
+		case strings.Contains(command, "git -C ") && strings.HasSuffix(command, " ls-tree -r --name-only "+sha):
+			var files []string
+			if hasSubdir {
+				files = append(files, "skills/example/SKILL.md")
+			}
+			if hasRoot {
+				files = append(files, "SKILL.md")
+			}
+			return []byte(strings.Join(files, "\n") + "\n"), nil
 		default:
 			return nil, errors.New("unexpected command: " + command)
 		}

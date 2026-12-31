@@ -3,21 +3,38 @@ package instill
 import (
 	"context"
 	"encoding/json"
+	"path"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
+// RemotePluginOptions controls a remote plugin add. Path and Ref are
+// optional: an empty Path triggers default discovery, and an empty Ref pins
+// the repository HEAD.
+type RemotePluginOptions struct {
+	Path string
+	Ref  string
+}
+
+// AddRemotePlugin adds a remote plugin with default discovery and HEAD
+// pinning.
 func AddRemotePlugin(ctx context.Context, root, repository string, runner CommandRunner) error {
+	return AddRemotePluginWithOptions(ctx, root, repository, runner, RemotePluginOptions{})
+}
+
+// AddRemotePluginWithOptions adds a remote plugin honoring an explicit
+// package path and ref. Re-adding the same package (by stable identity)
+// through a different transport URL is a no-op: the first add wins.
+func AddRemotePluginWithOptions(ctx context.Context, root, repository string, runner CommandRunner, options RemotePluginOptions) error {
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
-	entry, err := resolveRemotePlugin(boundedCtx, repository, runner)
+	entry, err := resolveRemotePlugin(boundedCtx, repository, runner, options)
 	if err != nil {
 		return err
 	}
-	// Deterministically classify an already-done bounded context as ExitGeneral
-	// before entering withRootLocks, rather than letting it fall into ADR-0006
-	// lock-acquisition classification (ADR 0007).
+	entry.RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
 	if err := boundedContextError(boundedCtx, entry.Repository); err != nil {
 		return err
 	}
@@ -30,11 +47,11 @@ func AddRemotePlugin(ctx context.Context, root, repository string, runner Comman
 			return err
 		}
 		for _, existing := range entries {
+			if existing.Source == "git" && stableCatalogGitIdentity(existing) == stableCatalogGitIdentity(entry) {
+				return nil
+			}
 			if existing.Name == entry.Name {
 				return NewExitError(ExitGeneral, "error: plugin already exists: "+entry.Name)
-			}
-			if existing.Source == "git" && stableCatalogGitIdentity(existing) == stableCatalogGitIdentity(entry) {
-				return NewExitError(ExitGeneral, "error: remote package already exists: "+existing.Name)
 			}
 		}
 		skillEntries, err := LoadCatalog(root, LibraryTypeSkill)
@@ -50,6 +67,8 @@ func AddRemotePlugin(ctx context.Context, root, repository string, runner Comman
 	})
 }
 
+// UpdateRemotePlugin re-resolves a remote plugin from its stored repository
+// and path, preserving the entry when the resolved ref is unchanged.
 func UpdateRemotePlugin(ctx context.Context, root, name string, runner CommandRunner) error {
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
@@ -67,12 +86,10 @@ func UpdateRemotePlugin(ctx context.Context, root, name string, runner CommandRu
 		if entry.Source != "git" {
 			return NewExitError(ExitGeneral, "error: plugin is not remotely sourced: "+name)
 		}
-		updated, err := resolveRemotePlugin(boundedCtx, ownerRepoFromURL(entry.Repository), runner)
+		updated, err := resolveRemotePlugin(boundedCtx, entry.Repository, runner, RemotePluginOptions{Path: entry.Path})
 		if err != nil {
 			return err
 		}
-		// Deterministically classify an already-done bounded context as
-		// ExitGeneral before entering withRootLocks (ADR 0007).
 		if err := boundedContextError(boundedCtx, updated.Repository); err != nil {
 			return err
 		}
@@ -113,73 +130,161 @@ func UpdateRemotePlugin(ctx context.Context, root, name string, runner CommandRu
 	return NewExitError(ExitGeneral, "error: unknown plugin: "+name)
 }
 
-func resolveRemotePlugin(ctx context.Context, repository string, runner CommandRunner) (CatalogEntry, error) {
-	snapshot, url, err := openGitSnapshot(ctx, repository, runner)
+var remotePluginManifests = []string{
+	".claude-plugin/plugin.json",
+	".codex-plugin/plugin.json",
+	"plugin.json",
+	"apm.yml",
+}
+
+var remotePluginMarketplaceIndexes = []string{
+	".claude-plugin/marketplace.json",
+	".github/plugin/marketplace.json",
+	".agents/plugins/marketplace.json",
+}
+
+func resolveRemotePlugin(ctx context.Context, repository string, runner CommandRunner, options RemotePluginOptions) (CatalogEntry, error) {
+	parsed, err := parseGitRepository(repository)
+	if err != nil {
+		return CatalogEntry{}, err
+	}
+	name := lastPathSegment(parsed.repoPath)
+	if name == "" {
+		return CatalogEntry{}, NewExitError(ExitGeneral, "error: repository "+repository+" does not name a plugin")
+	}
+	snapshot, _, err := openGitSnapshotWithOptions(ctx, repository, options.Ref, runner, true)
 	if err != nil {
 		return CatalogEntry{}, err
 	}
 	defer snapshot.close()
-	parts := strings.Split(ownerRepoFromURL(url), "/")
-	name := parts[1]
 
-	jsonCandidates := []string{
-		".claude-plugin/plugin.json",
-		".codex-plugin/plugin.json",
-		"plugin.json",
-	}
-	for _, candidate := range jsonCandidates {
-		data, err := snapshot.regularFile(candidate, maxMarketplaceMetadataBytes)
-		if err == nil {
-			var meta pluginMetadataFile
-			if err := json.Unmarshal(data, &meta); err != nil {
-				return CatalogEntry{}, NewExitError(ExitGeneral, "error: malformed remote plugin manifest: "+candidate)
-			}
-			return CatalogEntry{
-				Type:        LibraryTypePlugin,
-				Name:        name,
-				Path:        ".",
-				Source:      "git",
-				Repository:  url,
-				Ref:         snapshot.sha,
-				Description: strings.TrimSpace(meta.Description),
-			}, nil
-		}
-		if isBoundedContextError(err) {
-			return CatalogEntry{}, err
+	packagePath := "."
+	if options.Path != "" {
+		packagePath = normalizedGitPath(options.Path)
+		if packagePath == "" {
+			return CatalogEntry{}, NewExitError(ExitGeneral, "error: invalid --path "+options.Path)
 		}
 	}
-
-	data, err := snapshot.regularFile("apm.yml", maxMarketplaceMetadataBytes)
-	if err == nil {
-		var meta struct {
-			Description string `yaml:"description"`
-		}
-		if err := yaml.Unmarshal(data, &meta); err != nil {
-			return CatalogEntry{}, NewExitError(ExitGeneral, "error: malformed remote plugin manifest: apm.yml")
-		}
-		return CatalogEntry{
-			Type:        LibraryTypePlugin,
-			Name:        name,
-			Path:        ".",
-			Source:      "git",
-			Repository:  url,
-			Ref:         snapshot.sha,
-			Description: strings.TrimSpace(meta.Description),
-		}, nil
+	if description, found, err := probePluginManifests(snapshot, packagePath); err != nil {
+		return CatalogEntry{}, err
+	} else if found {
+		return CatalogEntry{Type: LibraryTypePlugin, Name: name, Path: packagePath, Source: "git", Repository: parsed.cloneURL, Ref: snapshot.sha, Description: description}, nil
 	}
-	if isBoundedContextError(err) {
+	if options.Path != "" {
+		return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote plugin is missing .claude-plugin/plugin.json, .codex-plugin/plugin.json, plugin.json, or apm.yml at "+packagePath+" in "+snapshot.sha)
+	}
+	discovered, ok, err := discoverPluginPackage(snapshot)
+	if err != nil {
 		return CatalogEntry{}, err
 	}
-
+	if ok {
+		if description, found, err := probePluginManifests(snapshot, discovered); err != nil {
+			return CatalogEntry{}, err
+		} else if found {
+			return CatalogEntry{Type: LibraryTypePlugin, Name: name, Path: discovered, Source: "git", Repository: parsed.cloneURL, Ref: snapshot.sha, Description: description}, nil
+		}
+	}
+	for _, index := range remotePluginMarketplaceIndexes {
+		if snapshot.fileExists(index) {
+			return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote repository is a plugin marketplace; add it with 'instill library add plugin-marketplace "+repository+"'")
+		}
+	}
 	return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote plugin is missing .claude-plugin/plugin.json, .codex-plugin/plugin.json, plugin.json, or apm.yml at "+snapshot.sha)
 }
 
+// probePluginManifests looks for an APM-installable plugin manifest inside
+// packagePath, returning its description when one is found.
+func probePluginManifests(snapshot *gitSnapshot, packagePath string) (string, bool, error) {
+	for _, rel := range remotePluginManifests {
+		file := rel
+		if packagePath != "" && packagePath != "." {
+			file = path.Join(packagePath, rel)
+		}
+		if !snapshot.fileExists(file) {
+			continue
+		}
+		data, err := snapshot.regularFile(file)
+		if err != nil {
+			if isBoundedContextError(err) {
+				return "", false, err
+			}
+			return "", false, NewExitError(ExitGeneral, "error: malformed remote plugin manifest: "+file)
+		}
+		if rel == "apm.yml" {
+			var meta struct {
+				Description string `yaml:"description"`
+			}
+			if err := yaml.Unmarshal(data, &meta); err != nil {
+				return "", false, NewExitError(ExitGeneral, "error: malformed remote plugin manifest: apm.yml")
+			}
+			return strings.TrimSpace(meta.Description), true, nil
+		}
+		var meta pluginMetadataFile
+		if err := json.Unmarshal(data, &meta); err != nil {
+			return "", false, NewExitError(ExitGeneral, "error: malformed remote plugin manifest: "+file)
+		}
+		return strings.TrimSpace(meta.Description), true, nil
+	}
+	return "", false, nil
+}
+
+// discoverPluginPackage scans the tree for a single directory holding an
+// APM-installable plugin manifest. Codex-only bundles (only
+// .codex-plugin/plugin.json) are skipped and reported.
+func discoverPluginPackage(snapshot *gitSnapshot) (string, bool, error) {
+	files, err := snapshot.listFiles()
+	if err != nil {
+		return "", false, err
+	}
+	seen := map[string]bool{}
+	var candidates []string
+	codexOnly := false
+	for _, file := range files {
+		for _, rel := range []string{".claude-plugin/plugin.json", "plugin.json", "apm.yml"} {
+			if strings.HasSuffix(file, "/"+rel) {
+				if dir := strings.TrimSuffix(file, "/"+rel); dir != "" && dir != "." && !seen[dir] {
+					seen[dir] = true
+					candidates = append(candidates, dir)
+				}
+			}
+		}
+		if strings.HasSuffix(file, "/.codex-plugin/plugin.json") {
+			codexOnly = true
+		}
+	}
+	switch len(candidates) {
+	case 0:
+		if codexOnly {
+			return "", false, NewExitError(ExitGeneral, "error: remote repository contains only Codex plugin bundles (.codex-plugin/plugin.json) with no project-scope APM-installable manifest")
+		}
+		return "", false, nil
+	case 1:
+		return candidates[0], true, nil
+	default:
+		sort.Strings(candidates)
+		return "", false, NewExitError(ExitGeneral, "error: remote repository contains multiple plugin packages ("+strings.Join(candidates, ", ")+"); specify --path")
+	}
+}
+
 func isCanonicalRemotePlugin(entry CatalogEntry) bool {
-	if !canonicalGitHubRepository(entry.Repository) {
+	if !isCanonicalRemoteRepository(entry.Repository) {
 		return false
 	}
-	repository := ownerRepoFromURL(entry.Repository)
-	parts := strings.Split(repository, "/")
-	return entry.Repository == "https://github.com/"+repository+".git" &&
-		entry.Name == parts[1] && entry.Path == "." && entry.MarketplaceFormat == ""
+	parsed, err := parseGitRepository(entry.Repository)
+	if err != nil || parsed.repoPath == "" {
+		return false
+	}
+	if entry.MarketplaceFormat != "" {
+		// Marketplace-sourced git pins carry <marketplace>/<plugin> names.
+		return validMarketplaceName(entry.Category) &&
+			strings.HasPrefix(entry.Name, entry.Category+"/") &&
+			validMarketplacePluginName(strings.TrimPrefix(entry.Name, entry.Category+"/")) &&
+			isCanonicalRemotePluginPath(entry.Path)
+	}
+	return lastPathSegment(parsed.repoPath) == entry.Name && isCanonicalRemotePluginPath(entry.Path)
+}
+
+func isCanonicalRemotePluginPath(path string) bool {
+	normalized := normalizedGitPath(path)
+	return normalized != "" && (path == "." || path == normalized)
 }

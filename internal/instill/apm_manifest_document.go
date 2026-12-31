@@ -152,7 +152,11 @@ func projectManifest(document *yaml.Node, manifestDir string) APMManifest {
 	decodeScalar(mappingValue(root, "name"), &manifest.Name)
 	decodeScalar(mappingValue(root, "version"), &manifest.Version)
 	decodeStringSequence(mappingValue(root, "targets"), &manifest.Targets)
-
+	if xInstill := mappingValue(root, "x-instill"); xInstill != nil && xInstill.Kind == yaml.MappingNode {
+		var targets []string
+		decodeStringSequence(mappingValue(xInstill, "targets"), &targets)
+		manifest.XInstill = &XInstillManifest{Targets: targets}
+	}
 	dependencies := mappingValue(root, "dependencies")
 	if dependencies == nil || dependencies.Kind != yaml.MappingNode {
 		normalizeAPMManifest(&manifest)
@@ -476,6 +480,92 @@ func (d *manifestDocument) setTargets(targets []string, onlyIfAbsent bool) error
 	return nil
 }
 
+// setXInstillTargets writes the instill-owned targets under x-instill,
+// preserving any other x-instill keys. When targets is empty the targets
+// key is removed, and the x-instill node itself is removed when it then
+// holds no other keys.
+func (d *manifestDocument) setXInstillTargets(targets []string) error {
+	mapping, _ := apmManifestMapping(d.document)
+	targets = normalizeStringSlice(targets)
+	current := mappingValue(mapping, "x-instill")
+	if len(targets) == 0 {
+		if current == nil {
+			return nil
+		}
+		if current.Kind != yaml.MappingNode {
+			if err := d.checkRemoval(current, mapping, "x-instill", "remove x-instill"); err != nil {
+				return err
+			}
+			removeMappingValue(mapping, "x-instill")
+			d.dirty = true
+			return nil
+		}
+		if mappingKeyCount(current, "targets") == 0 {
+			return nil
+		}
+		if err := d.checkMappingFieldRemoval(current, "targets", current, "x-instill.targets", "remove x-instill targets"); err != nil {
+			return err
+		}
+		removeMappingValue(current, "targets")
+		d.dirty = true
+		if len(current.Content) == 0 {
+			if err := d.checkRemoval(current, mapping, "x-instill", "remove x-instill"); err != nil {
+				return err
+			}
+			removeMappingValue(mapping, "x-instill")
+		}
+		return nil
+	}
+	next, _ := yamlNode(targets)
+	if current == nil {
+		if err := d.checkMutation(mapping, mapping, "x-instill", "add x-instill"); err != nil {
+			return err
+		}
+		node := &yaml.Node{
+			Kind:    yaml.MappingNode,
+			Tag:     "!!map",
+			Content: []*yaml.Node{scalarNode("targets"), next},
+		}
+		setMappingValue(mapping, "x-instill", node)
+		d.dirty = true
+		return nil
+	}
+	if current.Kind != yaml.MappingNode {
+		if err := d.checkMutation(current, current, "x-instill", "set x-instill targets"); err != nil {
+			return err
+		}
+		node := &yaml.Node{
+			Kind:    yaml.MappingNode,
+			Tag:     "!!map",
+			Content: []*yaml.Node{scalarNode("targets"), next},
+		}
+		copyNodeValue(current, node)
+		d.dirty = true
+		return nil
+	}
+	existing := mappingValue(current, "targets")
+	if existing != nil && nodeValueEqual(existing, next) {
+		return nil
+	}
+	if existing == nil {
+		if err := d.checkMutation(current, current, "x-instill.targets", "add x-instill targets"); err != nil {
+			return err
+		}
+		setMappingValue(current, "targets", next)
+		d.dirty = true
+		return nil
+	}
+	if err := d.checkMappingKeyMutation(current, "targets", current, "x-instill.targets", "set x-instill targets"); err != nil {
+		return err
+	}
+	if err := d.checkMutation(existing, current, "x-instill.targets", "set x-instill targets"); err != nil {
+		return err
+	}
+	copyNodeValue(existing, next)
+	d.dirty = true
+	return nil
+}
+
 func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutationOwnership, relocations map[string]string) error {
 	sequence, err := d.dependencySequence("apm", len(desired) > 0)
 	if err != nil || sequence == nil {
@@ -644,6 +734,9 @@ func (d *manifestDocument) mutateAPM(desired []APMDependency, ownership apmMutat
 		}
 		nextContent = append(nextContent, node)
 		d.dirty = true
+	}
+	if len(nextContent) > 0 {
+		sequence.Style = 0
 	}
 	sequence.Content = nextContent
 	return nil
@@ -1250,6 +1343,8 @@ func (d *manifestDocument) replaceAPM(desired []APMDependency, relocations map[s
 
 	if len(nextContent) == 0 && len(sequence.Content) > 0 {
 		sequence.Style = yaml.FlowStyle
+	} else if len(nextContent) > 0 {
+		sequence.Style = 0
 	}
 	sequence.Content = nextContent
 	return nil

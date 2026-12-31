@@ -112,9 +112,3 @@ func normalizeSkills(skills []string) []string {
 	sort.Strings(normalized)
 	return normalized
 }
-
-// HasManifest reports whether root contains an instill manifest.
-func HasManifest(root string) bool {
-	_, err := os.Stat(ProjectManifestPath(root))
-	return err == nil
-}
