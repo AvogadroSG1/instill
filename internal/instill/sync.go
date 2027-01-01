@@ -55,7 +55,7 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 	if err := syncPreflight(opts, manifest); err != nil {
 		return err
 	}
-	if err := reconcileProjectLocked(ctx, held, opts, manifest); err != nil {
+	if err := reconcileProjectLocked(ctx, held, opts, manifest, nil); err != nil {
 		return err
 	}
 	if opts.Stdout != nil {
@@ -71,7 +71,7 @@ func (e *syncInstallError) Unwrap() error { return e.error }
 
 // Both sync and incremental Apply arrive here with the project lock held.
 // The caller owns manifest publication, rollback and success output.
-func reconcileProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions, manifest APMManifest) error {
+func reconcileProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions, manifest APMManifest, mcpRollback *contentSnapshot) error {
 	installArgs := []string{"install", "--no-frozen", "--root", opts.Project.Root}
 	if opts.Frozen {
 		installArgs[1] = "--frozen"
@@ -101,6 +101,13 @@ func reconcileProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptio
 		}
 	} else if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
+	}
+	if mcpRollback != nil && ompActive(manifest) {
+		snapshot, err := snapshotOMPMCP(opts.Project.Root)
+		if err != nil {
+			return err
+		}
+		*mcpRollback = snapshot
 	}
 	if err := ReconcileOMPMCP(opts.Project.Root, manifest, opts.Stdout); err != nil {
 		return err

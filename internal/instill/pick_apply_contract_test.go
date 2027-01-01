@@ -183,6 +183,53 @@ func TestPickApplyContractFirstPickInstallFailurePreservesPromptSymlink(t *testi
 	requireEqual(t, "prompt file\n", readFile(t, filepath.Join(promptsDir, "keep.txt")))
 }
 
+func TestPickApplyContractFirstPickOMPCollision(t *testing.T) {
+	t.Parallel()
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		mcp: []CatalogEntry{{Type: LibraryTypeMCP, Name: "db", Transport: "stdio", Command: "db-server"}},
+	})
+	for _, existing := range []bool{false, true} {
+		name := "new outputs"
+		if existing {
+			name = "pre-existing outputs"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			project := Project{Root: root, ManifestPath: filepath.Join(root, "apm.yml")}
+			collision := filepath.Join(root, ".omp", "extensions", "foo.ts")
+			requireNoError(t, os.MkdirAll(filepath.Dir(collision), 0o755))
+			requireNoError(t, os.WriteFile(collision, []byte("user extension"), 0o644))
+			outputs := map[string]string{
+				ompMCPFileName:   `{"mcpServers":{"old":{"command":"other"}}}`,
+				ompMCPLedgerName: `{"servers":["old"]}`,
+			}
+			if existing {
+				for path, data := range outputs {
+					requireNoError(t, os.WriteFile(filepath.Join(root, path), []byte(data), 0o600))
+				}
+			}
+			runner := bundleRunner{root: root, bundles: map[string]map[string]string{
+				"acme/ext-pkg": {"omp/extensions/foo.ts": "export const foo = 1;\n"},
+			}}
+			err := Pick(PickOptions{
+				Project: project, LibraryPath: library, Runner: runner.run, Stdout: ioDiscard(),
+				Targets: []string{"omp"}, TargetsSet: true, Type: LibraryTypeMCP, Add: []string{"db"},
+			})
+			requireErrorContains(t, err, "foo.ts")
+			assertPathMissing(t, project.ManifestPath)
+			assertPathMissing(t, filepath.Join(root, "apm_modules"))
+			requireEqual(t, "user extension", readFile(t, collision))
+			for path, data := range outputs {
+				if existing {
+					requireEqual(t, data, readFile(t, filepath.Join(root, path)))
+				} else {
+					assertPathMissing(t, filepath.Join(root, path))
+				}
+			}
+		})
+	}
+}
+
 func TestPickApplyContractMCPOrphanRemoval(t *testing.T) {
 	t.Parallel()
 

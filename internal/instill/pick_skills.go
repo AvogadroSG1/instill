@@ -313,14 +313,23 @@ func syncAfterPick(ctx context.Context, held *heldLocks, opts SyncOptions, docum
 		// Read the final nodes, including target changes, without reopening apm.yml.
 		manifest = projectManifest(document.document, root)
 	}
+	var mcpRollback contentSnapshot
 	err := releaseLibraryLock(ctx, held, opts.LibraryPath, root)
 	if err == nil {
-		err = reconcileProjectLocked(ctx, held, opts, manifest)
+		err = reconcileProjectLocked(ctx, held, opts, manifest, &mcpRollback)
 	}
 	if err == nil && removed {
 		err = SiblingMCPWarnings(root, manifest, opts.Stdout)
 	}
-	if err == nil || rollback == nil {
+	if err == nil {
+		return nil
+	}
+	if len(mcpRollback.touched) != 0 {
+		if restoreErr := restoreContentSnapshot(ctx, held, root, mcpRollback); restoreErr != nil {
+			err = filesystemError("error: cannot restore OMP MCP files after pick failed", err, restoreErr)
+		}
+	}
+	if rollback == nil {
 		return err
 	}
 	if restoreErr := rollback.restore(ctx, held, root); restoreErr != nil {
@@ -343,6 +352,34 @@ func syncAfterPick(ctx context.Context, held *heldLocks, opts SyncOptions, docum
 type contentSnapshot struct {
 	touched map[string]bool
 	restore map[string]firstPickFileRestore
+}
+
+// A later extension collision must not leave a new MCP server or ownership
+// claim behind. Capture both files before publishing either one.
+func snapshotOMPMCP(root string) (contentSnapshot, error) {
+	snap := contentSnapshot{
+		touched: map[string]bool{ompMCPFileName: true, ompMCPLedgerName: true},
+		restore: make(map[string]firstPickFileRestore),
+	}
+	for rel := range snap.touched {
+		path := filepath.Join(root, rel)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return contentSnapshot{}, filesystemError("error: cannot inspect "+rel, err)
+		}
+		if !info.Mode().IsRegular() {
+			return contentSnapshot{}, filesystemError("error: cannot snapshot non-regular " + rel)
+		}
+		data, err := os.ReadFile(path) //nolint:gosec // Fixed OMP paths under the locked project root.
+		if err != nil {
+			return contentSnapshot{}, filesystemError("error: cannot snapshot "+rel, err)
+		}
+		snap.restore[rel] = firstPickFileRestore{data: data, mode: info.Mode().Perm()}
+	}
+	return snap, nil
 }
 
 func snapshotContentFiles(root string, adds, removes []string) contentSnapshot {
