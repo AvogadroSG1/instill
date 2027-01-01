@@ -31,9 +31,12 @@ func reconcileExtensionsOrRollback(ctx context.Context, held *heldLocks, reconci
 
 // extensionReconcileOptions configures a non-frozen extension reconcile.
 type extensionReconcileOptions struct {
-	Root   string
-	Stdout io.Writer
-	Stdin  *os.File
+	Root     string
+	Manifest APMManifest
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Stdin    *os.File
+	IsTTY    func(*os.File) bool
 }
 
 // extDesired is one managed destination computed from discovery.
@@ -74,7 +77,7 @@ func isExtensionFile(name string) bool {
 
 // discoverExtensions scans .agents/skills/<name>/ and apm_modules/** for
 // extension and hook sources and computes the desired managed state.
-func discoverExtensions(root string, stdout io.Writer) (*extensionPlan, error) {
+func discoverExtensions(root string, stdout io.Writer, manifest APMManifest) (*extensionPlan, error) {
 	plan := &extensionPlan{}
 	bundles, err := discoverBundleRoots(root)
 	if err != nil {
@@ -94,6 +97,9 @@ func discoverExtensions(root string, stdout io.Writer) (*extensionPlan, error) {
 			hooks = append(hooks, bundleHooks...)
 		}
 		for _, entry := range entries {
+			if !harnessActive(manifest, entry.harness) {
+				continue
+			}
 			if seen[entry.destRel] {
 				_ = writeLine(stdout, fmt.Sprintf("duplicate extension destination %s from package %s; keeping first bundle", entry.destRel, bundle.pkg))
 				continue
@@ -103,7 +109,7 @@ func discoverExtensions(root string, stdout io.Writer) (*extensionPlan, error) {
 		}
 	}
 	sort.Slice(plan.entries, func(i, j int) bool { return plan.entries[i].destRel < plan.entries[j].destRel })
-	if len(hooks) == 0 {
+	if len(hooks) == 0 || !anyHarnessActive(manifest) {
 		return plan, nil
 	}
 	sort.SliceStable(hooks, func(i, j int) bool {
@@ -139,6 +145,31 @@ func bridgeWired(entries []extDesired) bool {
 		}
 	}
 	return false
+}
+
+func harnessActive(manifest APMManifest, harness string) bool {
+	if harness == "pi" {
+		return piTargetActive(manifest)
+	}
+	if harness == "omp" {
+		return ompActive(manifest)
+	}
+	return false
+}
+
+func anyHarnessActive(manifest APMManifest) bool {
+	return piTargetActive(manifest) || ompActive(manifest)
+}
+
+func activeHarnesses(manifest APMManifest) []string {
+	var out []string
+	if piTargetActive(manifest) {
+		out = append(out, "pi")
+	}
+	if ompActive(manifest) {
+		out = append(out, "omp")
+	}
+	return out
 }
 
 type bundleRoot struct {
@@ -245,20 +276,24 @@ func discoverBundle(bundle bundleRoot, stdout io.Writer) ([]extDesired, bool, []
 			sourceAbs: filepath.Join(bundle.abs, filepath.FromSlash(sourceRelSlash)),
 		})
 	}
-	// Generic extensions/*.{ts,js} and extensions/*/index.{ts,js} -> .pi.
+	// Generic extensions/*.{ts,js} and extensions/*/index.{ts,js} -> both harnesses.
 	extDir := filepath.Join(bundle.abs, "extensions")
 	if children, err := sortedReadDir(extDir); err == nil {
 		for _, child := range children {
 			if !child.IsDir() {
 				if isExtensionFile(child.Name()) {
-					add("pi", ".pi/extensions/"+child.Name(), "extensions/"+child.Name())
+					for _, harness := range []string{"pi", "omp"} {
+						add(harness, "."+harness+"/extensions/"+child.Name(), "extensions/"+child.Name())
+					}
 					native = true
 				}
 				continue
 			}
 			for _, indexName := range []string{"index.ts", "index.js"} {
 				if fileExists(filepath.Join(extDir, child.Name(), indexName)) {
-					add("pi", ".pi/extensions/"+child.Name()+"/"+indexName, "extensions/"+child.Name()+"/"+indexName)
+					for _, harness := range []string{"pi", "omp"} {
+						add(harness, "."+harness+"/extensions/"+child.Name()+"/"+indexName, "extensions/"+child.Name()+"/"+indexName)
+					}
 					native = true
 					break
 				}
@@ -476,7 +511,7 @@ func parseHookFile(path string, bundle bundleRoot, stdout io.Writer) ([]hookInde
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var doc struct {
-		Hooks map[string][]rawHookEntry `json:"hooks"`
+		Hooks map[string][]json.RawMessage `json:"hooks"`
 	}
 	if err := decoder.Decode(&doc); err != nil {
 		return nil, filesystemError("error: cannot parse hooks file", err)
@@ -488,42 +523,86 @@ func parseHookFile(path string, bundle bundleRoot, stdout io.Writer) ([]hookInde
 	sort.Strings(events)
 	var out []hookIndexEntry
 	for _, event := range events {
-		for _, entry := range doc.Hooks[event] {
-			if entry.Type != "command" {
-				_ = writeLine(stdout, fmt.Sprintf("skipping hook type %q for event %s in package %s", entry.Type, event, bundle.pkg))
-				continue
+		for _, rawElement := range doc.Hooks[event] {
+			var probe struct {
+				Hooks json.RawMessage `json:"hooks"`
 			}
-			if !bridgeHookEvents[event] {
-				_ = writeLine(stdout, fmt.Sprintf("skipping hook for unmapped event %q in package %s", event, bundle.pkg))
-				continue
+			if err := json.Unmarshal(rawElement, &probe); err != nil {
+				return nil, filesystemError("error: cannot parse hooks file", err)
 			}
-			if strings.TrimSpace(entry.Command) == "" {
-				_ = writeLine(stdout, fmt.Sprintf("skipping hook with empty command for event %s in package %s", event, bundle.pkg))
-				continue
-			}
-			hook := hookIndexEntry{
-				Package: bundle.pkg, BundleRoot: bundle.rel, Event: event,
-				Type: "command", Command: entry.Command,
-			}
-			if len(entry.Matcher) > 0 {
-				var matcher string
-				if err := json.Unmarshal(entry.Matcher, &matcher); err != nil {
-					_ = writeLine(stdout, fmt.Sprintf("skipping non-string matcher for event %s in package %s", event, bundle.pkg))
-					continue
+			if len(probe.Hooks) > 0 && string(probe.Hooks) != "null" {
+				var group struct {
+					Matcher json.RawMessage   `json:"matcher"`
+					Hooks   []json.RawMessage `json:"hooks"`
 				}
-				hook.Matcher = matcher
-			}
-			if len(entry.Timeout) > 0 {
-				if entry.Timeout[0] == '"' {
-					_ = writeLine(stdout, fmt.Sprintf("skipping non-numeric timeout for event %s in package %s", event, bundle.pkg))
-				} else {
-					hook.Timeout = json.Number(string(entry.Timeout))
+				if err := json.Unmarshal(rawElement, &group); err != nil {
+					return nil, filesystemError("error: cannot parse hooks file", err)
 				}
+				outerMatcher := ""
+				hasOuter := false
+				if len(group.Matcher) > 0 && string(group.Matcher) != "null" {
+					if err := json.Unmarshal(group.Matcher, &outerMatcher); err != nil {
+						_ = writeLine(stdout, fmt.Sprintf("skipping non-string matcher for event %s in package %s", event, bundle.pkg))
+						continue
+					}
+					hasOuter = true
+				}
+				for _, innerRaw := range group.Hooks {
+					var entry rawHookEntry
+					if err := json.Unmarshal(innerRaw, &entry); err != nil {
+						return nil, filesystemError("error: cannot parse hooks file", err)
+					}
+					if hasOuter && (len(entry.Matcher) == 0 || string(entry.Matcher) == "null" || string(entry.Matcher) == `""`) {
+						entry.Matcher = group.Matcher
+					}
+					if hook, ok := buildHookIndexEntry(entry, event, bundle, stdout); ok {
+						out = append(out, hook)
+					}
+				}
+				continue
 			}
-			out = append(out, hook)
+			var entry rawHookEntry
+			if err := json.Unmarshal(rawElement, &entry); err != nil {
+				return nil, filesystemError("error: cannot parse hooks file", err)
+			}
+			if hook, ok := buildHookIndexEntry(entry, event, bundle, stdout); ok {
+				out = append(out, hook)
+			}
 		}
 	}
 	return out, nil
+}
+
+func buildHookIndexEntry(entry rawHookEntry, event string, bundle bundleRoot, stdout io.Writer) (hookIndexEntry, bool) {
+	if entry.Type != "command" {
+		_ = writeLine(stdout, fmt.Sprintf("skipping hook type %q for event %s in package %s", entry.Type, event, bundle.pkg))
+		return hookIndexEntry{}, false
+	}
+	if !bridgeHookEvents[event] {
+		_ = writeLine(stdout, fmt.Sprintf("skipping hook for unmapped event %q in package %s", event, bundle.pkg))
+		return hookIndexEntry{}, false
+	}
+	if strings.TrimSpace(entry.Command) == "" {
+		_ = writeLine(stdout, fmt.Sprintf("skipping hook with empty command for event %s in package %s", event, bundle.pkg))
+		return hookIndexEntry{}, false
+	}
+	hook := hookIndexEntry{Package: bundle.pkg, BundleRoot: bundle.rel, Event: event, Type: "command", Command: entry.Command}
+	if len(entry.Matcher) > 0 && string(entry.Matcher) != "null" {
+		var matcher string
+		if err := json.Unmarshal(entry.Matcher, &matcher); err != nil {
+			_ = writeLine(stdout, fmt.Sprintf("skipping non-string matcher for event %s in package %s", event, bundle.pkg))
+			return hookIndexEntry{}, false
+		}
+		hook.Matcher = matcher
+	}
+	if len(entry.Timeout) > 0 && string(entry.Timeout) != "null" {
+		if entry.Timeout[0] == '"' {
+			_ = writeLine(stdout, fmt.Sprintf("skipping non-numeric timeout for event %s in package %s", event, bundle.pkg))
+		} else {
+			hook.Timeout = json.Number(string(entry.Timeout))
+		}
+	}
+	return hook, true
 }
 
 func ledgerPath(root, harness string) string {
@@ -609,17 +688,145 @@ func desiredLedgerEntries(plan *extensionPlan, harness string) []extensionLedger
 // reconcile and frozen verification must carry them through explicitly
 // instead of treating them as stale.
 func generatedLedgerEntries(root, harness string) ([]extensionLedgerEntry, error) {
-	ledger, err := loadLedger(ledgerPath(root, harness))
+	ledger, err := loadLedgerValidated(root, harness)
 	if err != nil {
 		return nil, err
 	}
 	var entries []extensionLedgerEntry
 	for _, entry := range ledger.Entries {
-		if generated, ok := generatedExtensionHarness(entry.Path); ok && generated == harness {
+		if generated, ok := isGeneratedLedgerEntry(entry); ok && generated == harness {
 			entries = append(entries, entry)
 		}
 	}
 	return entries, nil
+}
+
+// validateHarnessContainment rejects symlinked harness directory
+// components below root before any file underneath is read, created, or
+// removed.
+func validateHarnessContainment(root, harness string) error {
+	for _, rel := range []string{
+		"." + harness,
+		"." + harness + "/extensions",
+		"." + harness + "/hooks",
+		"." + harness + "/hooks/pre",
+		"." + harness + "/hooks/post",
+	} {
+		info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return filesystemError("error: cannot inspect "+rel, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return NewExitError(ExitGeneral, "error: refusing symlinked harness directory "+rel)
+		}
+	}
+	return nil
+}
+
+// validateLedgerEntry ensures a ledger entry stays inside its harness
+// subtree and has no symlinked ancestor directory.
+func validateLedgerEntry(root, harness string, entry extensionLedgerEntry) error {
+	outside := func() error {
+		return NewExitError(ExitGeneral, "error: extension ledger entry outside project: "+entry.Path)
+	}
+	if entry.Path == "" {
+		return outside()
+	}
+	clean := filepath.Clean(filepath.FromSlash(entry.Path))
+	slash := filepath.ToSlash(clean)
+	if slash == "." || slash == ".." || strings.HasPrefix(slash, "../") || filepath.IsAbs(clean) {
+		return outside()
+	}
+	prefix := "." + harness + "/"
+	if !strings.HasPrefix(slash, prefix) {
+		return outside()
+	}
+	if slash != prefix+".instill-hooks.json" &&
+		!strings.HasPrefix(slash, prefix+"extensions/") &&
+		!strings.HasPrefix(slash, prefix+"hooks/") {
+		return outside()
+	}
+	dir := filepath.Dir(clean)
+	cur := root
+	for _, part := range strings.Split(dir, string(filepath.Separator)) {
+		if part == "." || part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return filesystemError("error: cannot inspect "+filepath.ToSlash(filepath.Join(root, clean)), err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return outside()
+		}
+	}
+	return nil
+}
+
+func loadLedgerValidated(root, harness string) (extensionLedger, error) {
+	ledger, err := loadLedger(ledgerPath(root, harness))
+	if err != nil {
+		return extensionLedger{}, err
+	}
+	for _, entry := range ledger.Entries {
+		if err := validateLedgerEntry(root, harness, entry); err != nil {
+			return extensionLedger{}, err
+		}
+	}
+	return ledger, nil
+}
+
+func reconcileIsInteractive(opts extensionReconcileOptions) bool {
+	if opts.Stdin == nil {
+		return false
+	}
+	isTTY := opts.IsTTY
+	if isTTY == nil {
+		isTTY = IsTerminal
+	}
+	return isTTY(opts.Stdin)
+}
+
+func reconcilePromptWriter(opts extensionReconcileOptions) io.Writer {
+	if opts.Stderr != nil {
+		return opts.Stderr
+	}
+	if opts.Stdout != nil {
+		return opts.Stdout
+	}
+	return io.Discard
+}
+
+// confirmCollisions fails fast when not interactive, otherwise prompts
+// [y/N] and aborts on anything other than y/yes.
+func confirmCollisions(opts extensionReconcileOptions, collisions []string) error {
+	if len(collisions) == 0 {
+		return nil
+	}
+	if !reconcileIsInteractive(opts) {
+		return NewExitError(ExitGeneral, "error: extension destinations already exist and are not managed by instill: "+strings.Join(collisions, ", ")+"; remove or move them and retry")
+	}
+	writer := reconcilePromptWriter(opts)
+	for _, path := range collisions {
+		_ = writeLine(writer, "collision: "+path+" already exists")
+	}
+	_ = writeLine(writer, "Replace the colliding destinations listed above? [y/N]")
+	line, readErr := bufio.NewReader(opts.Stdin).ReadString('\n')
+	if readErr != nil {
+		return NewExitError(ExitGeneral, "error: aborted; extension destinations already exist and are not managed by instill")
+	}
+	answer := strings.ToLower(strings.TrimSpace(line))
+	if answer != "y" && answer != "yes" {
+		return NewExitError(ExitGeneral, "error: aborted; extension destinations already exist and are not managed by instill")
+	}
+	return nil
 }
 
 // mergeGeneratedLedgerEntries appends generated entries that are not
@@ -663,31 +870,125 @@ func verifyGeneratedExtension(root, harness string) error {
 	return nil
 }
 
+// filterGeneratedOwnedPlanEntries drops discovered bundle entries whose
+// destination is already owned by a generated add-hooks entry
+// (Target == ""), preserving the generated regular file and ledger entry.
+func filterGeneratedOwnedPlanEntries(entries []extDesired, generatedByHarness map[string][]extensionLedgerEntry, stdout io.Writer) []extDesired {
+	owned := map[string]bool{}
+	for _, generated := range generatedByHarness {
+		for _, entry := range generated {
+			owned[entry.Path] = true
+		}
+	}
+	if len(owned) == 0 {
+		return entries
+	}
+	filtered := entries[:0]
+	for _, entry := range entries {
+		if owned[entry.destRel] {
+			_ = writeLine(stdout, "duplicate extension destination "+entry.destRel+"; keeping generated add-hooks extension")
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
+// pruneRemovedAncestors best-effort removes empty ancestor directories of
+// paths actually removed during this call, walking up to .<harness>
+// itself (never root). Candidates are tried deepest-first so shared
+// parents are removed after their children. Symlinks are never touched
+// and os.Remove only succeeds on empty directories, so unmanaged files
+// keep their parents. When removedRelPaths is empty, nothing is touched.
+func pruneRemovedAncestors(root, harness string, removedRelPaths []string) {
+	if len(removedRelPaths) == 0 {
+		return
+	}
+	harnessRel := "." + harness
+	seen := map[string]bool{}
+	var candidates []string
+	for _, rel := range removedRelPaths {
+		dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
+		for dir == harnessRel || strings.HasPrefix(dir, harnessRel+"/") {
+			if !seen[dir] {
+				seen[dir] = true
+				candidates = append(candidates, dir)
+			}
+			if dir == harnessRel {
+				break
+			}
+			dir = filepath.ToSlash(filepath.Dir(filepath.FromSlash(dir)))
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		di, dj := strings.Count(candidates[i], "/"), strings.Count(candidates[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return candidates[i] < candidates[j]
+	})
+	for _, rel := range candidates {
+		info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))) //nolint:gosec // Validated harness-relative directory inside project root.
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel))) //nolint:gosec // Validated harness-relative directory inside project root.
+	}
+}
+
 // reconcileExtensions wires discovered extensions and hooks, prunes stale
 // managed paths, and rewrites ledgers and hook indexes.
 func reconcileExtensions(opts extensionReconcileOptions) error {
 	root := opts.Root
-	plan, err := discoverExtensions(root, opts.Stdout)
+	for _, harness := range activeHarnesses(opts.Manifest) {
+		if err := validateHarnessContainment(root, harness); err != nil {
+			return err
+		}
+	}
+	plan, err := discoverExtensions(root, opts.Stdout, opts.Manifest)
 	if err != nil {
 		return err
+	}
+	for _, entry := range plan.entries {
+		if err := validateLedgerEntry(root, entry.harness, extensionLedgerEntry{Path: entry.destRel, Target: entry.sourceRel}); err != nil {
+			return err
+		}
 	}
 	if err := fillLinkTargets(root, plan); err != nil {
 		return err
 	}
 	oldLedgers := map[string]map[string]bool{}
+	ledgerEntries := map[string][]extensionLedgerEntry{}
 	for _, harness := range []string{"pi", "omp"} {
-		ledger, err := loadLedger(ledgerPath(root, harness))
+		if !harnessActive(opts.Manifest, harness) {
+			if err := validateHarnessContainment(root, harness); err != nil {
+				return err
+			}
+		}
+		ledger, err := loadLedgerValidated(root, harness)
 		if err != nil {
 			return err
 		}
+		ledgerEntries[harness] = ledger.Entries
 		byPath := make(map[string]bool, len(ledger.Entries))
 		for _, entry := range ledger.Entries {
 			byPath[entry.Path] = true
 		}
 		oldLedgers[harness] = byPath
 	}
+	// A generated add-hooks entry owns its destination: skip discovered
+	// bundle entries claiming the same path so they cannot overwrite it.
+	generatedByHarness := map[string][]extensionLedgerEntry{}
+	for _, harness := range activeHarnesses(opts.Manifest) {
+		generated, err := generatedLedgerEntries(root, harness)
+		if err != nil {
+			return err
+		}
+		generatedByHarness[harness] = generated
+	}
+	plan.entries = filterGeneratedOwnedPlanEntries(plan.entries, generatedByHarness, opts.Stdout)
 	// Collision scan: collect every colliding path before writing anything.
-	var collisions []extDesired
+	var collisions []string
 	adopted := make(map[string]bool)
 	for _, entry := range plan.entries {
 		if oldLedgers[entry.harness][entry.destRel] {
@@ -707,29 +1008,23 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 				continue
 			}
 		}
-		collisions = append(collisions, entry)
+		collisions = append(collisions, entry.destRel)
 	}
-	if len(collisions) > 0 {
-		if !isInteractive(opts.Stdin) {
-			paths := make([]string, 0, len(collisions))
-			for _, entry := range collisions {
-				paths = append(paths, entry.destRel)
+	if plan.hookIndexOK {
+		for _, harness := range activeHarnesses(opts.Manifest) {
+			rel := "." + harness + "/.instill-hooks.json"
+			if oldLedgers[harness][rel] {
+				continue
 			}
-			return NewExitError(ExitGeneral, "error: extension destinations already exist and are not managed by instill: "+strings.Join(paths, ", ")+"; remove or move them and retry")
+			if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); err == nil {
+				collisions = append(collisions, rel)
+			} else if !os.IsNotExist(err) {
+				return filesystemError("error: cannot inspect "+rel, err)
+			}
 		}
-		promptWriter := opts.Stdout
-		if promptWriter == nil {
-			promptWriter = os.Stderr
-		}
-		for _, entry := range collisions {
-			_ = writeLine(promptWriter, "collision: "+entry.destRel+" already exists")
-		}
-		_ = writeLine(promptWriter, "Replace the colliding destinations listed above? [y/N]")
-		line, _ := bufio.NewReader(opts.Stdin).ReadString('\n')
-		answer := strings.ToLower(strings.TrimSpace(line))
-		if answer != "y" && answer != "yes" {
-			return NewExitError(ExitGeneral, "error: aborted; extension destinations already exist and are not managed by instill")
-		}
+	}
+	if err := confirmCollisions(opts, collisions); err != nil {
+		return err
 	}
 	// Apply desired entries.
 	for _, entry := range plan.entries {
@@ -749,7 +1044,6 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 		if err := os.Symlink(entry.linkTarget, destAbs); err == nil { //nolint:gosec // Destination inside the project.
 			continue
 		}
-		// Copy fallback when symlinks are unavailable.
 		data, err := os.ReadFile(entry.sourceAbs) //nolint:gosec // Discovered source inside the project.
 		if err != nil {
 			return filesystemError("error: cannot read extension source for "+entry.destRel, err)
@@ -763,20 +1057,23 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 		desiredByHarness[entry.harness][entry.destRel] = true
 	}
 	if plan.hookIndexOK {
-		for _, harness := range []string{"pi", "omp"} {
+		for _, harness := range activeHarnesses(opts.Manifest) {
 			desiredByHarness[harness]["."+harness+"/.instill-hooks.json"] = true
 		}
 	}
-	// Prune stale managed paths. Generated instill-sync entries are
-	// preserved: they are not discovery plan entries, so they are
-	// carried through the ledger rewrite below instead of pruned.
+	// Prune stale managed paths for active harnesses, preserving generated
+	// instill-sync entries; prune ALL ledger paths for inactive harnesses.
+	removedByHarness := map[string][]string{}
 	for _, harness := range []string{"pi", "omp"} {
-		for path := range oldLedgers[harness] {
-			if desiredByHarness[harness][path] {
-				continue
-			}
-			if _, generated := generatedExtensionHarness(path); generated {
-				continue
+		for _, entry := range ledgerEntries[harness] {
+			path := entry.Path
+			if harnessActive(opts.Manifest, harness) {
+				if desiredByHarness[harness][path] {
+					continue
+				}
+				if _, generated := isGeneratedLedgerEntry(entry); generated {
+					continue
+				}
 			}
 			abs := filepath.Join(root, filepath.FromSlash(path))
 			if info, err := os.Lstat(abs); err == nil && (info.Mode()&os.ModeSymlink != 0 || info.Mode().IsRegular()) {
@@ -784,27 +1081,42 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 					return filesystemError("error: cannot prune stale "+path, err)
 				}
 			}
+			// The ledger entry is being pruned regardless of whether the
+			// leaf still exists, so its ancestors may now be empty.
+			removedByHarness[harness] = append(removedByHarness[harness], path)
 		}
 	}
+	for _, harness := range []string{"pi", "omp"} {
+		pruneRemovedAncestors(root, harness, removedByHarness[harness])
+	}
 	if plan.hookIndexOK {
-		for _, harness := range []string{"pi", "omp"} {
+		for _, harness := range activeHarnesses(opts.Manifest) {
 			if err := writeIfChanged(indexPath(root, harness), plan.hookIndex); err != nil {
 				return err
 			}
 		}
 	}
-	// Rewrite ledgers, preserving any generated instill-sync entries
-	// recorded by AddHooks alongside the discovered plan entries.
+	// Rewrite ledgers for active harnesses only; delete inactive ledgers.
 	for _, harness := range []string{"pi", "omp"} {
+		path := ledgerPath(root, harness)
+		if !harnessActive(opts.Manifest, harness) {
+			if err := os.Remove(path); err == nil { //nolint:gosec // Ledger inside the project.
+				removedByHarness[harness] = append(removedByHarness[harness], "."+harness+"/.instill-extensions.json")
+			} else if !os.IsNotExist(err) {
+				return filesystemError("error: cannot delete empty ledger "+path, err)
+			}
+			continue
+		}
 		entries := desiredLedgerEntries(plan, harness)
 		generated, err := generatedLedgerEntries(root, harness)
 		if err != nil {
 			return err
 		}
 		entries = mergeGeneratedLedgerEntries(entries, generated)
-		path := ledgerPath(root, harness)
 		if len(entries) == 0 {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) { //nolint:gosec // Ledger inside the project.
+			if err := os.Remove(path); err == nil { //nolint:gosec // Ledger inside the project.
+				removedByHarness[harness] = append(removedByHarness[harness], "."+harness+"/.instill-extensions.json")
+			} else if !os.IsNotExist(err) {
 				return filesystemError("error: cannot delete empty ledger "+path, err)
 			}
 			continue
@@ -813,24 +1125,51 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 			return err
 		}
 	}
+	for _, harness := range []string{"pi", "omp"} {
+		pruneRemovedAncestors(root, harness, removedByHarness[harness])
+	}
 	return nil
-}
-
-func isInteractive(stdin *os.File) bool {
-	return stdin != nil && IsTerminal(stdin)
 }
 
 // verifyExtensionsFrozen recomputes desired state and compares it against
 // the project tree without writing anything.
-func verifyExtensionsFrozen(root string, stdout io.Writer) error {
-	plan, err := discoverExtensions(root, stdout)
+func verifyExtensionsFrozen(root string, manifest APMManifest, stdout io.Writer) error {
+	for _, harness := range []string{"pi", "omp"} {
+		if err := validateHarnessContainment(root, harness); err != nil {
+			return err
+		}
+	}
+	plan, err := discoverExtensions(root, stdout, manifest)
 	if err != nil {
 		return err
 	}
+	for _, entry := range plan.entries {
+		if err := validateLedgerEntry(root, entry.harness, extensionLedgerEntry{Path: entry.destRel, Target: entry.sourceRel}); err != nil {
+			return err
+		}
+	}
+	generatedByHarness := map[string][]extensionLedgerEntry{}
+	for _, harness := range activeHarnesses(manifest) {
+		generated, err := generatedLedgerEntries(root, harness)
+		if err != nil {
+			return err
+		}
+		generatedByHarness[harness] = generated
+	}
+	plan.entries = filterGeneratedOwnedPlanEntries(plan.entries, generatedByHarness, stdout)
 	if err := fillLinkTargets(root, plan); err != nil {
 		return err
 	}
 	for _, harness := range []string{"pi", "omp"} {
+		ledgerRel := filepath.ToSlash(filepath.Join("."+harness, ".instill-extensions.json"))
+		if !harnessActive(manifest, harness) {
+			if _, err := os.Lstat(ledgerPath(root, harness)); err == nil {
+				return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected ledger "+ledgerRel)
+			} else if !os.IsNotExist(err) {
+				return filesystemError("error: cannot inspect "+ledgerPath(root, harness), err)
+			}
+			continue
+		}
 		entries := desiredLedgerEntries(plan, harness)
 		generated, err := generatedLedgerEntries(root, harness)
 		if err != nil {
@@ -840,7 +1179,7 @@ func verifyExtensionsFrozen(root string, stdout io.Writer) error {
 		path := ledgerPath(root, harness)
 		if len(entries) == 0 {
 			if _, err := os.Lstat(path); err == nil {
-				return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected ledger "+filepath.ToSlash(filepath.Join("."+harness, ".instill-extensions.json")))
+				return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected ledger "+ledgerRel)
 			} else if !os.IsNotExist(err) {
 				return filesystemError("error: cannot inspect "+path, err)
 			}
@@ -848,11 +1187,8 @@ func verifyExtensionsFrozen(root string, stdout io.Writer) error {
 		}
 		data, err := os.ReadFile(path) //nolint:gosec // Ledger inside the project.
 		if err != nil || !bytes.Equal(data, marshalLedger(entries)) {
-			return NewExitError(ExitGeneral, "error: frozen verification failed: ledger drift in "+filepath.ToSlash(filepath.Join("."+harness, ".instill-extensions.json")))
+			return NewExitError(ExitGeneral, "error: frozen verification failed: ledger drift in "+ledgerRel)
 		}
-		// Generated entries are not plan entries, so their files need
-		// an explicit byte check: a missing or drifted generated
-		// extension fails closed even though the ledger matches.
 		if len(generated) > 0 {
 			if err := verifyGeneratedExtension(root, harness); err != nil {
 				return err
@@ -882,7 +1218,7 @@ func verifyExtensionsFrozen(root string, stdout io.Writer) error {
 		}
 		return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected managed path type for "+entry.destRel)
 	}
-	for _, harness := range []string{"pi", "omp"} {
+	for _, harness := range activeHarnesses(manifest) {
 		path := indexPath(root, harness)
 		if !plan.hookIndexOK {
 			if _, err := os.Lstat(path); err == nil {

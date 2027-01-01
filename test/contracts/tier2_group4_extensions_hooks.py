@@ -28,12 +28,14 @@ from _common import (  # noqa: E402
 )
 
 
-def _manifest(ws, targets="pi"):
+def _manifest(ws, targets="pi", omp=False):
+    extra = "x-instill:\n  targets: [omp]\n" if omp else ""
     write_text(
         ws.proj / "apm.yml",
         "name: proj\n"
         'version: "0.1.0"\n'
         f"targets: [{targets}]\n"
+        f"{extra}"
         "dependencies:\n"
         "  apm:\n"
         f"    - {ws.lib}/skills/docker\n"
@@ -50,7 +52,7 @@ def check_bundle_symlink_suppression(binary, base, apm_bin, failures):
     ws = make_workspace(base, "bundle-suppression", apm_bin)
     seed_skill(ws.lib, "docker", "Docker skill")
     scan_library(ws, binary)
-    _manifest(ws)
+    _manifest(ws, targets="pi", omp=True)
     _seed_bundle(
         ws,
         "okf-bundle",
@@ -78,6 +80,7 @@ def check_bundle_symlink_suppression(binary, base, apm_bin, failures):
         "bundle ledger records path+target",
         failures,
     )
+    expect((ws.proj / ".omp" / "extensions" / "okf-bundle.ts").is_symlink(), "generic OKF bundle extension also wires to .omp/extensions/", failures)
     expect(not (ws.proj / ".pi" / ".instill-hooks.json").exists(), "native bundle suppresses hook index in .pi/", failures)
     expect(not (ws.proj / ".omp" / ".instill-hooks.json").exists(), "native bundle suppresses hook index in .omp/", failures)
     result = ws.run(binary, "sync", "--frozen")
@@ -88,7 +91,7 @@ def check_hook_index(binary, base, apm_bin, failures):
     ws = make_workspace(base, "hook-index", apm_bin)
     seed_skill(ws.lib, "docker", "Docker skill")
     scan_library(ws, binary)
-    _manifest(ws)
+    _manifest(ws, targets="pi", omp=True)
     _seed_bundle(
         ws,
         "hook-pkg",
@@ -159,7 +162,7 @@ def check_omp_extension_routing(binary, base, apm_bin, failures):
     ws = make_workspace(base, "omp-routing", apm_bin)
     seed_skill(ws.lib, "docker", "Docker skill")
     scan_library(ws, binary)
-    _manifest(ws)
+    _manifest(ws, targets="pi", omp=True)
     _seed_bundle(ws, "omp-bundle", {"omp/extensions/omp-only.ts": "// omp only\n"})
     result = ws.run(binary, "sync")
     expect(result.returncode == 0, f"omp routing sync rc=0 (got {result.returncode}: {result.stderr})", failures)

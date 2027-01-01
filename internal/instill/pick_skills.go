@@ -36,6 +36,8 @@ type PickOptions struct {
 	Stdout            io.Writer
 	NoSync            bool
 	Stdin             *os.File
+	Stderr            io.Writer
+	IsTTY             func(*os.File) bool
 	manifestMetrics   *manifestIOMetrics
 }
 
@@ -56,6 +58,8 @@ type SkillSelectionOptions struct {
 	Runner      CommandRunner
 	Stdout      io.Writer
 	Stdin       *os.File
+	Stderr      io.Writer
+	IsTTY       func(*os.File) bool
 }
 
 // Pick applies additive and removal changes. With Entries it applies every
@@ -293,7 +297,7 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 			}
 			return err
 		}
-		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}, rollback); err != nil {
+		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}, rollback); err != nil {
 			return err
 		}
 	}
@@ -322,7 +326,7 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 	if err := PiMCPDiagnostics(opts.Project.Root, published, opts.Stdout); err != nil {
 		return err
 	}
-	if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}); err != nil {
+	if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Manifest: published, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}); err != nil {
 		return err
 	}
 	if anyRemove {
@@ -675,7 +679,7 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
 			return err
 		}
-		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin}, rollback); err != nil {
+		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}, rollback); err != nil {
 			return err
 		}
 	}
@@ -683,7 +687,7 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 			return err
 		}
-		return reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Stdout: opts.Stdout, Stdin: opts.Stdin})
+		return reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY})
 	}
 	return nil
 }

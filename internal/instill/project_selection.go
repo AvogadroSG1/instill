@@ -30,6 +30,8 @@ type ProjectSelectionOptions struct {
 	Runner      CommandRunner
 	Stdout      io.Writer
 	Stdin       *os.File
+	Stderr      io.Writer
+	IsTTY       func(*os.File) bool
 }
 
 // projectContentFileSnapshot records one matching output without following symlinks.

@@ -84,7 +84,7 @@ func reportStatusOverlays(stdout io.Writer, runner CommandRunner, root string, m
 			return err
 		}
 	}
-	if err := verifyExtensionsFrozen(root, stdout); err != nil {
+	if err := verifyExtensionsFrozen(root, manifest, stdout); err != nil {
 		if err := writeLine(stdout, "warning: "+ErrorMessage(err)); err != nil {
 			return err
 		}
@@ -102,7 +102,7 @@ func reportStatusOverlays(stdout io.Writer, runner CommandRunner, root string, m
 			}
 		}
 	}
-	if err := reportGlobalDoubleLoadWarnings(stdout, root); err != nil {
+	if err := reportGlobalDoubleLoadWarnings(stdout, root, manifest); err != nil {
 		return err
 	}
 	reportVersionFloor(stdout, runner, "pi", piMinimumVersion, piTargetActive(manifest))
@@ -113,8 +113,8 @@ func reportStatusOverlays(stdout io.Writer, runner CommandRunner, root string, m
 // reportGlobalDoubleLoadWarnings warns when a project-wired extension
 // basename also exists under a global harness directory, so the runtime
 // would load the same extension twice.
-func reportGlobalDoubleLoadWarnings(stdout io.Writer, root string) error {
-	projectNames := projectExtensionBasenames(root)
+func reportGlobalDoubleLoadWarnings(stdout io.Writer, root string, manifest APMManifest) error {
+	projectNames := projectExtensionBasenames(root, manifest)
 	if len(projectNames) == 0 {
 		return nil
 	}
@@ -152,9 +152,9 @@ func reportGlobalDoubleLoadWarnings(stdout io.Writer, root string) error {
 // projectExtensionBasenames collects the basenames of extension files the
 // project wires up: discovered plan destinations plus anything already
 // materialized under the project extension trees.
-func projectExtensionBasenames(root string) map[string]struct{} {
+func projectExtensionBasenames(root string, manifest APMManifest) map[string]struct{} {
 	names := make(map[string]struct{})
-	if plan, err := discoverExtensions(root, io.Discard); err == nil {
+	if plan, err := discoverExtensions(root, io.Discard, manifest); err == nil {
 		for _, entry := range plan.entries {
 			names[filepath.Base(entry.destRel)] = struct{}{}
 		}

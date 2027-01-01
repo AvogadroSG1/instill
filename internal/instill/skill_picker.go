@@ -37,6 +37,7 @@ type PickTUIOptions struct {
 	Stdin       *os.File
 	Stdout      io.Writer
 	Stderr      io.Writer
+	IsTTY       func(*os.File) bool
 	Runner      CommandRunner
 }
 
@@ -119,6 +120,9 @@ func RunPickTUI(opts PickTUIOptions) error {
 			TargetsSet:  opts.TargetsSet,
 			Runner:      opts.Runner,
 			Stdout:      opts.Stdout,
+			Stdin:       opts.Stdin,
+			Stderr:      opts.Stderr,
+			IsTTY:       opts.IsTTY,
 		})
 	}
 
@@ -184,6 +188,8 @@ func RunPickTUI(opts PickTUIOptions) error {
 		Runner:      opts.Runner,
 		Stdout:      opts.Stdout,
 		Stdin:       opts.Stdin,
+		Stderr:      opts.Stderr,
+		IsTTY:       opts.IsTTY,
 	})
 }
 
@@ -232,6 +238,8 @@ func RunPickSkillsTUI(opts PickSkillsTUIOptions) error {
 		Runner:      opts.Runner,
 		Stdout:      opts.Stdout,
 		Stdin:       opts.Stdin,
+		Stderr:      opts.Stderr,
+		IsTTY:       opts.IsTTY,
 	})
 }
 

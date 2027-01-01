@@ -34,7 +34,7 @@ func newAddHooksCommand(cfg commandConfig) *cobra.Command {
 				return err
 			}
 
-			return instill.AddHooks(project, cfg.stdout)
+			return instill.AddHooksWithOptions(instill.AddHooksOptions{Project: project, Stdin: cfg.stdin, Stdout: cfg.stdout, Stderr: cfg.stderr, IsTTY: cfg.isTTY})
 		},
 	}
 }

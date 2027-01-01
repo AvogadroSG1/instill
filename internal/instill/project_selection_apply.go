@@ -172,7 +172,7 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err := PiMCPDiagnostics(root, diagManifest, opts.Stdout); err != nil {
 		return err
 	}
-	if err := reconcileExtensions(extensionReconcileOptions{Root: root, Stdout: opts.Stdout, Stdin: opts.Stdin}); err != nil {
+	if err := reconcileExtensions(extensionReconcileOptions{Root: root, Manifest: diagManifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}); err != nil {
 		return err
 	}
 	report, err := RunAPMAudit(opts.Runner, root)
