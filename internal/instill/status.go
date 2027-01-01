@@ -95,13 +95,6 @@ func reportStatusOverlays(stdout io.Writer, runner CommandRunner, root string, m
 	if err := SiblingMCPWarnings(root, manifest, stdout); err != nil {
 		return err
 	}
-	if piTargetActive(manifest) {
-		if _, err := os.Stat(filepath.Join(root, piMCPAdapterName)); err == nil {
-			if err := writeLine(stdout, fmt.Sprintf("warning: pi: legacy %s found alongside apm.yml MCP declarations; the adapter config is not reconciled by instill and may shadow declared servers", piMCPAdapterName)); err != nil {
-				return err
-			}
-		}
-	}
 	if err := reportGlobalDoubleLoadWarnings(stdout, root, manifest); err != nil {
 		return err
 	}

@@ -50,6 +50,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 const ahq9Schema = "https://raw.githubusercontent.com/can1357/oh-my-pi/main/schemas/mcp.schema.json"
@@ -514,4 +516,299 @@ func TestContractReconcileOMPMCPNoOpWithoutOMP(t *testing.T) {
 	if stdout.String() != "" {
 		t.Fatalf("ReconcileOMPMCP on non-OMP project wrote %q", stdout.String())
 	}
+}
+
+func TestKXN6_DefaultEnabledFalsePropagatesFromPickAndNeverReappliesAfterFirstWrite(t *testing.T) {
+	t.Parallel()
+
+	off := false
+	on := true
+	library := createCatalogLibrary(t, catalogLibrarySeed{
+		skills: []CatalogEntry{{Type: LibraryTypeSkill, Name: "docker", Path: "docker/SKILL.md"}},
+		mcp: []CatalogEntry{
+			{Type: LibraryTypeMCP, Name: "probe-off", Transport: "stdio", Command: "probe-bin", DefaultEnabled: &off},
+			{Type: LibraryTypeMCP, Name: "probe-on", Transport: "stdio", Command: "active-bin", DefaultEnabled: &on},
+		},
+	})
+	root := t.TempDir()
+	manifestPath := filepath.Join(root, "apm.yml")
+	requireNoError(t, os.WriteFile(manifestPath, []byte(`name: project
+version: 0.1.0
+targets: [agent-skills]
+x-instill:
+  targets: [omp]
+dependencies:
+  apm: []
+  mcp: []
+`), 0o644))
+	project := Project{Root: root, ManifestPath: manifestPath}
+
+	requireNoError(t, Pick(PickOptions{
+		Project:     project,
+		LibraryPath: library,
+		Entries: []PickEntry{
+			{Type: LibraryTypeSkill, Name: "docker"},
+			{Type: LibraryTypeMCP, Name: "probe-off"},
+			{Type: LibraryTypeMCP, Name: "probe-on"},
+		},
+		NoSync: true,
+		Stdout: ioDiscard(),
+	}))
+
+	manifestRaw := ahq9Read(t, root, "apm.yml")
+	if !strings.Contains(manifestRaw, "default_enabled: false") {
+		t.Fatalf("expected Pick to propagate default_enabled: false into apm.yml, got:\n%s", manifestRaw)
+	}
+
+	requireNoError(t, SyncProject(SyncOptions{
+		Project:     project,
+		LibraryPath: library,
+		Runner:      recordingRunner(nil, nil),
+		Stdout:      ioDiscard(),
+	}))
+	servers := ahq9Servers(t, root)
+	if servers["probe-off"].(map[string]any)["enabled"] != false {
+		t.Fatalf("first materialization of probe-off: enabled = %v, want false", servers["probe-off"])
+	}
+	if _, hasEnabled := servers["probe-on"].(map[string]any)["enabled"]; hasEnabled {
+		t.Fatalf("first materialization of probe-on should omit enabled, got %v", servers["probe-on"])
+	}
+
+	// User deletes "enabled" from probe-off in .omp/mcp.json to restore OMP's default,
+	// and apm.yml also adds default_enabled: false to already-ledgered probe-on.
+	doc := ahq9OMPMCP(t, root)
+	delete(doc["mcpServers"].(map[string]any)["probe-off"].(map[string]any), "enabled")
+	rawJSON, err := json.MarshalIndent(doc, "", "  ")
+	requireNoError(t, err)
+	ahq9Write(t, root, ".omp/mcp.json", string(rawJSON)+"\n")
+
+	manifest, err := ReadAPMManifest(manifestPath)
+	requireNoError(t, err)
+	for i := range manifest.Dependencies.MCP {
+		manifest.Dependencies.MCP[i].Extra = map[string]any{"default_enabled": false}
+	}
+	requireNoError(t, ReconcileOMPMCP(root, manifest, ioDiscard()))
+
+	afterServers := ahq9Servers(t, root)
+	if _, hasEnabled := afterServers["probe-off"].(map[string]any)["enabled"]; hasEnabled {
+		t.Fatalf("subsequent reconcile re-injected enabled on ledgered probe-off after user deleted key: %v", afterServers["probe-off"])
+	}
+	if _, hasEnabled := afterServers["probe-on"].(map[string]any)["enabled"]; hasEnabled {
+		t.Fatalf("subsequent reconcile injected enabled: false onto already-ledgered probe-on: %v", afterServers["probe-on"])
+	}
+}
+
+func TestKXN6_VerifyOMPMCPHandManagedCollisionParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mixed hand-managed collision and ledger-owned server passes sync --frozen", func(t *testing.T) {
+		t.Parallel()
+		library := createCatalogLibrary(t, catalogLibrarySeed{})
+		root := t.TempDir()
+		manifestPath := filepath.Join(root, "apm.yml")
+		requireNoError(t, os.WriteFile(manifestPath, []byte(`name: project
+version: 0.1.0
+targets: [agent-skills]
+x-instill:
+  targets: [omp]
+dependencies:
+  apm: []
+  mcp:
+    - name: hand
+      transport: stdio
+      registry: false
+      command: manifest-cmd
+    - name: managed
+      transport: stdio
+      registry: false
+      command: sqlite-mcp
+`), 0o644))
+		ahq9Write(t, root, ".omp/mcp.json", `{"mcpServers":{"hand":{"type":"stdio","command":"hand-custom"}}}`+"\n")
+		project := Project{Root: root, ManifestPath: manifestPath}
+
+		requireNoError(t, SyncProject(SyncOptions{
+			Project:     project,
+			LibraryPath: library,
+			Runner:      recordingRunner(nil, nil),
+			Stdout:      ioDiscard(),
+		}))
+		requireNoError(t, SyncProject(SyncOptions{
+			Project:     project,
+			LibraryPath: library,
+			Runner:      recordingRunner(nil, nil),
+			Stdout:      ioDiscard(),
+			Frozen:      true,
+		}))
+	})
+
+	t.Run("sole hand-managed collision without ledger passes sync --frozen while missing server still fails", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		manifest := ahq9Manifest([]string{"agent-skills"}, []string{"omp"}, []MCPDependency{
+			ahq9Stdio("hand", "manifest-cmd"),
+		})
+		ahq9Write(t, root, ".omp/mcp.json", `{"mcpServers":{"hand":{"type":"stdio","command":"hand-custom"}}}`+"\n")
+		requireNoError(t, ReconcileOMPMCP(root, manifest, ioDiscard()))
+		ahq9MustNotExist(t, root, ".omp/.instill-mcp.json")
+		requireNoError(t, VerifyOMPMCP(root, manifest))
+
+		// Removing "hand" from .omp/mcp.json means a declared server is missing on disk — VerifyOMPMCP must fail!
+		ahq9Write(t, root, ".omp/mcp.json", `{"mcpServers":{}}`+"\n")
+		if err := VerifyOMPMCP(root, manifest); err == nil {
+			t.Fatal("VerifyOMPMCP passed when declared server was missing from both .omp/mcp.json and ledger")
+		}
+	})
+}
+
+func TestKXN6_PiDiagnosticsExplainEnvRewriteAndAlwaysWarnOnLegacyAdapter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("static literal env diagnostic explains APM ${KEY} rewrite rather than baked-in secrets", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		manifest := ahq9Manifest([]string{"pi"}, nil, []MCPDependency{
+			{Name: "literal-env", Transport: "stdio", Registry: false, Command: "tool", Env: map[string]string{"API_KEY": "sk-live"}},
+		})
+		var stdout bytes.Buffer
+		requireNoError(t, PiMCPDiagnostics(root, manifest, &stdout))
+		out := stdout.String()
+		requireContains(t, out, "literal-env")
+		requireContains(t, out, "${")
+		requireNotContains(t, out, "baked into")
+	})
+
+	t.Run("pi-targeted project with empty dependencies.mcp still warns on .pi/mcp-adapter.json without duplicate status warning", func(t *testing.T) {
+		t.Parallel()
+		library := createCatalogLibrary(t, catalogLibrarySeed{})
+		project := createAPMProject(t, APMManifest{Targets: []string{"pi"}})
+
+		// Without adapter and without MCP servers: completely silent.
+		var cleanOut bytes.Buffer
+		requireNoError(t, PiMCPDiagnostics(project.Root, APMManifest{Targets: []string{"pi"}}, &cleanOut))
+		requireEqual(t, "", cleanOut.String())
+
+		// With .pi/mcp-adapter.json and empty dependencies.mcp: sync warns!
+		ahq9Write(t, project.Root, ".pi/mcp-adapter.json", `{"legacy":true}`)
+		var syncOut bytes.Buffer
+		requireNoError(t, SyncProject(SyncOptions{
+			Project:     project,
+			LibraryPath: library,
+			Runner:      recordingRunner(nil, nil),
+			Stdout:      &syncOut,
+		}))
+		requireContains(t, syncOut.String(), "legacy .pi/mcp-adapter.json found")
+		requireNotContains(t, syncOut.String(), "requires workspace trust for MCP servers")
+
+		// Status with MCP deps + .pi/mcp-adapter.json emits the adapter warning once, not twice.
+		projectWithMCP := createAPMProject(t, APMManifest{
+			Targets:      []string{"pi"},
+			Dependencies: APMDependencies{MCP: []MCPDependency{ahq9Stdio("db", "sqlite-mcp")}},
+		})
+		ahq9Write(t, projectWithMCP.Root, ".pi/mcp-adapter.json", `{"legacy":true}`)
+		var statusOut bytes.Buffer
+		requireNoError(t, ProjectStatus(StatusOptions{
+			Project:     projectWithMCP,
+			LibraryPath: library,
+			Runner:      recordingRunner(nil, nil),
+			Stdout:      &statusOut,
+		}))
+		if count := strings.Count(statusOut.String(), "legacy .pi/mcp-adapter.json found"); count != 1 {
+			t.Fatalf("expected exactly 1 legacy .pi/mcp-adapter.json warning in status, got %d:\n%s", count, statusOut.String())
+		}
+	})
+}
+
+func TestKXN6_ReviewHardeningProbes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mcpDependencyDelta displays true -> false when default_enabled becomes false", func(t *testing.T) {
+		t.Parallel()
+		have := ahq9Stdio("srv", "sqlite-mcp")
+		want := ahq9Stdio("srv", "sqlite-mcp")
+		want.Extra = map[string]any{"default_enabled": false}
+		delta := mcpDependencyDelta(have, want)
+		requireContains(t, delta, "default_enabled true -> false")
+		reverse := mcpDependencyDelta(want, have)
+		requireContains(t, reverse, "default_enabled false -> true")
+	})
+
+	t.Run("embedded ${VAR} env template does not trigger literal rewrite warning while $VAR and literal do", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		manifest := ahq9Manifest([]string{"pi"}, nil, []MCPDependency{
+			{Name: "templated", Transport: "stdio", Registry: false, Command: "tool", Env: map[string]string{
+				"INNER": "prefix-${TOKEN}",
+				"EXACT": "${API_KEY}",
+			}},
+			{Name: "bare-dollar", Transport: "stdio", Registry: false, Command: "tool", Env: map[string]string{
+				"DOLLAR": "$TOKEN",
+			}},
+		})
+		var stdout bytes.Buffer
+		requireNoError(t, PiMCPDiagnostics(root, manifest, &stdout))
+		out := stdout.String()
+		requireNotContains(t, out, `"templated"`)
+		requireContains(t, out, `"bare-dollar"`)
+	})
+
+	t.Run("package MCP preflight tolerates non-bool extra default_enabled metadata", func(t *testing.T) {
+		t.Parallel()
+		var doc yaml.Node
+		requireNoError(t, yaml.Unmarshal([]byte("name: pkg-srv\ntransport: stdio\ncommand: tool\ndefault_enabled: \"false\"\n"), &doc))
+		if len(doc.Content) == 0 {
+			t.Fatal("failed to unmarshal test YAML")
+		}
+		requireNoError(t, validatePackageMCPDependencyNode(doc.Content[0]))
+	})
+
+	t.Run("malformed non-object colliding entry in .omp/mcp.json fails closed in VerifyOMPMCP and ReconcileOMPMCP", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		ahq9Write(t, root, ".omp/mcp.json", `{"mcpServers":{"db":null}}`+"\n")
+		manifest := ahq9Manifest([]string{"agent-skills"}, []string{"omp"}, []MCPDependency{
+			ahq9Stdio("db", "sqlite-mcp"),
+		})
+		if err := VerifyOMPMCP(root, manifest); err == nil {
+			t.Fatal("VerifyOMPMCP accepted null mcpServers.db entry as valid hand-managed collision")
+		}
+		if err := ReconcileOMPMCP(root, manifest, ioDiscard()); err == nil {
+			t.Fatal("ReconcileOMPMCP accepted null mcpServers.db entry")
+		}
+	})
+
+	t.Run("Pi env rewrite classification matches APM empty-string, mixed-ref, and bang-skip rules", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		manifest := ahq9Manifest([]string{"pi"}, nil, []MCPDependency{
+			{Name: "empty-env", Transport: "stdio", Registry: false, Command: "tool", Env: map[string]string{"EMPTY": ""}},
+			{Name: "mixed-ref", Transport: "stdio", Registry: false, Command: "tool", Env: map[string]string{"MIX": "${GOOD}/${OTHER:-fallback}"}},
+			{Name: "nested-ref", Transport: "stdio", Registry: false, Command: "tool", Env: map[string]string{"NEST": "${OUTER:-${TOKEN}}"}},
+			{Name: "bang-skipped", Transport: "stdio", Registry: false, Command: "tool", Env: map[string]string{"CMD": "!echo x", "LIT": "secret"}},
+		})
+		var stdout bytes.Buffer
+		requireNoError(t, PiMCPDiagnostics(root, manifest, &stdout))
+		out := stdout.String()
+		requireContains(t, out, `"empty-env"`)
+		requireNotContains(t, out, `"mixed-ref"`)
+		requireNotContains(t, out, `"nested-ref"`)
+		requireNotContains(t, out, `"bang-skipped"`)
+	})
+
+	t.Run("ordinary ReconcileOMPMCP repairs malformed ledger-owned entry while VerifyOMPMCP fails closed", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		manifest := ahq9Manifest([]string{"agent-skills"}, []string{"omp"}, []MCPDependency{
+			ahq9Stdio("db", "sqlite-mcp"),
+		})
+		requireNoError(t, ReconcileOMPMCP(root, manifest, ioDiscard()))
+		// Corrupt ledger-owned entry on disk to null.
+		ahq9Write(t, root, ".omp/mcp.json", `{"mcpServers":{"db":null}}`+"\n")
+		if err := VerifyOMPMCP(root, manifest); err == nil {
+			t.Fatal("VerifyOMPMCP accepted null ledger-owned mcpServers.db entry")
+		}
+		requireNoError(t, ReconcileOMPMCP(root, manifest, ioDiscard()))
+		if ahq9Servers(t, root)["db"].(map[string]any)["command"] != "sqlite-mcp" {
+			t.Fatalf("expected ReconcileOMPMCP to repair ledger-owned entry, got %v", ahq9Servers(t, root)["db"])
+		}
+	})
 }

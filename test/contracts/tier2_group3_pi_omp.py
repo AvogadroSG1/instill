@@ -145,7 +145,7 @@ def check_omp_env_headers(binary, base, apm_bin, failures):
     expect(sse.get("type") == "sse", "omp sse entry preserves type", failures)
     expect(sse.get("env") == {"KEY": "${KEY:-fallback}"}, "omp sse entry preserves ${VAR:-fallback} env", failures)
     expect(sse.get("headers") == {"X-Lit": "literal"}, "omp sse entry preserves literal header", failures)
-    expect("enabled" not in http and "enabled" not in sse, "pick drops default_enabled from manifest", failures)
+    expect("enabled" not in http and sse.get("enabled") is False, "pick propagates default_enabled=false on first write and omits default_enabled=true", failures)
     result = ws.run(binary, "status")
     expect(result.returncode == 0, f"omp env status rc=0 (got {result.returncode})", failures)
     expect("audit waived: config-consistency" in result.stdout, "status waives config-consistency audit for OMP-only", failures)

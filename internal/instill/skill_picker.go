@@ -556,6 +556,9 @@ func mcpDependencyDelta(have, want MCPDependency) string {
 	if have.Transport != want.Transport {
 		return "transport " + have.Transport + " -> " + want.Transport
 	}
+	if mcpDefaultEnabledFalse(have) != mcpDefaultEnabledFalse(want) {
+		return fmt.Sprintf("default_enabled %t -> %t", !mcpDefaultEnabledFalse(have), !mcpDefaultEnabledFalse(want))
+	}
 	return ""
 }
 

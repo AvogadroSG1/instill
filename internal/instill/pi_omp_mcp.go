@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -261,30 +262,16 @@ func ReconcileOMPMCP(root string, manifest APMManifest, stdout io.Writer) error 
 		return err
 	}
 
-	servers := map[string]any{}
-	if existed {
-		if raw, ok := doc["mcpServers"]; ok {
-			if parsed, ok := raw.(map[string]any); ok {
-				servers = parsed
-			} else {
-				return NewExitError(ExitGeneral, fmt.Sprintf("error: malformed %s: mcpServers must be an object", mcpPath))
-			}
-		}
-	} else {
+	servers, err := parseOMPMCPServers(doc, existed, mcpPath)
+	if err != nil {
+		return err
+	}
+	if !existed {
 		doc = map[string]any{}
 	}
 
-	// Hand-managed entries are those present in the file but absent from
-	// the previous ledger. A manifest entry colliding with one is warned
-	// about and left untouched.
-	for name := range desired {
-		if _, isOwned := owned[name]; isOwned {
-			continue
-		}
-		if _, present := servers[name]; present {
-			_ = writeLine(stdout, fmt.Sprintf("warning: MCP server %q in %s is hand-managed and not in the Instill ledger; leaving it untouched", name, ompMCPFileName))
-			delete(desired, name)
-		}
+	if err := filterHandManagedOMPMCPCollisions(mcpPath, desired, owned, servers, stdout); err != nil {
+		return err
 	}
 
 	for name := range owned {
@@ -301,11 +288,8 @@ func ReconcileOMPMCP(root string, manifest APMManifest, stdout io.Writer) error 
 			for key, value := range rendered {
 				existing[key] = value
 			}
-			if _, hasEnabled := existing["enabled"]; !hasEnabled && mcpDefaultEnabledFalse(dep) {
-				existing["enabled"] = false
-			}
 		} else {
-			if mcpDefaultEnabledFalse(dep) {
+			if _, wasOwned := owned[name]; !wasOwned && mcpDefaultEnabledFalse(dep) {
 				rendered["enabled"] = false
 			}
 			servers[name] = rendered
@@ -356,6 +340,40 @@ func removeOMPMCPLedgerFile(path string) error {
 	return removeOMPMCPFile(path)
 }
 
+func filterHandManagedOMPMCPCollisions(mcpPath string, desired map[string]MCPDependency, owned map[string]struct{}, servers map[string]any, stdout io.Writer) error {
+	for name := range desired {
+		if _, isOwned := owned[name]; isOwned {
+			continue
+		}
+		rawEntry, present := servers[name]
+		if !present {
+			continue
+		}
+		if _, ok := rawEntry.(map[string]any); !ok {
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: malformed %s: mcpServers.%s must be an object", mcpPath, name))
+		}
+		_ = writeLine(stdout, fmt.Sprintf("warning: MCP server %q in %s is hand-managed and not in the Instill ledger; leaving it untouched", name, ompMCPFileName))
+		delete(desired, name)
+	}
+	return nil
+}
+
+func parseOMPMCPServers(doc map[string]any, existed bool, mcpPath string) (map[string]any, error) {
+	servers := map[string]any{}
+	if !existed {
+		return servers, nil
+	}
+	raw, ok := doc["mcpServers"]
+	if !ok {
+		return servers, nil
+	}
+	parsed, ok := raw.(map[string]any)
+	if !ok {
+		return nil, NewExitError(ExitGeneral, fmt.Sprintf("error: malformed %s: mcpServers must be an object", mcpPath))
+	}
+	return parsed, nil
+}
+
 // VerifyOMPMCP is the read-only counterpart of ReconcileOMPMCP for
 // --frozen sync: it performs zero writes and fails closed on drift or
 // malformed JSON.
@@ -375,13 +393,22 @@ func VerifyOMPMCP(root string, manifest APMManifest) error {
 	if err != nil {
 		return err
 	}
-
+	servers, err := parseOMPMCPServers(doc, existed, mcpPath)
+	if err != nil {
+		return err
+	}
+	if owned == nil {
+		owned = make(map[string]struct{})
+	}
+	if err := filterHandManagedOMPMCPCollisions(mcpPath, desired, owned, servers, io.Discard); err != nil {
+		return err
+	}
 	desiredNames := make(map[string]struct{}, len(desired))
 	for name := range desired {
 		desiredNames[name] = struct{}{}
 	}
-	if owned == nil {
-		owned = make(map[string]struct{})
+	if len(desired) == 0 && ledgerExisted {
+		return NewExitError(ExitGeneral, fmt.Sprintf("error: frozen verification failed: %s should not exist when no servers are managed", ledgerPath))
 	}
 	if len(desired) > 0 && !ledgerExisted {
 		return NewExitError(ExitGeneral, fmt.Sprintf("error: frozen verification failed: %s is missing", ledgerPath))
@@ -395,18 +422,17 @@ func VerifyOMPMCP(root string, manifest APMManifest) error {
 	if !existed {
 		return NewExitError(ExitGeneral, fmt.Sprintf("error: frozen verification failed: %s is missing", mcpPath))
 	}
-	raw, ok := doc["mcpServers"]
-	if !ok {
+	if _, ok := doc["mcpServers"]; !ok {
 		return NewExitError(ExitGeneral, fmt.Sprintf("error: frozen verification failed: %s has no mcpServers", mcpPath))
 	}
-	servers, ok := raw.(map[string]any)
-	if !ok {
-		return NewExitError(ExitGeneral, fmt.Sprintf("error: malformed %s: mcpServers must be an object", mcpPath))
-	}
 	for name, dep := range desired {
-		actual, ok := servers[name].(map[string]any)
-		if !ok {
+		rawEntry, present := servers[name]
+		if !present {
 			return NewExitError(ExitGeneral, fmt.Sprintf("error: frozen verification failed: MCP server %q is missing from %s", name, mcpPath))
+		}
+		actual, ok := rawEntry.(map[string]any)
+		if !ok {
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: malformed %s: mcpServers.%s must be an object", mcpPath, name))
 		}
 		expected := ompServerEntry(dep)
 		normalized, err := json.Marshal(expected)
@@ -440,38 +466,50 @@ func piTargetActive(manifest APMManifest) bool {
 // workspace-trust requirement, and a legacy .pi/mcp-adapter.json. It is
 // silent when pi is not a target or the manifest declares no MCP servers.
 func PiMCPDiagnostics(root string, manifest APMManifest, stdout io.Writer) error {
-	if !piTargetActive(manifest) || len(manifest.Dependencies.MCP) == 0 {
+	if !piTargetActive(manifest) {
 		return nil
 	}
-	for _, dep := range manifest.Dependencies.MCP {
-		if dep.Name == "" {
-			continue
-		}
-		literal := false
-		for _, value := range dep.Env {
-			if value != "" && !strings.HasPrefix(value, "$") && !strings.HasPrefix(value, "!") {
-				literal = true
-				break
+	if len(manifest.Dependencies.MCP) > 0 {
+		for _, dep := range manifest.Dependencies.MCP {
+			if dep.Name == "" {
+				continue
+			}
+			skip := false
+			for _, value := range dep.Env {
+				if strings.HasPrefix(value, "!") {
+					skip = true
+					break
+				}
+			}
+			rewritten := !skip
+			if rewritten {
+				rewritten = false
+				for _, value := range dep.Env {
+					if !piEnvContainsSimpleRef(value) {
+						rewritten = true
+						break
+					}
+				}
+			}
+			if rewritten {
+				if err := writeLine(stdout, fmt.Sprintf("warning: pi: MCP server %q uses static literal env values in apm.yml; APM rewrites static literal env values to ${KEY} references in .pi/mcp.json, so define those environment variables at runtime instead of putting secrets in apm.yml", dep.Name)); err != nil {
+					return err
+				}
+			}
+			if strings.EqualFold(strings.TrimSpace(dep.Transport), "sse") {
+				if err := writeLine(stdout, fmt.Sprintf("warning: pi: MCP server %q uses the sse transport, which Pi does not support; use stdio or http instead", dep.Name)); err != nil {
+					return err
+				}
+			}
+			if mcpDefaultEnabledFalse(dep) {
+				if err := writeLine(stdout, fmt.Sprintf("warning: pi: MCP server %q sets default_enabled=false, but Pi enables all declared MCP servers by default; disable it in Pi after sync", dep.Name)); err != nil {
+					return err
+				}
 			}
 		}
-		if literal {
-			if err := writeLine(stdout, fmt.Sprintf("warning: pi: MCP server %q uses static literal env values; Pi does not expand environment variables at install time, so literal secrets will be baked into the Pi config", dep.Name)); err != nil {
-				return err
-			}
+		if err := writeLine(stdout, "warning: pi: Pi requires workspace trust for MCP servers; run `pi --approve` or use `/trust` in Pi to approve this workspace"); err != nil {
+			return err
 		}
-		if strings.EqualFold(strings.TrimSpace(dep.Transport), "sse") {
-			if err := writeLine(stdout, fmt.Sprintf("warning: pi: MCP server %q uses the sse transport, which Pi does not support; use stdio or http instead", dep.Name)); err != nil {
-				return err
-			}
-		}
-		if mcpDefaultEnabledFalse(dep) {
-			if err := writeLine(stdout, fmt.Sprintf("warning: pi: MCP server %q sets default_enabled=false, but Pi enables all declared MCP servers by default; disable it in Pi after sync", dep.Name)); err != nil {
-				return err
-			}
-		}
-	}
-	if err := writeLine(stdout, "warning: pi: Pi requires workspace trust for MCP servers; run `pi --approve` or use `/trust` in Pi to approve this workspace"); err != nil {
-		return err
 	}
 	if _, err := os.Stat(filepath.Join(root, piMCPAdapterName)); err == nil {
 		if err := writeLine(stdout, fmt.Sprintf("warning: pi: legacy %s found alongside apm.yml MCP declarations; the adapter config is not reconciled by instill and may shadow declared servers", piMCPAdapterName)); err != nil {
@@ -479,6 +517,16 @@ func PiMCPDiagnostics(root string, manifest APMManifest, stdout io.Writer) error
 		}
 	}
 	return nil
+}
+
+// piSimpleEnvRefPattern matches any simple ${VAR} placeholder, where VAR
+// is a non-empty [A-Za-z_][A-Za-z0-9_]* identifier. APM 1.0.2 preserves a
+// value containing such a placeholder and rewrites values without one to
+// a ${KEY} reference.
+var piSimpleEnvRefPattern = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+func piEnvContainsSimpleRef(value string) bool {
+	return piSimpleEnvRefPattern.MatchString(value)
 }
 
 var siblingMCPJSONFiles = []string{

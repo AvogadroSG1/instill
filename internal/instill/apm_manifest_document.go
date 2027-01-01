@@ -1430,6 +1430,7 @@ func (d *manifestDocument) reconcileMCPNode(node *yaml.Node, dependency MCPDepen
 		{key: "env", value: dependency.Env, present: len(dependency.Env) > 0},
 		{key: "url", value: dependency.URL, present: dependency.URL != ""},
 		{key: "headers", value: headers, present: hasHeaders},
+		{key: "default_enabled", value: false, present: mcpDefaultEnabledFalse(dependency)},
 	}
 	for _, field := range owned {
 		current := mappingValue(node, field.key)

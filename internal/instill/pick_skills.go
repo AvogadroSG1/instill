@@ -934,20 +934,28 @@ func mcpDependencyFromCatalog(entry CatalogEntry) MCPDependency {
 		Args:      entry.Args,
 		Env:       mcpEnvironment(entry.Env),
 		URL:       entry.URL,
-		Extra:     mcpDependencyExtra(entry.Headers),
+		Extra:     mcpDependencyExtra(entry.Headers, entry.DefaultEnabled),
 	}
 }
 
-func mcpDependencyExtra(headers []string) map[string]any {
-	if len(headers) == 0 {
+func mcpDependencyExtra(headers []string, defaultEnabled *bool) map[string]any {
+	defaultEnabledFalse := defaultEnabled != nil && !*defaultEnabled
+	if len(headers) == 0 && !defaultEnabledFalse {
 		return nil
 	}
-	values := mcpEnvironment(headers)
-	headerMap := make(map[string]any, len(values))
-	for key, value := range values {
-		headerMap[key] = value
+	extra := make(map[string]any)
+	if len(headers) > 0 {
+		values := mcpEnvironment(headers)
+		headerMap := make(map[string]any, len(values))
+		for key, value := range values {
+			headerMap[key] = value
+		}
+		extra["headers"] = headerMap
 	}
-	return map[string]any{"headers": headerMap}
+	if defaultEnabledFalse {
+		extra["default_enabled"] = false
+	}
+	return extra
 }
 func mcpEnvironment(entries []string) map[string]string {
 	environment := make(map[string]string, len(entries))
