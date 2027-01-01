@@ -114,6 +114,8 @@ func TestPickAddsSkillPathAndRunsAPMInstall(t *testing.T) {
 	assertCommands(t, calls, []string{
 		"apm --version",
 		"apm install --no-frozen --root " + project.Root,
+		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -146,6 +148,8 @@ func TestPickAddsPluginPathAndRunsAPMInstall(t *testing.T) {
 	assertCommands(t, calls, []string{
 		"apm --version",
 		"apm install --no-frozen --root " + project.Root,
+		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -204,7 +208,9 @@ func TestPickPluginRemovalUpdatesManifestAndCallsAPMPrune(t *testing.T) {
 	requireEqual(t, 0, len(manifest.Dependencies.APM))
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -270,6 +276,8 @@ func TestPickAddsMCPBlockAndRunsAPMInstall(t *testing.T) {
 	assertCommands(t, calls, []string{
 		"apm --version",
 		"apm install --no-frozen --root " + project.Root,
+		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -359,6 +367,8 @@ func TestPickCopiesInstructionAndRunsAPMInstall(t *testing.T) {
 	assertCommands(t, calls, []string{
 		"apm --version",
 		"apm install --no-frozen --root " + project.Root,
+		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -547,7 +557,9 @@ func TestPickRemovalUpdatesManifestAndCallsAPMPrune(t *testing.T) {
 	requireEqual(t, 0, len(manifest.Dependencies.APM))
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -586,6 +598,7 @@ func TestPickMixedAddAndRemoveRunsInstallThenPrune(t *testing.T) {
 		"apm --version",
 		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -621,7 +634,9 @@ func TestPickRemovalSupportsNestedSkillNames(t *testing.T) {
 	requireEqual(t, 0, len(manifest.Dependencies.APM))
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -651,7 +666,9 @@ func TestPickRemovalSupportsStaleSkillDependencyMissingFromCatalog(t *testing.T)
 	requireEqual(t, 0, len(manifest.Dependencies.APM))
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -681,7 +698,9 @@ func TestPickRemovalSupportsStalePluginDependencyMissingFromCatalog(t *testing.T
 	requireEqual(t, 0, len(manifest.Dependencies.APM))
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -717,7 +736,9 @@ func TestPickRemovalDeletesCopiedInstruction(t *testing.T) {
 	assertPathMissing(t, filepath.Join(project.Root, ".apm", "instructions", "python-rules.instructions.md"))
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -784,7 +805,9 @@ func TestPickRemovalDeletesCopiedInstructionMissingFromCatalog(t *testing.T) {
 	assertPathMissing(t, filepath.Join(project.Root, ".apm", "instructions", "python-rules.instructions.md"))
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -1095,6 +1118,7 @@ func TestPickInstallManifestRollback(t *testing.T) {
 		requireEqual(t, original, readFile(t, manifestPath))
 		assertCommands(t, calls, []string{
 			"apm --version",
+			"apm install --no-frozen --root " + root,
 			"apm prune",
 		})
 	})
@@ -1148,7 +1172,12 @@ func TestPickMixedTypeRemoveUsesSinglePrunePass(t *testing.T) {
 		Runner: recordingRunner(&calls, nil),
 		Stdout: ioDiscard(),
 	}))
-	assertCommands(t, calls, []string{"apm --version", "apm prune"})
+	assertCommands(t, calls, []string{
+		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
+		"apm prune",
+		"apm compile --root " + project.Root,
+	})
 }
 
 func TestRestoreContentSnapshotRestoresSymlinkAtInstructionPath(t *testing.T) {

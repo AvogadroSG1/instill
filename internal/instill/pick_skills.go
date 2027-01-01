@@ -156,7 +156,9 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 	// Group entries by type, preserving first-seen order per type.
 	adds := map[LibraryType][]string{}
 	removes := map[LibraryType][]string{}
+	manifestEdit := false
 	for _, entry := range opts.Entries {
+		manifestEdit = manifestEdit || entry.Type != LibraryTypeInstruction
 		if entry.Remove {
 			removes[entry.Type] = append(removes[entry.Type], entry.Name)
 		} else {
@@ -189,21 +191,23 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 		if err := seedImplicitManifestTargets(document, opts.Project.Root, targets); err != nil {
 			return err
 		}
-
 	}
-	if _, err := prepareAPMProjectTargets(opts.Project.Root, document); err != nil {
-		return err
+	manifestOwned := creating || manifestEdit
+	if manifestOwned {
+		if _, err := prepareAPMProjectTargets(opts.Project.Root, document); err != nil {
+			return err
+		}
 	}
-	snapshot := captureFirstPickSnapshot(opts.Project.Root)
+	var first firstPickSnapshot
+	if creating && !opts.NoSync {
+		first = captureFirstPickSnapshot(opts.Project.Root)
+	}
 	manifest := document.projection
 	previousAPMDependencies := manifest.Dependencies.APM
-	// Snapshot instruction files that will be touched before any write.
-	contentSnapshot := snapshotContentFiles(opts.Project.Root, adds[LibraryTypeInstruction], removes[LibraryTypeInstruction])
-	// Content files are written before the manifest is published, so any
-	// error from here on must restore the snapshot taken above; otherwise a
-	// partially applied instruction pick would outlive an unchanged apm.yml.
+	var instructions contentSnapshot
+	// Instructions are copied before publication and must roll back with the manifest.
 	restoreOnError := func(err error) error {
-		if restoreErr := restoreContentSnapshot(ctx, held, opts.Project.Root, contentSnapshot); restoreErr != nil {
+		if restoreErr := restoreContentSnapshot(ctx, held, opts.Project.Root, instructions); restoreErr != nil {
 			return filesystemError("error: cannot restore instruction files after pick failed; review the project before retrying", err, restoreErr)
 		}
 		return err
@@ -271,85 +275,69 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 	}
 	if names, ok := adds[LibraryTypeInstruction]; ok || removes[LibraryTypeInstruction] != nil {
 		entriesByName := catalogEntriesByName(instructionCatalog)
+		instructions = snapshotContentFiles(opts.Project.Root, names, removes[LibraryTypeInstruction])
 		if err := applyContentPick(opts.Project.Root, opts.LibraryPath, entriesByName, names, removes[LibraryTypeInstruction], LibraryTypeInstruction); err != nil {
 			return restoreOnError(err)
 		}
 	}
-	// Instruction-only picks never touch the manifest document; repair
-	// identity only when a manifest-affecting type was requested.
-	_, skillTouched := adds[LibraryTypeSkill]
-	_, pluginTouched := adds[LibraryTypePlugin]
-	_, mcpTouched := adds[LibraryTypeMCP]
-	if skillTouched || pluginTouched || mcpTouched || removes[LibraryTypeSkill] != nil || removes[LibraryTypePlugin] != nil || removes[LibraryTypeMCP] != nil {
+	if manifestOwned {
 		if err := document.repairIdentity(opts.Project.Root, false); err != nil {
 			return restoreOnError(err)
 		}
 	}
-	// Publish once. writeWithRollback always captures a rollback so a sync
-	// failure can restore both the manifest and touched instruction files.
-	var rollback *manifestRollback
-	if anyAdd || anyRemove {
-		rollback, err = document.writeWithRollback()
-	} else {
-		err = document.write()
+	if opts.NoSync {
+		if err := document.write(); err != nil {
+			return restoreOnError(err)
+		}
+		return nil
 	}
+	rollback, err := document.writeWithRollback()
 	if err != nil {
 		return restoreOnError(err)
 	}
-	if opts.NoSync {
-		return nil
+	syncOpts := SyncOptions{
+		Project: opts.Project, LibraryPath: opts.LibraryPath, Runner: opts.Runner,
+		Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY,
 	}
-	if err := releaseLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
+	err = syncAfterPick(ctx, held, syncOpts, document, rollback, first, anyRemove)
+	if err != nil && !creating {
+		return restoreOnError(err)
+	}
+	return err
+}
+
+func syncAfterPick(ctx context.Context, held *heldLocks, opts SyncOptions, document *manifestDocument, rollback *manifestRollback, first firstPickSnapshot, removed bool) error {
+	root := opts.Project.Root
+	manifest := document.projection
+	if rollback != nil {
+		// Read the final nodes, including target changes, without reopening apm.yml.
+		manifest = projectManifest(document.document, root)
+	}
+	err := releaseLibraryLock(ctx, held, opts.LibraryPath, root)
+	if err == nil {
+		err = reconcileProjectLocked(ctx, held, opts, manifest)
+	}
+	if err == nil && removed {
+		err = SiblingMCPWarnings(root, manifest, opts.Stdout)
+	}
+	if err == nil || rollback == nil {
 		return err
 	}
-	if anyAdd {
-		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
-			if creating {
-				return rollbackFirstPick(ctx, held, snapshot, err)
-			}
-			if restoreErr := restoreContentSnapshot(ctx, held, opts.Project.Root, contentSnapshot); restoreErr != nil {
-				return filesystemError("error: cannot restore instruction files after APM install failed; review the project before retrying", err, restoreErr)
-			}
-			return err
+	if restoreErr := rollback.restore(ctx, held, root); restoreErr != nil {
+		return filesystemError("error: cannot restore apm.yml after pick failed; review the manifest before retrying", err, restoreErr)
+	}
+	var installErr *syncInstallError
+	if errors.As(err, &installErr) {
+		notice := "error: restored apm.yml after APM install failed"
+		if !rollback.existed {
+			notice = "error: removed newly created apm.yml after APM install failed"
 		}
-		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}, rollback); err != nil {
-			return err
-		}
+		err = newExitErrorWithCause(ExitCode(err), ErrorMessage(err)+"\n"+notice, err)
 	}
-	if anyRemove {
-		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
-			if rollback != nil {
-				if restoreErr := rollback.restore(ctx, held, opts.Project.Root); restoreErr != nil {
-					return filesystemError("error: cannot restore apm.yml after APM prune failed; review the manifest before retrying", err, restoreErr)
-				}
-			}
-			if restoreErr := restoreContentSnapshot(ctx, held, opts.Project.Root, contentSnapshot); restoreErr != nil {
-				return filesystemError("error: cannot restore instruction files after APM prune failed; review the project before retrying", err, restoreErr)
-			}
-			return err
-		}
+	if !rollback.existed {
+		return rollbackFirstPick(ctx, held, first, err)
 	}
-	// Re-read the published manifest so reconciliation sees the final
-	// dependencies.mcp and targets after install/prune.
-	published, err := ReadAPMManifest(opts.Project.ManifestPath)
-	if err != nil {
-		return err
-	}
-	if err := ReconcileOMPMCP(opts.Project.Root, published, opts.Stdout); err != nil {
-		return err
-	}
-	if err := PiMCPDiagnostics(opts.Project.Root, published, opts.Stdout); err != nil {
-		return err
-	}
-	if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Manifest: published, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}); err != nil {
-		return err
-	}
-	if anyRemove {
-		if err := SiblingMCPWarnings(opts.Project.Root, published, opts.Stdout); err != nil {
-			return err
-		}
-	}
-	return nil
+	return err
 }
 
 type contentSnapshot struct {
@@ -457,7 +445,7 @@ type firstPickFileRestore struct {
 
 func captureFirstPickSnapshot(root string) firstPickSnapshot {
 	snapshot := firstPickSnapshot{root: root, exists: make(map[string]bool), restore: make(map[string]firstPickFileRestore)}
-	paths := []string{"apm.yml", "apm.lock.yaml", "apm_modules", ".apm/instructions", ".apm/prompts"}
+	paths := []string{"apm.yml", "apm.lock.yaml", "apm_modules", ".apm/instructions"}
 	snapshot.captureContentFiles(root)
 	for _, target := range overwriteAllTargets {
 		paths = append(paths, overwritePrimitiveDirectories[target]...)
@@ -484,31 +472,19 @@ func captureFirstPickSnapshot(root string) firstPickSnapshot {
 	return snapshot
 }
 
-// captureContentFiles records pre-existing regular files under
-// .apm/instructions and .apm/prompts so a first-pick rollback can restore
-// overwritten content and remove only files the pick created. Directory
-// existence is recorded by the ordinary path scan in captureFirstPickSnapshot.
+// Only the instruction directory belongs to pick; legacy prompt files are user-owned.
 func (snapshot *firstPickSnapshot) captureContentFiles(root string) {
-	for _, dir := range []string{".apm/instructions", ".apm/prompts"} {
-		entries, err := os.ReadDir(filepath.Join(root, dir))
-		if err != nil {
+	const dir = ".apm/instructions"
+	entries, _ := os.ReadDir(filepath.Join(root, dir))
+	for _, entry := range entries {
+		rel := filepath.Join(dir, entry.Name())
+		snapshot.exists[rel] = true
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			rel := filepath.Join(dir, entry.Name())
-			path := filepath.Join(root, rel)
-			info, err := os.Lstat(path)
-			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-				continue
-			}
-			data, err := os.ReadFile(path) //nolint:gosec // Snapshot path is under the selected project root.
-			if err != nil {
-				continue
-			}
-			snapshot.exists[rel] = true
+		data, err := os.ReadFile(filepath.Join(root, rel)) //nolint:gosec // Snapshot path is under the selected project root.
+		if err == nil {
 			snapshot.restore[rel] = firstPickFileRestore{data: data, mode: info.Mode().Perm()}
 		}
 	}
@@ -544,23 +520,16 @@ func rollbackFirstPick(ctx context.Context, held *heldLocks, snapshot firstPickS
 	}
 	// Content files first: restore pre-existing ones and remove files the
 	// pick created, so the empty parent dirs below can be removed.
-	for _, dir := range []string{".apm/instructions", ".apm/prompts"} {
-		entries, err := os.ReadDir(filepath.Join(snapshot.root, dir))
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
+	const dir = ".apm/instructions"
+	entries, _ := os.ReadDir(filepath.Join(snapshot.root, dir))
+	for _, entry := range entries {
+		rel := filepath.Join(dir, entry.Name())
+		path := filepath.Join(snapshot.root, rel)
+		if saved, ok := snapshot.restore[rel]; ok {
+			if err := writeFileAtomic(path, saved.data, saved.mode); err != nil {
+				leftovers = append(leftovers, rel)
 			}
-			rel := filepath.Join(dir, entry.Name())
-			path := filepath.Join(snapshot.root, rel)
-			if saved, ok := snapshot.restore[rel]; ok {
-				if err := writeFileAtomic(path, saved.data, saved.mode); err != nil {
-					leftovers = append(leftovers, rel)
-				}
-				continue
-			}
+		} else if !entry.IsDir() && !snapshot.exists[rel] {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 				leftovers = append(leftovers, rel)
 			}
@@ -618,15 +587,14 @@ func ApplySkillSelection(opts SkillSelectionOptions) error {
 		return err
 	}
 	return withRootLocks(context.Background(), []string{opts.LibraryPath, opts.Project.Root}, func(ctx context.Context, held *heldLocks) error {
-		mcpCatalog, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
-		if err != nil {
+		if _, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP); err != nil {
 			return err
 		}
-		return applySkillSelectionLocked(ctx, held, opts, mcpCatalog)
+		return applySkillSelectionLocked(ctx, held, opts)
 	})
 }
 
-func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillSelectionOptions, mcpCatalog []CatalogEntry) error {
+func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillSelectionOptions) error {
 	if err := held.requireContext(ctx, opts.LibraryPath); err != nil {
 		return err
 	}
@@ -685,51 +653,21 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 	if err := document.repairIdentity(opts.Project.Root, false); err != nil {
 		return err
 	}
-	added := hasAddedDependencies(previous, dependencies)
-	var rollback *manifestRollback
-	if added {
-		rollback, err = document.writeWithRollback()
-	} else {
-		err = document.write()
+	if !document.dirty {
+		return nil
 	}
+	var first firstPickSnapshot
+	if !document.existed {
+		first = captureFirstPickSnapshot(opts.Project.Root)
+	}
+	rollback, err := document.writeWithRollback()
 	if err != nil {
 		return err
 	}
-	if err := releaseLibraryLock(ctx, held, opts.LibraryPath, opts.Project.Root); err != nil {
-		return err
-	}
-	if added {
-		if err := runAPMInstallLocked(ctx, held, opts.Runner, opts.Project.Root, rollback); err != nil {
-			return err
-		}
-		if err := reconcileExtensionsOrRollback(ctx, held, extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}, rollback); err != nil {
-			return err
-		}
-	}
-	if hasRemovedDependencies(previous, dependencies) {
-		if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
-			return err
-		}
-		return reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY})
-	}
-	return nil
-}
-
-func hasAddedDependencies(previous []APMDependency, next []APMDependency) bool {
-	return hasRemovedDependencies(next, previous)
-}
-
-func hasRemovedDependencies(previous []APMDependency, next []APMDependency) bool {
-	current := make(map[string]struct{}, len(next))
-	for _, dependency := range next {
-		current[dependency.identity()] = struct{}{}
-	}
-	for _, dependency := range previous {
-		if _, ok := current[dependency.identity()]; !ok {
-			return true
-		}
-	}
-	return false
+	return syncAfterPick(ctx, held, SyncOptions{
+		Project: opts.Project, LibraryPath: opts.LibraryPath, Runner: opts.Runner,
+		Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY,
+	}, document, rollback, first, len(remove) > 0)
 }
 
 func applySkillPick(current []APMDependency, libraryPath string, entriesByName map[string]CatalogEntry, add []string, remove []string) ([]APMDependency, error) {

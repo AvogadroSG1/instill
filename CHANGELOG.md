@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Frozen sync now verifies managed outputs after installation without pruning or compiling. Project-local `marketplaces` directories are accepted; references to the retired Library mirror are rejected.
+- Interactive `pick` honors `--no-sync`, leaves untouched MCP aliases alone, and skips unchanged selections. Incremental changes run the same reconciliation as ordinary sync and restore the manifest and touched instructions on failure.
 - Skills may now be nested to arbitrary depth in the library
   (`cloud/azure/azure-cli`); `ListLibrarySkills` walks until it finds a
   `SKILL.md`, and `IsValidSkillName` accepts any number of safe slash-separated

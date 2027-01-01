@@ -3,7 +3,6 @@ package instill
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,22 +11,6 @@ import (
 	"sort"
 	"strings"
 )
-
-// reconcileExtensionsOrRollback reconciles extensions after an APM install
-// that captured a manifest rollback snapshot. A reconcile failure (for
-// example a collision abort) restores the pre-pick apm.yml.
-func reconcileExtensionsOrRollback(ctx context.Context, held *heldLocks, reconcile extensionReconcileOptions, rollback *manifestRollback) error {
-	if err := reconcileExtensions(reconcile); err != nil {
-		if rollback == nil {
-			return err
-		}
-		if restoreErr := rollback.restore(ctx, held, reconcile.Root); restoreErr != nil {
-			return filesystemError("error: cannot restore apm.yml after extension reconcile failure", restoreErr)
-		}
-		return err
-	}
-	return nil
-}
 
 // extensionReconcileOptions configures a non-frozen extension reconcile.
 type extensionReconcileOptions struct {

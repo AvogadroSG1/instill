@@ -33,32 +33,8 @@ func EnsureAPM(runner CommandRunner) error {
 
 func RunAPMInstall(runner CommandRunner, root string) error {
 	return withRootLocks(context.Background(), []string{root}, func(ctx context.Context, held *heldLocks) error {
-		return runAPMInstallLocked(ctx, held, runner, root, nil)
+		return runSyncInstallLocked(ctx, held, runner, root, "install", "--no-frozen", "--root", root)
 	})
-}
-
-func runAPMInstallLocked(ctx context.Context, held *heldLocks, runner CommandRunner, root string, rollback *manifestRollback) error {
-	if err := held.requireContext(ctx, root); err != nil {
-		return err
-	}
-	if runner == nil {
-		runner = defaultCommandRunner
-	}
-	if err := runCommand(runner, "apm", "install", "--no-frozen", "--root", root); err != nil {
-		installErr := wrapCommandError("apm", err)
-		if rollback == nil {
-			return installErr
-		}
-		if restoreErr := rollback.restore(ctx, held, root); restoreErr != nil {
-			return filesystemError("error: cannot restore apm.yml after APM install failed; review the manifest before retrying", installErr, restoreErr)
-		}
-		notice := "error: restored apm.yml after APM install failed"
-		if !rollback.existed {
-			notice = "error: removed newly created apm.yml after APM install failed"
-		}
-		return newExitErrorWithCause(ExitCode(installErr), ErrorMessage(installErr)+"\n"+notice, installErr)
-	}
-	return nil
 }
 
 func RunAPMCompile(runner CommandRunner, root string) error {

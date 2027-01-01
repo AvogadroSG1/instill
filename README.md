@@ -175,6 +175,10 @@ instill add-hooks
 
 Project discovery is current-directory only: Instill looks for `apm.yml` in the current directory and never walks up to a parent.
 
+Incremental `instill pick` applies additions, removals, and reviewed Library refreshes in one install, prune, and compile pass. Confirming an unchanged selection does nothing. A kept MCP alias stays untouched; to edit or remove it, first replace the alias with an explicit mapping. Use `instill pick --no-sync` to edit the manifest and instructions offline, then run `instill sync` when ready.
+
+`instill sync --frozen` runs the frozen APM install, then verifies Instill-managed outputs without pruning, compiling, or repairing drift. Run ordinary `instill sync` to reconcile those outputs.
+
 ### Complete Project Replacement
 
 `instill pick --overwrite` opens the full four-type picker with every available Library entry selected. Edit selections across Skills, Plugins, MCP servers, and Instructions, then press `a` to apply the replacement. The confirmed operation replaces the project selection in `apm.yml` and reconciles project-local target output to match it, removing manual entries and stale managed output that are not in the selection.

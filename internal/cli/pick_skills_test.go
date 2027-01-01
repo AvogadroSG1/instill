@@ -649,8 +649,8 @@ func TestPickCLIDependencyTargets(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("1.0.2 execute() = %d, want 0; stderr = %q", code, stderr.String())
 		}
-		if len(callsFloor) != 2 || callsFloor[0] != "apm --version" || !strings.HasPrefix(callsFloor[1], "apm install ") {
-			t.Fatalf("1.0.2 calls = %#v, want one version probe and install", callsFloor)
+		if len(callsFloor) != 4 || callsFloor[0] != "apm --version" || !strings.HasPrefix(callsFloor[1], "apm install ") || callsFloor[2] != "apm prune" || !strings.HasPrefix(callsFloor[3], "apm compile ") {
+			t.Fatalf("1.0.2 calls = %#v, want version probe, install, prune, compile", callsFloor)
 		}
 	})
 }

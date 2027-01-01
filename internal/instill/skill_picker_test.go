@@ -1117,6 +1117,7 @@ func TestApplySkillSelectionWritesDiffAndReconciles(t *testing.T) {
 		"apm --version",
 		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -1171,6 +1172,7 @@ func TestApplySkillSelectionWritesAPMManifestAndRunsAPMPruneOnRemoval(t *testing
 		"apm --version",
 		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 
@@ -1208,7 +1210,9 @@ func TestApplySkillSelectionRemovesStaleManifestSkillOnConfirm(t *testing.T) {
 	requireEqual(t, localDependencies(filepath.Join(library, "skills", "docker")), manifest.Dependencies.APM)
 	assertCommands(t, calls, []string{
 		"apm --version",
+		"apm install --no-frozen --root " + project.Root,
 		"apm prune",
+		"apm compile --root " + project.Root,
 	})
 }
 

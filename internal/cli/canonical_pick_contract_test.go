@@ -135,14 +135,19 @@ func TestContractMixedTypeRemoveKeepsUntouchedEntries(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, ".apm", "instructions", "python-rules.instructions.md")); err != nil {
 		t.Fatalf("untouched instruction file missing: %v", err)
 	}
-	syncPasses := 0
+	var installs, prunes, compiles int
 	for _, call := range calls {
-		if strings.HasPrefix(call, "apm install") || strings.HasPrefix(call, "apm prune") {
-			syncPasses++
+		switch {
+		case strings.HasPrefix(call, "apm install"):
+			installs++
+		case strings.HasPrefix(call, "apm prune"):
+			prunes++
+		case strings.HasPrefix(call, "apm compile"):
+			compiles++
 		}
 	}
-	if syncPasses != 1 {
-		t.Fatalf("sync passes = %d, want exactly 1; calls = %#v", syncPasses, calls)
+	if installs != 1 || prunes != 1 || compiles != 1 {
+		t.Fatalf("sync pipeline = install:%d prune:%d compile:%d, want exactly one each; calls = %#v", installs, prunes, compiles, calls)
 	}
 }
 

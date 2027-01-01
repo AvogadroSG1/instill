@@ -707,6 +707,9 @@ func TestPickReleasesLibraryButRetainsProjectDuringAPM(t *testing.T) {
 		if name == "apm" && len(args) == 1 && args[0] == "--version" {
 			return []byte("apm 1.0.2"), nil
 		}
+		if args[0] != "install" {
+			return nil, nil
+		}
 		if err := os.WriteFile(filepath.Join(project.Root, "apm-first-mutation"), []byte("install"), 0o600); err != nil {
 			return nil, err
 		}
