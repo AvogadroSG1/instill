@@ -9,8 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
 type SyncOptions struct {
@@ -32,10 +30,8 @@ type StatusOptions struct {
 	Portable    bool
 }
 
-// SyncProject refreshes a project from its manifest without mutating it.
-// A clean-slate pre-flight runs before any APM command beyond the version
-// probe, then the sequence is install, prune, compile. Sync never writes
-// apm.yml, reconciles catalogs, or touches runtime overlays.
+// SyncProject preflights the manifest, then installs and reconciles the project.
+// Frozen sync only verifies managed outputs after installation.
 func SyncProject(opts SyncOptions) error {
 	if err := EnsureAPM(opts.Runner); err != nil {
 		return err
@@ -59,7 +55,23 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 	if err := syncPreflight(opts, manifest); err != nil {
 		return err
 	}
+	if err := reconcileProjectLocked(ctx, held, opts, manifest); err != nil {
+		return err
+	}
+	if opts.Stdout != nil {
+		return writeLine(opts.Stdout, "ok: synced")
+	}
+	return nil
+}
 
+// Pick reports an install-specific rollback notice without retrying installation.
+type syncInstallError struct{ error }
+
+func (e *syncInstallError) Unwrap() error { return e.error }
+
+// Both sync and incremental Apply arrive here with the project lock held.
+// The caller owns manifest publication, rollback and success output.
+func reconcileProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions, manifest APMManifest) error {
 	installArgs := []string{"install", "--no-frozen", "--root", opts.Project.Root}
 	if opts.Frozen {
 		installArgs[1] = "--frozen"
@@ -69,7 +81,16 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 		installArgs = []string{installArgs[0], installArgs[1], "--only=apm", "--root", opts.Project.Root}
 	}
 	if err := runSyncInstallLocked(ctx, held, opts.Runner, opts.Project.Root, installArgs...); err != nil {
-		return err
+		return &syncInstallError{err}
+	}
+	if opts.Frozen {
+		if err := VerifyOMPMCP(opts.Project.Root, manifest); err != nil {
+			return err
+		}
+		if err := verifyExtensionsFrozen(opts.Project.Root, manifest, opts.Stdout); err != nil {
+			return err
+		}
+		return PiMCPDiagnostics(opts.Project.Root, manifest, opts.Stdout)
 	}
 	if err := runAPMPruneLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
@@ -81,30 +102,13 @@ func syncProjectLocked(ctx context.Context, held *heldLocks, opts SyncOptions) e
 	} else if err := runAPMCompileLocked(ctx, held, opts.Runner, opts.Project.Root); err != nil {
 		return err
 	}
-	if opts.Frozen {
-		if err := VerifyOMPMCP(opts.Project.Root, manifest); err != nil {
-			return err
-		}
-		if err := verifyExtensionsFrozen(opts.Project.Root, manifest, opts.Stdout); err != nil {
-			return err
-		}
-	} else {
-		if err := ReconcileOMPMCP(opts.Project.Root, manifest, opts.Stdout); err != nil {
-			return err
-		}
-		if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}); err != nil {
-			return err
-		}
-	}
-	if err := PiMCPDiagnostics(opts.Project.Root, manifest, opts.Stdout); err != nil {
+	if err := ReconcileOMPMCP(opts.Project.Root, manifest, opts.Stdout); err != nil {
 		return err
 	}
-	if opts.Stdout != nil {
-		if err := writeLine(opts.Stdout, "ok: synced"); err != nil {
-			return err
-		}
+	if err := reconcileExtensions(extensionReconcileOptions{Root: opts.Project.Root, Manifest: manifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}); err != nil {
+		return err
 	}
-	return nil
+	return PiMCPDiagnostics(opts.Project.Root, manifest, opts.Stdout)
 }
 
 func ompActive(manifest APMManifest) bool {
@@ -138,15 +142,11 @@ func runSyncInstallLocked(ctx context.Context, held *heldLocks, runner CommandRu
 }
 
 func syncPreflight(opts SyncOptions, manifest APMManifest) error {
-	for _, dependency := range manifest.Dependencies.APM {
-		if dependency.Git != nil || dependency.Local == "" {
-			continue
-		}
-		if pathHasSegment(dependency.Local, "marketplaces") {
-			return NewExitError(ExitGeneral, fmt.Sprintf("error: clean-slate pre-flight: local dependency %s references a retired marketplaces path", dependency.Local))
-		}
-	}
 	pluginCatalog, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypePlugin)
+	if err != nil {
+		return err
+	}
+	skillCatalog, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypeSkill)
 	if err != nil {
 		return err
 	}
@@ -155,16 +155,14 @@ func syncPreflight(opts SyncOptions, manifest APMManifest) error {
 	if _, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypeMCP); err != nil {
 		return err
 	}
-	if _, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypeSkill); err != nil {
-		return err
-	}
 	if _, err := loadCatalogUnvalidated(opts.LibraryPath, LibraryTypeInstruction); err != nil {
 		return err
 	}
-	for _, entry := range pluginCatalog {
-		if pathHasSegment(entry.Path, "marketplaces") {
-			return NewExitError(ExitGeneral, fmt.Sprintf("error: clean-slate pre-flight: plugin catalog entry %s references a retired marketplaces path", entry.Name))
-		}
+	if err := checkRetiredLibraryMarketplaces(opts.LibraryPath, opts.Project.Root, manifest.Dependencies.APM); err != nil {
+		return err
+	}
+	if err := checkRetiredCatalogMirrors(opts.LibraryPath, pluginCatalog, skillCatalog); err != nil {
+		return err
 	}
 	for _, dependency := range manifest.Dependencies.APM {
 		if dependency.Git != nil || dependency.Local == "" {
@@ -182,46 +180,84 @@ func syncPreflight(opts SyncOptions, manifest APMManifest) error {
 		}
 	}
 	if projectHasPi(opts.Project.Root) {
-		if err := rejectLegacyPiOnlyTargets(opts.Project.ManifestPath); err != nil {
+		if err := rejectLegacyPiOnlyTargets(manifest); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func pathHasSegment(path, segment string) bool {
-	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
-		if part == segment {
-			return true
-		}
+func canonicalExistingPrefixPath(path string) string {
+	cleaned := filepath.Clean(path)
+	if cleaned == "" {
+		return cleaned
 	}
-	return false
+	remaining := []string{}
+	current := cleaned
+	for {
+		if _, err := os.Lstat(current); err == nil { //nolint:gosec // Probing existence of a caller-supplied library or project path to canonicalize its ancestor.
+			break
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return cleaned
+		}
+		remaining = append([]string{filepath.Base(current)}, remaining...)
+		current = parent
+	}
+	resolved, err := filepath.EvalSymlinks(current)
+	if err != nil {
+		return cleaned
+	}
+	return filepath.Join(append([]string{resolved}, remaining...)...)
 }
 
-func rejectLegacyPiOnlyTargets(manifestPath string) error {
-	data, err := os.ReadFile(manifestPath) //nolint:gosec // Manifest path is resolved inside the selected project.
-	if err != nil {
-		return nil
+func isRetiredMarketplaceMirrorPath(libraryPath, candidateAbs string) bool {
+	lexicalMirrorRoot := filepath.Join(filepath.Clean(expandPathLeadingHome(libraryPath)), "plugins", "marketplaces")
+	canonicalMirrorRoot := canonicalExistingPrefixPath(lexicalMirrorRoot)
+	if isInOrUnderDir(lexicalMirrorRoot, filepath.Clean(candidateAbs)) {
+		return true
 	}
-	var document struct {
-		XInstill struct {
-			Targets []string `yaml:"targets"`
-		} `yaml:"x-instill"`
-	}
-	if err := yaml.Unmarshal(data, &document); err != nil {
-		return nil
-	}
-	hasPi, hasOMP := false, false
-	for _, target := range document.XInstill.Targets {
-		switch target {
-		case "pi":
-			hasPi = true
-		case "omp":
-			hasOMP = true
+	return isInOrUnderDir(canonicalMirrorRoot, canonicalExistingPrefixPath(candidateAbs))
+}
+
+func checkRetiredLibraryMarketplaces(libraryPath, projectRoot string, apmDeps []APMDependency) error {
+	for _, dependency := range apmDeps {
+		if dependency.Git != nil || dependency.Local == "" {
+			continue
+		}
+		resolved := expandPathLeadingHome(dependency.Local)
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(projectRoot, resolved)
+		}
+		if isRetiredMarketplaceMirrorPath(libraryPath, resolved) {
+			return NewExitError(ExitGeneral, fmt.Sprintf("error: clean-slate pre-flight: local dependency %s references a retired marketplaces path", dependency.Local))
 		}
 	}
-	if hasPi && !hasOMP {
-		return NewExitError(ExitGeneral, "error: clean-slate pre-flight: legacy Pi-only targets require omp; add omp to x-instill.targets")
+	return nil
+}
+
+// Sync reads raw catalogs; pick already performs this check during catalog validation.
+func checkRetiredCatalogMirrors(libraryPath string, pluginCatalog, skillCatalog []CatalogEntry) error {
+	for _, catalog := range [][]CatalogEntry{pluginCatalog, skillCatalog} {
+		for _, entry := range catalog {
+			if entry.Type == LibraryTypePlugin && entry.Source == pluginMarketplaceSource {
+				return NewExitError(ExitGeneral, fmt.Sprintf("error: clean-slate pre-flight: plugin catalog entry %s references a retired marketplaces path", entry.Name))
+			}
+			if err := retiredMarketplaceMirrorError(libraryPath, entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func rejectLegacyPiOnlyTargets(manifest APMManifest) error {
+	if ompActive(manifest) {
+		return nil
+	}
+	if len(normalizeStringSlice(manifest.Targets)) > 0 && onlyAgentSkillsBacking(manifest.Targets) {
+		return NewExitError(ExitGeneral, "error: clean-slate pre-flight: legacy Pi-only targets: [agent-skills] detected with .pi/; migrate to targets: [pi] (or add omp to x-instill.targets if targeting Oh My Pi)")
 	}
 	return nil
 }

@@ -152,10 +152,8 @@ func projectManifest(document *yaml.Node, manifestDir string) APMManifest {
 	decodeScalar(mappingValue(root, "name"), &manifest.Name)
 	decodeScalar(mappingValue(root, "version"), &manifest.Version)
 	decodeStringSequence(mappingValue(root, "targets"), &manifest.Targets)
-	if xInstill := mappingValue(root, "x-instill"); xInstill != nil && xInstill.Kind == yaml.MappingNode {
-		var targets []string
-		decodeStringSequence(mappingValue(xInstill, "targets"), &targets)
-		manifest.XInstill = &XInstillManifest{Targets: targets}
+	if xInstill := decodeXInstillProjection(mappingValue(root, "x-instill")); xInstill != nil {
+		manifest.XInstill = xInstill
 	}
 	dependencies := mappingValue(root, "dependencies")
 	if dependencies == nil || dependencies.Kind != yaml.MappingNode {
@@ -362,6 +360,118 @@ func projectExtraFields(node *yaml.Node, owned map[string]struct{}) map[string]a
 	return extra
 }
 
+func decodeXInstillProjection(raw *yaml.Node) *XInstillManifest {
+	if raw == nil {
+		return nil
+	}
+	resolved := derefYAMLNode(raw)
+	if resolved == nil || resolved.Kind != yaml.MappingNode {
+		return nil
+	}
+	search := &xInstillTargetSearch{visited: map[*yaml.Node]struct{}{}}
+	targetsNode, found := search.findTargets(resolved)
+	if !found {
+		return &XInstillManifest{}
+	}
+	var values []string
+	decodeStringSequence(targetsNode, &values)
+	return &XInstillManifest{Targets: normalizeStringSlice(values)}
+}
+
+func hasMergedXInstillTargets(mapping *yaml.Node) bool {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return false
+	}
+	search := &xInstillTargetSearch{visited: map[*yaml.Node]struct{}{mapping: {}}}
+	targetsNode, found := search.findMergedTargets(mapping)
+	if !found {
+		return false
+	}
+	var values []string
+	decodeStringSequence(targetsNode, &values)
+	return len(normalizeStringSlice(values)) > 0
+}
+
+type xInstillTargetSearch struct {
+	visited map[*yaml.Node]struct{}
+}
+
+func (s *xInstillTargetSearch) visit(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	if _, seen := s.visited[node]; seen {
+		return false
+	}
+	s.visited[node] = struct{}{}
+	return true
+}
+
+func isYAMLMergeKey(key *yaml.Node) bool {
+	return key != nil && key.Kind == yaml.ScalarNode && key.Tag == "!!merge"
+}
+
+func (s *xInstillTargetSearch) findTargets(mapping *yaml.Node) (*yaml.Node, bool) {
+	if mapping == nil || mapping.Kind != yaml.MappingNode || !s.visit(mapping) {
+		return nil, false
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key := derefYAMLNode(mapping.Content[i])
+		if isYAMLMergeKey(key) {
+			continue
+		}
+		if key == nil || key.Kind != yaml.ScalarNode {
+			continue
+		}
+		if key.Value == "targets" {
+			return mapping.Content[i+1], true
+		}
+	}
+	return s.findMergedTargets(mapping)
+}
+
+func (s *xInstillTargetSearch) findMergedTargets(mapping *yaml.Node) (*yaml.Node, bool) {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key := derefYAMLNode(mapping.Content[i])
+		if !isYAMLMergeKey(key) {
+			continue
+		}
+		merge := derefYAMLNode(mapping.Content[i+1])
+		if merge == nil {
+			continue
+		}
+		switch merge.Kind {
+		case yaml.MappingNode:
+			if value, ok := s.findTargets(merge); ok {
+				return value, true
+			}
+		case yaml.SequenceNode:
+			if !s.visit(merge) {
+				continue
+			}
+			for _, item := range merge.Content {
+				resolved := derefYAMLNode(item)
+				if resolved == nil || resolved.Kind != yaml.MappingNode {
+					continue
+				}
+				if value, ok := s.findTargets(resolved); ok {
+					return value, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+func derefYAMLNode(node *yaml.Node) *yaml.Node {
+	for steps := 0; node != nil && node.Kind == yaml.AliasNode && steps < 32; steps++ {
+		node = node.Alias
+	}
+	if node != nil && node.Kind == yaml.AliasNode {
+		return nil
+	}
+	return node
+}
+
 func decodeScalar(node *yaml.Node, destination *string) {
 	if node != nil && node.Kind == yaml.ScalarNode && node.Tag != "!!null" {
 		*destination = node.Value
@@ -369,12 +479,14 @@ func decodeScalar(node *yaml.Node, destination *string) {
 }
 
 func decodeStringSequence(node *yaml.Node, destination *[]string) {
+	node = derefYAMLNode(node)
 	if node == nil || node.Kind != yaml.SequenceNode {
 		return
 	}
 	values := make([]string, 0, len(node.Content))
-	for _, item := range node.Content {
-		if item.Kind != yaml.ScalarNode {
+	for _, rawItem := range node.Content {
+		item := derefYAMLNode(rawItem)
+		if item == nil || item.Kind != yaml.ScalarNode {
 			return
 		}
 		values = append(values, item.Value)
@@ -499,6 +611,9 @@ func (d *manifestDocument) setXInstillTargets(targets []string) error {
 			removeMappingValue(mapping, "x-instill")
 			d.dirty = true
 			return nil
+		}
+		if hasMergedXInstillTargets(current) {
+			return d.unsafeMutationError(current, current, "x-instill.targets", "clear x-instill targets", "replace the YAML merge key with an explicit x-instill mapping")
 		}
 		if mappingKeyCount(current, "targets") == 0 {
 			return nil

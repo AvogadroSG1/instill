@@ -66,8 +66,6 @@ func TestContractSyncFrozenRunsFrozenInstall(t *testing.T) {
 	assertCommands(t, calls, []string{
 		"apm --version",
 		"apm install --frozen --root " + project.Root,
-		"apm prune",
-		"apm compile --root " + project.Root,
 	})
 	after, err := os.ReadFile(project.ManifestPath)
 	requireNoError(t, err)
@@ -271,4 +269,94 @@ func TestContractRunAPMAuditRejectsNonJSONOutput(t *testing.T) {
 	if _, err := RunAPMAudit(runner, "/tmp/project"); err == nil {
 		t.Fatal("RunAPMAudit succeeded on non-JSON output, want error")
 	}
+}
+
+// Named Pick must reject a source=git skill row whose path is the absolute
+// retired $LIBRARY/plugins/marketplaces/... mirror before mutating apm.yml,
+// while a repository-relative marketplaces/... git skill row is allowed.
+func TestKXN13_NamedPickRejectsAbsoluteRetiredGitSkillRowBeforeMutation(t *testing.T) {
+	t.Parallel()
+
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+
+	writeSkillCatalog := func(t *testing.T, library, csv string) {
+		t.Helper()
+		requireNoError(t, os.WriteFile(filepath.Join(library, "skills", "catalog.csv"), []byte(csv), 0o644))
+	}
+
+	t.Run("absolute retired $LIBRARY/plugins/marketplaces git skill row is rejected before mutation", func(t *testing.T) {
+		t.Parallel()
+		library := createCatalogLibrary(t, catalogLibrarySeed{
+			mcp: []CatalogEntry{{
+				Type:      LibraryTypeMCP,
+				Name:      "other",
+				Transport: "stdio",
+				Command:   "npx",
+				Args:      []string{"-y", "@example/other"},
+			}},
+		})
+		retiredAbs := filepath.Join(library, "plugins", "marketplaces", "acme", "SKILL.md")
+		writeSkillCatalog(t, library,
+			"name,category,path,source,repository,ref,description\n"+
+				"bad-git,general,"+retiredAbs+",git,https://github.com/acme/repo.git,"+sha+",bad\n")
+		project := createAPMProject(t, APMManifest{Targets: []string{"claude"}})
+		before := readFile(t, project.ManifestPath)
+
+		var calls []string
+		err := Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Entries:     []PickEntry{{Type: LibraryTypeMCP, Name: "other"}},
+			NoSync:      true,
+			Runner:      recordingRunner(&calls, nil),
+			Stdout:      ioDiscard(),
+		})
+		requireErrorContains(t, err, "retired marketplaces")
+		requireEqual(t, before, readFile(t, project.ManifestPath))
+		if len(calls) != 0 {
+			t.Fatalf("expected Pick to fail before any runner call, calls=%v", calls)
+		}
+
+		// Sync parity: the same row is rejected before apm install.
+		var syncCalls []string
+		syncErr := SyncProject(SyncOptions{
+			Project:     project,
+			LibraryPath: library,
+			Runner:      recordingRunner(&syncCalls, nil),
+			Stdout:      ioDiscard(),
+		})
+		requireErrorContains(t, syncErr, "retired marketplaces")
+		assertCommands(t, syncCalls, []string{"apm --version"})
+	})
+
+	t.Run("repository-relative marketplaces git skill row is allowed", func(t *testing.T) {
+		t.Parallel()
+		library := createCatalogLibrary(t, catalogLibrarySeed{
+			mcp: []CatalogEntry{{
+				Type:      LibraryTypeMCP,
+				Name:      "other",
+				Transport: "stdio",
+				Command:   "npx",
+				Args:      []string{"-y", "@example/other"},
+			}},
+		})
+		writeSkillCatalog(t, library,
+			"name,category,path,source,repository,ref,description\n"+
+				"repo/marketplaces/ok,general,marketplaces/ok,git,https://github.com/acme/repo.git,"+sha+",ok\n")
+		project := createAPMProject(t, APMManifest{Targets: []string{"claude"}})
+		requireNoError(t, Pick(PickOptions{
+			Project:     project,
+			LibraryPath: library,
+			Entries:     []PickEntry{{Type: LibraryTypeMCP, Name: "other"}},
+			NoSync:      true,
+			Runner:      recordingRunner(nil, nil),
+			Stdout:      ioDiscard(),
+		}))
+		requireNoError(t, SyncProject(SyncOptions{
+			Project:     project,
+			LibraryPath: library,
+			Runner:      recordingRunner(nil, nil),
+			Stdout:      ioDiscard(),
+		}))
+	})
 }

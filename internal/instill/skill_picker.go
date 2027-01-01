@@ -373,6 +373,14 @@ func loadPickTypeStates(project Project, libraryPath string) ([]pickTypeState, e
 	if err != nil {
 		return nil, err
 	}
+	if err := checkRetiredLibraryMarketplaces(libraryPath, project.Root, manifest.Dependencies.APM); err != nil {
+		return nil, err
+	}
+	if projectHasPi(project.Root) {
+		if err := rejectLegacyPiOnlyTargets(manifest); err != nil {
+			return nil, err
+		}
+	}
 	states := make([]pickTypeState, 0, len(pickLibraryTypes()))
 	for _, typ := range pickLibraryTypes() {
 		var entries []CatalogEntry

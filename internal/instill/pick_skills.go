@@ -169,7 +169,15 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := checkRetiredLibraryMarketplaces(opts.LibraryPath, opts.Project.Root, document.projection.Dependencies.APM); err != nil {
+		return err
+	}
 	creating := !document.existed
+	if !creating && projectHasPi(opts.Project.Root) {
+		if err := rejectLegacyPiOnlyTargets(document.projection); err != nil {
+			return err
+		}
+	}
 	if creating {
 		if !anyAdd {
 			return NewExitError(ExitGeneral, "error: pick --remove requires an existing manifest; run 'instill init' first")
@@ -625,6 +633,14 @@ func applySkillSelectionLocked(ctx context.Context, held *heldLocks, opts SkillS
 	document, err := loadManifestDocument(opts.Project.ManifestPath)
 	if err != nil {
 		return err
+	}
+	if err := checkRetiredLibraryMarketplaces(opts.LibraryPath, opts.Project.Root, document.projection.Dependencies.APM); err != nil {
+		return err
+	}
+	if document.existed && projectHasPi(opts.Project.Root) {
+		if err := rejectLegacyPiOnlyTargets(document.projection); err != nil {
+			return err
+		}
 	}
 	if _, err := prepareAPMProjectTargets(opts.Project.Root, document); err != nil {
 		return err

@@ -255,8 +255,6 @@ func TestContractSyncOMPOnlyFrozenUsesFrozenOnlyAPM(t *testing.T) {
 	assertCommands(t, calls, []string{
 		"apm --version",
 		"apm install --frozen --only=apm --root " + project.Root,
-		"apm prune",
-		"apm compile --root " + project.Root + " --target pi",
 	})
 }
 

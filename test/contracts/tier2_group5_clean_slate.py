@@ -72,16 +72,13 @@ def check_preflight_legacy_pi_only(binary, base, apm_bin, failures):
         "name: proj\n"
         'version: "0.1.0"\n'
         "targets: [agent-skills]\n"
-        "x-instill:\n"
-        "  targets: [pi]\n"
         "dependencies:\n"
         "  apm: []\n"
         "  mcp: []\n",
     )
     result = ws.run(binary, "sync")
     expect(result.returncode == 1, f"legacy pi-only sync rc=1 (got {result.returncode})", failures)
-    expect("legacy Pi-only targets require omp" in result.stderr, "legacy pi-only fails with omp requirement", failures)
-
+    expect("targets: [pi]" in result.stderr, f"legacy pi-only directs user to targets: [pi] (got {result.stderr!r})", failures)
 
 def check_retired_prompt_type(binary, base, apm_bin, failures):
     ws = make_workspace(base, "retired-prompt", apm_bin)
