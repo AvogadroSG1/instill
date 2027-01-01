@@ -403,7 +403,7 @@ func loadPickTypeStates(project Project, libraryPath string) ([]pickTypeState, e
 			available: available,
 			selected:  selected,
 			entries:   entries,
-			badges:    pickBadges(typ, entries),
+			badges:    pickBadges(project.Root, libraryPath, typ, entries),
 			deltas:    pickRefreshDeltas(project.Root, libraryPath, typ, manifest, entries, aliasedMCP),
 		}
 		state.missing = missingSelections(state.available, state.selected)
@@ -454,16 +454,27 @@ func missingSelections(available []string, selected []string) []string {
 	return missing
 }
 
-func pickBadges(typ LibraryType, entries []CatalogEntry) map[string]string {
+func pickBadges(projectRoot, libraryPath string, typ LibraryType, entries []CatalogEntry) map[string]string {
 	badges := make(map[string]string)
 	for _, entry := range entries {
 		switch typ {
 		case LibraryTypeSkill, LibraryTypePlugin:
-			if entry.Source == localExternalSource {
-				badges[entry.Name] = "local-only"
+			if entry.Source == "git" {
+				continue
+			}
+			var dep APMDependency
+			if typ == LibraryTypeSkill {
+				dep = skillDependencyFromCatalog(libraryPath, entry)
+			} else {
+				dep = pluginDependencyFromCatalog(libraryPath, entry)
+			}
+			if dep.Local != "" {
+				if portable, _ := classifyLocalAPMPortability(projectRoot, localRawPath(dep)); !portable {
+					badges[entry.Name] = "local-only"
+				}
 			}
 		case LibraryTypeMCP:
-			if entry.Transport == "stdio" {
+			if portable, _ := classifyMCPPortability(entry.Name, entry.Transport, entry.Command, entry.Args, entry.URL); !portable {
 				badges[entry.Name] = "machine-bound"
 			}
 		}

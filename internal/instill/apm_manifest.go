@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -29,6 +30,7 @@ type APMDependencies struct {
 // APMDependency preserves APM's legacy local path string, a local dependency object, or a Git source object.
 type APMDependency struct {
 	Local        string
+	RawLocal     string `yaml:"-"`
 	LocalOptions *LocalDependencyOptions
 	Git          *GitDependency
 }
@@ -77,7 +79,9 @@ func ReadAPMManifest(path string) (APMManifest, error) {
 	if !document.existed {
 		return APMManifest{}, NewExitError(ExitFilesystem, fmt.Sprintf("error: cannot read manifest: %v", os.ErrNotExist))
 	}
-	return document.projection, nil
+	// Read-only status/portability reporting must see UNC local paths even
+	// though mutation guards keep them malformed (see inspectAPMNode).
+	return projectManifest(document.document, document.dir(), true), nil
 }
 
 func (d *APMDependency) UnmarshalYAML(node *yaml.Node) error {
@@ -88,7 +92,7 @@ func (d *APMDependency) UnmarshalYAML(node *yaml.Node) error {
 		return nil
 	}
 	if node.Kind == yaml.MappingNode {
-		_, class := inspectAPMNode(node, "")
+		_, class := inspectAPMNode(node, "", false)
 		switch class {
 		case apmNodeLocalObject:
 			var raw localDependencyYAML
@@ -141,20 +145,45 @@ func normalizeAPMDependencies(values []APMDependency) []APMDependency {
 	if values == nil {
 		return []APMDependency{}
 	}
-	seen := make(map[string]struct{}, len(values))
+	seen := make(map[string]int, len(values))
 	normalized := make([]APMDependency, 0, len(values))
 	for _, value := range values {
 		key := value.identity()
 		if key == "" {
 			continue
 		}
-		if _, ok := seen[key]; ok {
+		if idx, ok := seen[key]; ok {
+			// Same comparison Local, different spelling: never let a
+			// portable relative spelling hide a non-portable one.
+			if !isNonPortableLocalSpelling(localRawPath(normalized[idx])) &&
+				isNonPortableLocalSpelling(localRawPath(value)) {
+				normalized[idx].RawLocal = localRawPath(value)
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(normalized)
 		normalized = append(normalized, value)
 	}
 	return normalized
+}
+
+// isNonPortableLocalSpelling reports whether a raw local path spelling is
+// absolute, home/library-token, Windows-drive, UNC, or parent-escaping,
+// independent of any project root.
+func isNonPortableLocalSpelling(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return false
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || isWindowsDrivePath(trimmed) || isUNCPath(trimmed) {
+		return true
+	}
+	// Parent-relative spellings (../...) are not unconditionally non-portable:
+	// ../proj/vendor/skill can resolve back inside the project root. Only
+	// spellings that can never be portable are reported here.
+	return trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~\\") ||
+		strings.HasPrefix(trimmed, "$HOME") || strings.HasPrefix(trimmed, "${HOME}") ||
+		strings.HasPrefix(trimmed, "$LIBRARY") || strings.HasPrefix(trimmed, "${LIBRARY}")
 }
 
 func localDependencies(values ...string) []APMDependency {

@@ -32,29 +32,8 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	}
 	if report, auditErr := RunAPMAudit(opts.Runner, opts.Project.Root); auditErr != nil {
 		return auditErr
-	} else {
-		for _, check := range report.Checks {
-			if check.Passed {
-				continue
-			}
-			found := strings.Contains(check.Message, "LockfileFormatError")
-			for _, detail := range check.Details {
-				if strings.Contains(detail, "LockfileFormatError") {
-					found = true
-				}
-			}
-			if !found {
-				continue
-			}
-			detail := strings.Join(check.Details, "; ")
-			if detail != "" {
-				detail = ": " + detail
-			}
-			if remediation := strings.TrimSpace(string(check.Remediation)); remediation != "" {
-				detail += " remediation: " + remediation
-			}
-			return NewExitError(ExitGeneral, fmt.Sprintf("error: pre-flight apm audit found LockfileFormatError: %s%s; run `apm install` to regenerate the lockfile", check.Message, detail))
-		}
+	} else if detail, unsupportedVersion, ok := FindLockfileFormatError(report); ok {
+		return lockfileFormatExitError("pre-flight apm audit", detail, unsupportedVersion)
 	}
 
 	selection, err := buildProjectSelectionPlan(opts)

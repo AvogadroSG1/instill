@@ -1568,3 +1568,42 @@ func TestSkillPickerBadgesRenderForLocalOnlyAndMachineBound(t *testing.T) {
 		t.Fatalf("view missing machine-bound badge:\n%s", mcp.View())
 	}
 }
+
+func TestPickBadgesPortabilityParity(t *testing.T) {
+	root := t.TempDir()
+	library := t.TempDir()
+	// Local-external skill whose expanded path is outside the project.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	skillBadges := pickBadges(root, library, LibraryTypeSkill, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "external", Path: filepath.Join(home, "external-skill", "SKILL.md"), Source: "local"},
+		{Type: LibraryTypeSkill, Name: "git-skill", Path: "x/SKILL.md", Source: "git", Repository: "https://example.com/x.git"},
+	})
+	if skillBadges["external"] != "local-only" {
+		t.Fatalf("skillBadges = %v, want external local-only", skillBadges)
+	}
+	if _, ok := skillBadges["git-skill"]; ok {
+		t.Fatalf("git skill badged: %v", skillBadges)
+	}
+	pluginBadges := pickBadges(root, library, LibraryTypePlugin, []CatalogEntry{
+		{Type: LibraryTypePlugin, Name: "external-plugin", Path: filepath.Join(home, "external-plugin", "plugin.json"), Source: "local"},
+	})
+	if pluginBadges["external-plugin"] != "local-only" {
+		t.Fatalf("pluginBadges = %v, want external-plugin local-only", pluginBadges)
+	}
+	mcpBadges := pickBadges(root, library, LibraryTypeMCP, []CatalogEntry{
+		{Type: LibraryTypeMCP, Name: "abs", Transport: "stdio", Command: "/usr/local/bin/server"},
+		{Type: LibraryTypeMCP, Name: "sse-loop", Transport: "sse", URL: "http://localhost:8080/sse"},
+		{Type: LibraryTypeMCP, Name: "npx", Transport: "stdio", Command: "npx", Args: []string{"-y", "pkg"}},
+		{Type: LibraryTypeMCP, Name: "remote", Transport: "http", URL: "https://mcp.example.com/server"},
+	})
+	if mcpBadges["abs"] != "machine-bound" || mcpBadges["sse-loop"] != "machine-bound" {
+		t.Fatalf("mcpBadges = %v, want abs and sse-loop machine-bound", mcpBadges)
+	}
+	if _, ok := mcpBadges["npx"]; ok {
+		t.Fatalf("bare npx badged: %v", mcpBadges)
+	}
+	if _, ok := mcpBadges["remote"]; ok {
+		t.Fatalf("remote badged: %v", mcpBadges)
+	}
+}

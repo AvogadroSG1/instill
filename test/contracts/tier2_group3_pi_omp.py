@@ -9,10 +9,13 @@ apm compile --target pi); a skill dep is required for compile to succeed.
 """
 
 import json
+import os
 import pathlib
+import stat
+import subprocess
 import sys
 import tempfile
-
+import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
@@ -187,6 +190,117 @@ def check_omp_default_enabled_first_write(binary, base, apm_bin, failures):
     expect("enabled" not in servers.get("remote-probe", {}), "default_enabled=true writes no enabled key", failures)
 
 
+
+def check_status_audit_version_floor_and_portability(binary, base, apm_bin, failures):
+    ws = make_workspace(base, "status-kxn9", apm_bin)
+    seed_skill(ws.lib, "docker", "Docker skill")
+    scan_library(ws, binary)
+    write_text(
+        ws.proj / "apm.yml",
+        "name: proj\n"
+        'version: "0.1.0"\n'
+        "targets:\n"
+        "  - pi\n"
+        "  - agent-skills\n"
+        "x-instill:\n"
+        "  targets:\n"
+        "    - omp\n"
+        "    - pi\n"
+        "dependencies:\n"
+        "  apm:\n"
+        f"    - {ws.lib}/skills/docker\n"
+        "  mcp:\n"
+        "    - name: local-http\n"
+        "      transport: http\n"
+        "      registry: false\n"
+        "      url: http://user:topsecret@127.0.0.1:8080/mcp?token=private\n",
+    )
+    sync_res = ws.run(binary, "sync")
+    expect(sync_res.returncode == 0, f"kxn9 sync rc=0 (got {sync_res.returncode}: {sync_res.stderr})", failures)
+
+    # 1. Production version-floor probing (fake pi/omp below floor on PATH) + portability flags ($LIBRARY-local + loopback HTTP)
+    fake_bin = ws.root / "fake-harnesses"
+    fake_bin.mkdir(exist_ok=True)
+    for name, ver in (("pi", "pi 1.9.0"), ("omp", "omp 19.0.0")):
+        script = fake_bin / name
+        script.write_text(f"#!/bin/sh\necho \"{ver}\"\n")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    env_floor = ws.env()
+    env_floor["PATH"] = f"{fake_bin}:{env_floor['PATH']}"
+    st_res = subprocess.run([binary, "status"], cwd=ws.proj, env=env_floor, capture_output=True, text=True, timeout=15)
+    combined = st_res.stdout + st_res.stderr
+    expect(st_res.returncode == 0, f"kxn9 status rc=0 (got {st_res.returncode}: {combined})", failures)
+    expect("pi 1.9.0" in combined, f"production status warns on pi below floor (got:\n{combined})", failures)
+    expect("omp 19.0.0" in combined, f"production status warns on omp below floor (got:\n{combined})", failures)
+    expect("local-only" in combined, f"status flags $LIBRARY-local skill as local-only (got:\n{combined})", failures)
+    expect(
+        "machine-bound" in combined and "local-http" in combined,
+        f"status flags loopback HTTP MCP as machine-bound (got:\n{combined})",
+        failures,
+    )
+    expect(
+        "topsecret" not in combined and "token=private" not in combined,
+        f"status redacts URL credentials and query values from loopback warnings (got:\n{combined})",
+        failures,
+    )
+
+    # status --portable must reject the $LIBRARY APM dep AND, when APM is portable, reject the loopback MCP without leaking credentials
+    port_res = subprocess.run([binary, "status", "--portable"], cwd=ws.proj, env=env_floor, capture_output=True, text=True, timeout=15)
+    expect(port_res.returncode != 0, f"status --portable exits non-zero (got {port_res.returncode})", failures)
+
+    ws_mcp_only = make_workspace(base, "status-kxn9-mcp-portable", apm_bin)
+    write_text(
+        ws_mcp_only.proj / "apm.yml",
+        "name: proj-mcp\n"
+        'version: "0.1.0"\n'
+        "targets:\n"
+        "  - pi\n"
+        "dependencies:\n"
+        "  mcp:\n"
+        "    - name: local-http\n"
+        "      transport: http\n"
+        "      registry: false\n"
+        "      url: http://user:topsecret@127.0.0.1:8080/mcp?token=private\n",
+    )
+    port_mcp_res = subprocess.run([binary, "status", "--portable"], cwd=ws_mcp_only.proj, env=env_floor, capture_output=True, text=True, timeout=15)
+    port_mcp_combined = port_mcp_res.stdout + port_mcp_res.stderr
+    expect(port_mcp_res.returncode != 0, f"status --portable rejects loopback MCP when APM is portable (got {port_mcp_res.returncode})", failures)
+    expect(
+        "local-http" in port_mcp_combined and "127.0.0.1" in port_mcp_combined,
+        f"status --portable names server and loopback host (got:\n{port_mcp_combined})",
+        failures,
+    )
+    expect(
+        "topsecret" not in port_mcp_combined and "token=private" not in port_mcp_combined,
+        f"status --portable redacts URL credentials/query (got:\n{port_mcp_combined})",
+        failures,
+    )
+
+    # 2. Slow/hanging pi binary on PATH must not hang production status (bounded probe)
+    hang_bin = ws.root / "hang-harnesses"
+    hang_bin.mkdir(exist_ok=True)
+    hang_pi = hang_bin / "pi"
+    hang_pi.write_text("#!/bin/sh\nsleep 15\n")
+    hang_pi.chmod(hang_pi.stat().st_mode | stat.S_IXUSR)
+    env_hang = ws.env()
+    env_hang["PATH"] = f"{hang_bin}:{env_hang['PATH']}"
+    t0 = time.monotonic()
+    hang_res = subprocess.run([binary, "status"], cwd=ws.proj, env=env_hang, capture_output=True, text=True, timeout=15)
+    elapsed = time.monotonic() - t0
+    expect(hang_res.returncode == 0, f"status with hanging pi exits 0 best-effort (got {hang_res.returncode})", failures)
+    expect(elapsed < 6.0, f"status with hanging pi finishes within bounded timeout (elapsed={elapsed:.2f}s)", failures)
+
+    # 3. Malformed apm.lock.yaml AND unsupported lockfile_version cause status to exit non-zero
+    write_text(ws.proj / "apm.lock.yaml", "lockfile_version: \"999\"\n")
+    unsup_res = subprocess.run([binary, "status"], cwd=ws.proj, env=env_floor, capture_output=True, text=True, timeout=15)
+    unsup_combined = unsup_res.stdout + unsup_res.stderr
+    expect(unsup_res.returncode != 0, f"status with unsupported lockfile_version exits non-zero (got {unsup_res.returncode}: {unsup_combined})", failures)
+
+    write_text(ws.proj / "apm.lock.yaml", "lockfile_version: [not, valid\n")
+    bad_res = subprocess.run([binary, "status"], cwd=ws.proj, env=env_floor, capture_output=True, text=True, timeout=15)
+    bad_combined = bad_res.stdout + bad_res.stderr
+    expect(bad_res.returncode != 0, f"status with malformed apm.lock.yaml exits non-zero (got {bad_res.returncode}: {bad_combined})", failures)
+    expect("LockfileFormatError" in bad_combined, f"status surfaces LockfileFormatError (got:\n{bad_combined})", failures)
 def main() -> int:
     binary = sys.argv[1]
     apm_bin = find_apm_bin((1, 0, 2))
@@ -197,6 +311,7 @@ def main() -> int:
     check_mixed_targets(binary, base, apm_bin, failures)
     check_omp_env_headers(binary, base, apm_bin, failures)
     check_omp_default_enabled_first_write(binary, base, apm_bin, failures)
+    check_status_audit_version_floor_and_portability(binary, base, apm_bin, failures)
     if failures:
         print(f"{len(failures)} Group 3 check(s) failed")
         return 1

@@ -1,13 +1,16 @@
 package instill
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Status section headers, printed in this order.
@@ -31,10 +34,8 @@ func reportStatusAudit(stdout io.Writer, runner CommandRunner, root string, mani
 		return err
 	}
 	report = OMPOnlyAuditWaiver(report, manifest)
-	for _, check := range report.Checks {
-		if check.Name == "LockfileFormatError" && !check.Passed {
-			return NewExitError(ExitGeneral, fmt.Sprintf("error: apm audit found LockfileFormatError: %s; run `apm install` to regenerate the lockfile", check.Message))
-		}
+	if detail, unsupportedVersion, ok := FindLockfileFormatError(report); ok {
+		return lockfileFormatExitError("apm audit", detail, unsupportedVersion)
 	}
 	for _, check := range report.Checks {
 		if check.Passed {
@@ -171,10 +172,26 @@ func projectExtensionBasenames(root string, manifest APMManifest) map[string]str
 // reportVersionFloor warns when an active target's binary reports a version
 // below the minimum. The probe is best-effort: any error stays silent.
 func reportVersionFloor(stdout io.Writer, runner CommandRunner, binary, minimum string, active bool) {
-	if !active || runner == nil {
+	if !active {
 		return
 	}
-	out, err := runner(binary, "--version")
+	var out []byte
+	var err error
+	if runner != nil {
+		out, err = runner(binary, "--version")
+	} else {
+		if _, lookErr := exec.LookPath(binary); lookErr != nil {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(probeCtx, binary, "--version") //nolint:gosec // binary is a fixed harness name ("pi" or "omp").
+		cmd.Stdin = nil
+		cmd.WaitDelay = 500 * time.Millisecond
+		configureVersionProbe(cmd)
+		out, err = cmd.Output()
+		cleanupVersionProbe(cmd)
+	}
 	if err != nil {
 		return
 	}
@@ -216,66 +233,115 @@ func checkPortable(manifest APMManifest, root string) error {
 		if dep.Git != nil || dep.Local == "" {
 			continue
 		}
-		if err := checkPortableLocalPath(dep.Local, root); err != nil {
-			return err
+		if portable, reason := classifyLocalAPMPortability(root, localRawPath(dep)); !portable {
+			return portableError(reason)
 		}
 	}
 	for _, dep := range manifest.Dependencies.MCP {
-		if err := checkPortableMCPDependency(dep); err != nil {
-			return err
+		if portable, reason := classifyMCPPortability(dep.Name, dep.Transport, dep.Command, dep.Args, dep.URL); !portable {
+			return portableError(reason)
 		}
 	}
 	return nil
 }
 
-func checkPortableLocalPath(local, root string) error {
-	if filepath.IsAbs(local) {
-		return portableError(fmt.Sprintf("local dependency %q escapes the project root", local))
+// localRawPath prefers the preserved raw manifest path so portability checks
+// see $LIBRARY/... tokens and original relative paths, falling back to the
+// (possibly absolutized) Local value.
+func localRawPath(dep APMDependency) string {
+	if dep.RawLocal != "" {
+		return dep.RawLocal
 	}
-	if local == "~" || strings.HasPrefix(local, "~/") || strings.HasPrefix(local, "~\\") {
-		return portableError(fmt.Sprintf("local dependency %q escapes the project root", local))
+	return dep.Local
+}
+
+// classifyLocalAPMPortability reports whether a local APM dependency path
+// stays inside projectRoot. $LIBRARY/... and other absolute, home-relative,
+// Windows-drive/UNC, or escaping paths are non-portable on every OS.
+func classifyLocalAPMPortability(projectRoot, rawLocalPath string) (bool, string) {
+	reason := fmt.Sprintf("local dependency %q escapes the project root", rawLocalPath)
+	trimmed := strings.TrimSpace(rawLocalPath)
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || isWindowsDrivePath(trimmed) || isUNCPath(trimmed) {
+		return false, reason
 	}
-	resolved := filepath.Join(root, filepath.FromSlash(local))
-	if !isInOrUnderDir(root, resolved) {
-		return portableError(fmt.Sprintf("local dependency %q escapes the project root", local))
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~\\") ||
+		strings.HasPrefix(trimmed, "$HOME") || strings.HasPrefix(trimmed, "${HOME}") ||
+		strings.HasPrefix(trimmed, "$LIBRARY") || strings.HasPrefix(trimmed, "${LIBRARY}") {
+		return false, reason
 	}
-	// A symlink inside the project can point outside the root even when
-	// the lexical path stays inside; resolve both ends when possible and
-	// fall back to the lexical check above when resolution fails.
-	if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+	resolved := filepath.Join(projectRoot, filepath.FromSlash(trimmed))
+	if !isInOrUnderDir(projectRoot, resolved) {
+		return false, reason
+	}
+	if realRoot, err := filepath.EvalSymlinks(projectRoot); err == nil {
 		if realResolved, err := filepath.EvalSymlinks(resolved); err == nil && !isInOrUnderDir(realRoot, realResolved) {
-			return portableError(fmt.Sprintf("local dependency %q escapes the project root", local))
+			return false, reason
 		}
 	}
-	return nil
+	return true, ""
 }
 
-func checkPortableMCPDependency(dep MCPDependency) error {
-	if isMachineBoundPath(dep.Command) {
-		return portableError(fmt.Sprintf("MCP server %q uses machine-bound command %q", dep.Name, dep.Command))
+// classifyMCPPortability reports whether an MCP definition is portable.
+// Transport scopes the inspection: http/sse look only at the URL, stdio
+// only at the command/args, and an empty transport inspects whichever of
+// URL or command is present (both when ambiguous).
+func classifyMCPPortability(name, transport, command string, args []string, rawURL string) (bool, string) {
+	effective := normalizeOMPMCPTransport(MCPDependency{Transport: transport, Command: command, URL: rawURL})
+	switch effective {
+	case "http", "sse":
+		return checkLoopbackURL(name, rawURL)
+	default: // "stdio" and any unrecognized transport
+		return checkMachineBoundCommand(name, command, args)
 	}
-	for _, arg := range dep.Args {
+}
+
+func checkMachineBoundCommand(name, command string, args []string) (bool, string) {
+	if isMachineBoundPath(command) {
+		return false, fmt.Sprintf("MCP server %q uses machine-bound command %q", name, command)
+	}
+	for _, arg := range args {
 		if isMachineBoundPath(arg) {
-			return portableError(fmt.Sprintf("MCP server %q uses machine-bound argument %q", dep.Name, arg))
+			return false, fmt.Sprintf("MCP server %q uses machine-bound argument %q", name, arg)
 		}
 	}
-	if dep.URL != "" {
-		if parsed, err := url.Parse(dep.URL); err == nil && isLoopbackHost(parsed.Hostname()) {
-			return portableError(fmt.Sprintf("MCP server %q uses loopback URL %q", dep.Name, dep.URL))
-		}
+	return true, ""
+}
+
+// checkLoopbackURL reports loopback URLs by hostname only, never echoing
+// the raw URL, which may carry credentials or query tokens.
+func checkLoopbackURL(name, rawURL string) (bool, string) {
+	if rawURL == "" {
+		return true, ""
 	}
-	return nil
+	if parsed, err := url.Parse(rawURL); err == nil && isLoopbackHost(parsed.Hostname()) {
+		return false, fmt.Sprintf("MCP server %q uses loopback host %q", name, parsed.Hostname())
+	}
+	return true, ""
+}
+
+func isUNCPath(value string) bool {
+	return strings.HasPrefix(value, `\\`) || strings.HasPrefix(value, "//")
 }
 
 func isMachineBoundPath(value string) bool {
 	if value == "" {
 		return false
 	}
-	if filepath.IsAbs(value) {
+	if filepath.IsAbs(value) || strings.HasPrefix(value, "/") || isWindowsDrivePath(value) || isUNCPath(value) {
 		return true
 	}
 	return value == "~" || strings.HasPrefix(value, "~/") || strings.HasPrefix(value, "~\\") ||
 		strings.HasPrefix(value, "$HOME") || strings.HasPrefix(value, "${HOME}")
+}
+
+// lockfileFormatExitError builds the hard error for a corrupt or
+// unsupported lockfile. Unsupported versions need an APM upgrade, not a
+// lockfile regeneration.
+func lockfileFormatExitError(source, detail string, unsupportedVersion bool) error {
+	if unsupportedVersion {
+		return NewExitError(ExitGeneral, fmt.Sprintf("error: %s found UnsupportedLockfileVersionError: %s; upgrade apm to a version that supports this lockfile", source, detail))
+	}
+	return NewExitError(ExitGeneral, fmt.Sprintf("error: %s found LockfileFormatError: %s; run `apm install` to regenerate the lockfile", source, detail))
 }
 
 func isLoopbackHost(host string) bool {
@@ -296,29 +362,16 @@ func reportPortableFlags(stdout io.Writer, projectRoot, libraryPath string, mani
 		if dep.Git != nil || dep.Local == "" {
 			continue
 		}
-		resolved := expandPathLeadingHome(dep.Local)
-		if !filepath.IsAbs(resolved) {
-			resolved = filepath.Join(projectRoot, filepath.FromSlash(resolved))
-		}
-		if !isInOrUnderDir(libraryPath, resolved) {
-			if err := writeLine(stdout, fmt.Sprintf("local-only: %s", dep.Local)); err != nil {
+		if portable, _ := classifyLocalAPMPortability(projectRoot, localRawPath(dep)); !portable {
+			if err := writeLine(stdout, fmt.Sprintf("local-only: %s", localRawPath(dep))); err != nil {
 				return err
 			}
 		}
 	}
 	for _, dep := range manifest.Dependencies.MCP {
-		if isMachineBoundPath(dep.Command) {
-			if err := writeLine(stdout, fmt.Sprintf("machine-bound: mcp %s command %s", dep.Name, dep.Command)); err != nil {
+		if portable, reason := classifyMCPPortability(dep.Name, dep.Transport, dep.Command, dep.Args, dep.URL); !portable {
+			if err := writeLine(stdout, fmt.Sprintf("machine-bound: %s", reason)); err != nil {
 				return err
-			}
-			continue
-		}
-		for _, arg := range dep.Args {
-			if isMachineBoundPath(arg) {
-				if err := writeLine(stdout, fmt.Sprintf("machine-bound: mcp %s argument %s", dep.Name, arg)); err != nil {
-					return err
-				}
-				break
 			}
 		}
 	}

@@ -135,7 +135,7 @@ func loadManifestDocumentObserved(path string, metrics *manifestIOMetrics) (*man
 		metrics:  metrics,
 	}
 	d.reindex()
-	d.projection = projectManifest(document, d.dir())
+	d.projection = projectManifest(document, d.dir(), false)
 	return d, nil
 }
 
@@ -146,7 +146,7 @@ func (d *manifestDocument) dir() string {
 	return filepath.Dir(d.path)
 }
 
-func projectManifest(document *yaml.Node, manifestDir string) APMManifest {
+func projectManifest(document *yaml.Node, manifestDir string, projectUNC bool) APMManifest {
 	manifest := APMManifest{}
 	root, err := apmManifestMapping(document)
 	if err != nil {
@@ -163,7 +163,7 @@ func projectManifest(document *yaml.Node, manifestDir string) APMManifest {
 		normalizeAPMManifest(&manifest)
 		return manifest
 	}
-	manifest.Dependencies.APM = projectRawAPMDependencies(document, manifestDir)
+	manifest.Dependencies.APM = projectRawAPMDependencies(document, manifestDir, projectUNC)
 	if mcp := derefYAMLNode(mappingValue(dependencies, "mcp")); mcp != nil && mcp.Kind == yaml.SequenceNode {
 		for _, node := range mcp.Content {
 			resolved := derefYAMLNode(node)
@@ -176,7 +176,7 @@ func projectManifest(document *yaml.Node, manifestDir string) APMManifest {
 	return manifest
 }
 
-func projectRawAPMDependencies(document *yaml.Node, manifestDir string) []APMDependency {
+func projectRawAPMDependencies(document *yaml.Node, manifestDir string, projectUNC bool) []APMDependency {
 	root, err := apmManifestMapping(document)
 	if err != nil {
 		return nil
@@ -191,7 +191,7 @@ func projectRawAPMDependencies(document *yaml.Node, manifestDir string) []APMDep
 	}
 	result := make([]APMDependency, 0, len(apm.Content))
 	for _, node := range apm.Content {
-		if dependency, ok := projectAPMDependency(node, manifestDir); ok {
+		if dependency, ok := projectAPMDependency(node, manifestDir, projectUNC); ok {
 			result = append(result, dependency)
 		}
 	}
@@ -199,7 +199,7 @@ func projectRawAPMDependencies(document *yaml.Node, manifestDir string) []APMDep
 }
 
 func (d *manifestDocument) rawAPMDependencies() []APMDependency {
-	return projectRawAPMDependencies(d.document, d.dir())
+	return projectRawAPMDependencies(d.document, d.dir(), false)
 }
 
 type apmNodeClass int
@@ -213,9 +213,12 @@ const (
 	apmNodeMalformedGit
 )
 
-func inspectAPMNode(node *yaml.Node, manifestDir string) (APMDependency, apmNodeClass) {
+func inspectAPMNode(node *yaml.Node, manifestDir string, projectUNC bool) (APMDependency, apmNodeClass) {
 	if node.Kind == yaml.ScalarNode {
 		if node.Tag == "!!str" && isInstillReadableLocalPath(node.Value) {
+			return APMDependency{Local: node.Value}, apmNodeLocalScalar
+		}
+		if node.Tag == "!!str" && (isLibraryTokenPath(node.Value) || (projectUNC && isUNCPath(node.Value))) {
 			return APMDependency{Local: node.Value}, apmNodeLocalScalar
 		}
 		return APMDependency{}, apmNodeOpaque
@@ -254,7 +257,8 @@ func inspectAPMNode(node *yaml.Node, manifestDir string) (APMDependency, apmNode
 		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
 			return APMDependency{}, apmNodeMalformedLocal
 		}
-		if pathNode == nil || pathNode.Kind != yaml.ScalarNode || pathNode.Tag != "!!str" || !isExplicitLocalObjectPath(pathNode.Value) {
+		trimmedPath := strings.TrimSpace(pathNode.Value)
+		if pathNode == nil || pathNode.Kind != yaml.ScalarNode || pathNode.Tag != "!!str" || (!isExplicitLocalObjectPath(trimmedPath) && !isLibraryTokenPath(trimmedPath) && (!projectUNC || (!isUNCPath(trimmedPath) && !strings.HasPrefix(trimmedPath, "/")))) {
 			return APMDependency{}, apmNodeMalformedLocal
 		}
 		options := &LocalDependencyOptions{}
@@ -264,16 +268,18 @@ func inspectAPMNode(node *yaml.Node, manifestDir string) (APMDependency, apmNode
 		options.Extra = projectExtraFields(node, map[string]struct{}{
 			"path": {}, "alias": {}, "skills": {}, "targets": {},
 		})
-		return APMDependency{
-			Local:        resolveLocalObjectComparisonPath(pathNode.Value, manifestDir),
-			LocalOptions: options,
-		}, apmNodeLocalObject
+		resolved := resolveLocalObjectComparisonPath(pathNode.Value, manifestDir)
+		dependency := APMDependency{Local: resolved, LocalOptions: options}
+		if pathNode.Value != resolved {
+			dependency.RawLocal = pathNode.Value
+		}
+		return dependency, apmNodeLocalObject
 	}
 	return APMDependency{}, apmNodeOpaque
 }
 
-func projectAPMDependency(node *yaml.Node, manifestDir string) (APMDependency, bool) {
-	dependency, class := inspectAPMNode(node, manifestDir)
+func projectAPMDependency(node *yaml.Node, manifestDir string, projectUNC bool) (APMDependency, bool) {
+	dependency, class := inspectAPMNode(node, manifestDir, projectUNC)
 	switch class {
 	case apmNodeLocalScalar, apmNodeLocalObject, apmNodeGit:
 		return dependency, true
@@ -288,6 +294,11 @@ func isWindowsDrivePath(value string) bool {
 		return first >= 'A' && first <= 'Z' || first >= 'a' && first <= 'z'
 	}
 	return false
+}
+
+func isLibraryTokenPath(value string) bool {
+	value = strings.TrimSpace(value)
+	return strings.HasPrefix(value, "$LIBRARY") || strings.HasPrefix(value, "${LIBRARY}")
 }
 
 func isInstillReadableLocalPath(value string) bool {
@@ -920,7 +931,7 @@ func classifyAPMNode(node *yaml.Node, manifestDir string, ownership apmMutationO
 		}
 		return APMDependency{Local: node.Value}, true, ""
 	}
-	dependency, class := inspectAPMNode(node, manifestDir)
+	dependency, class := inspectAPMNode(node, manifestDir, false)
 	switch class {
 	case apmNodeMalformedGit:
 		return APMDependency{}, false, "contains an invalid Git dependency; provide non-empty scalar git and path values and an optional scalar ref"
@@ -958,7 +969,7 @@ func (d *manifestDocument) setAPMDependencyTargets(identities map[string]struct{
 	matches := make([]matchedNode, 0, len(identities))
 	if sequence != nil {
 		for index, node := range sequence.Content {
-			dep, ok := projectAPMDependency(node, manifestDir)
+			dep, ok := projectAPMDependency(node, manifestDir, false)
 			if !ok {
 				continue
 			}
@@ -1370,7 +1381,7 @@ func (d *manifestDocument) replaceAPM(desired []APMDependency, relocations map[s
 	retainedGit := make(map[string]struct{})
 	hasObjectForLocal := make(map[string]bool)
 	for _, node := range sequence.Content {
-		dependency, supported := projectAPMDependency(node, manifestDir)
+		dependency, supported := projectAPMDependency(node, manifestDir, false)
 		if supported {
 			if dependency.Git != nil {
 				key := dependency.stableIdentity()

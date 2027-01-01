@@ -390,3 +390,37 @@ func TestContractStatusPortablePassesInRepoAndPrivateGit(t *testing.T) {
 	_, err := ahq13Status(t, library, project, &ahq13Runner{}, true)
 	requireNoError(t, err)
 }
+
+func TestContractStatusLockfileFormatErrorTopLevelErrors(t *testing.T) {
+	t.Parallel()
+	library := createCatalogLibrary(t, catalogLibrarySeed{})
+	project := createAPMProject(t, APMManifest{})
+	runner := &ahq13Runner{auditJSON: `{"schema_version":1,"passed":false,"complete":true,"checks":[],"errors":[{"code":"LockfileFormatError","message":"apm.lock.yaml is malformed"}],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`}
+	_, err := ahq13Status(t, library, project, runner, false)
+	if err == nil {
+		t.Fatal("ProjectStatus() error = nil, want top-level LockfileFormatError hard error")
+	}
+	requireContains(t, ErrorMessage(err), "LockfileFormatError")
+	requireContains(t, ErrorMessage(err), "apm install")
+}
+
+func TestContractStatusLockfileExistsInvalidYAMLIsHardError(t *testing.T) {
+	t.Parallel()
+	library := createCatalogLibrary(t, catalogLibrarySeed{})
+	project := createAPMProject(t, APMManifest{})
+	runner := &ahq13Runner{auditJSON: `{"schema_version":1,"passed":false,"complete":true,"checks":[{"name":"lockfile-exists","passed":false,"message":"invalid deployment record","details":[]}],"summary":{"total":1,"passed":0,"failed":1,"warned":0,"not_run":0},"policy":{}}`}
+	_, err := ahq13Status(t, library, project, runner, false)
+	if err == nil {
+		t.Fatal("ProjectStatus() error = nil, want lockfile-exists invalid record hard error")
+	}
+	requireContains(t, ErrorMessage(err), "LockfileFormatError")
+}
+
+func TestContractStatusMissingLockfileIsInformational(t *testing.T) {
+	t.Parallel()
+	library := createCatalogLibrary(t, catalogLibrarySeed{})
+	project := createAPMProject(t, APMManifest{})
+	runner := &ahq13Runner{auditJSON: `{"schema_version":1,"passed":false,"complete":true,"checks":[{"name":"lockfile-exists","passed":false,"message":"lockfile not found","details":[]}],"summary":{"total":1,"passed":0,"failed":1,"warned":0,"not_run":0},"policy":{}}`}
+	_, err := ahq13Status(t, library, project, runner, false)
+	requireNoError(t, err)
+}

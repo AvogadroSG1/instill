@@ -612,3 +612,54 @@ func ahq12ReadIfExists(t *testing.T, path string) string {
 	}
 	return string(data)
 }
+
+func TestContractPickOverwritePreflightLockfileFormatErrorTopLevelErrors(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	project := overwriteTestProject(t, []byte("name: lockfile-test\nversion: 0.1.0\ntargets: [claude]\ndependencies:\n  apm: [../foreign]\n  mcp: []\n"))
+	runner := ahq12NewRunner(t, project.Root, library)
+	runner.auditQueue = [][]byte{[]byte(`{"schema_version":1,"passed":false,"complete":true,"checks":[],"errors":[{"code":"LockfileFormatError","message":"apm.lock.yaml is malformed"}],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0},"policy":{}}`)}
+	var output bytes.Buffer
+	err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project:     project,
+		LibraryPath: library,
+		Selection:   ProjectSelection{Skills: []string{"chosen-skill"}},
+		Runner:      runner.Run,
+		Stdout:      &output,
+	})
+	if err == nil {
+		t.Fatal("ApplyProjectSelection() = nil, want top-level LockfileFormatError abort")
+	}
+	if !strings.Contains(ErrorMessage(err), "LockfileFormatError") || !strings.Contains(ErrorMessage(err), "apm install") {
+		t.Fatalf("error = %q, want LockfileFormatError + apm install", ErrorMessage(err))
+	}
+	if runner.hasCall("install") {
+		t.Fatalf("runner calls = %#v, want no install before pre-flight abort", runner.calls)
+	}
+}
+
+func TestContractPickOverwritePreflightLockfileExistsInvalidYAML(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	project := overwriteTestProject(t, []byte("name: lockfile-test\nversion: 0.1.0\ntargets: [claude]\ndependencies:\n  apm: [../foreign]\n  mcp: []\n"))
+	runner := ahq12NewRunner(t, project.Root, library)
+	runner.auditQueue = [][]byte{[]byte(`{"schema_version":1,"passed":false,"complete":true,"checks":[{"name":"lockfile-exists","passed":false,"message":"bad","details":["invalid lockfile yaml"]}],"summary":{"total":1,"passed":0,"failed":1,"warned":0,"not_run":0},"policy":{}}`)}
+	var output bytes.Buffer
+	err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project:     project,
+		LibraryPath: library,
+		Selection:   ProjectSelection{Skills: []string{"chosen-skill"}},
+		Runner:      runner.Run,
+		Stdout:      &output,
+	})
+	if err == nil {
+		t.Fatal("ApplyProjectSelection() = nil, want lockfile-exists invalid YAML abort")
+	}
+	if !strings.Contains(ErrorMessage(err), "LockfileFormatError") {
+		t.Fatalf("error = %q, want LockfileFormatError", ErrorMessage(err))
+	}
+}

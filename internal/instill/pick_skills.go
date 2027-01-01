@@ -311,7 +311,7 @@ func syncAfterPick(ctx context.Context, held *heldLocks, opts SyncOptions, docum
 	manifest := document.projection
 	if rollback != nil {
 		// Read the final nodes, including target changes, without reopening apm.yml.
-		manifest = projectManifest(document.document, root)
+		manifest = projectManifest(document.document, root, false)
 	}
 	var mcpRollback contentSnapshot
 	err := releaseLibraryLock(ctx, held, opts.LibraryPath, root)
