@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -32,6 +34,7 @@ type PickTUIOptions struct {
 	LibraryPath string
 	InitialType LibraryType
 	Overwrite   bool
+	NoSync      bool
 	Targets     []string
 	TargetsSet  bool
 	Stdin       *os.File
@@ -61,9 +64,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 	if opts.Stdin == nil || !IsTerminal(opts.Stdin) {
 		return NewExitError(ExitEnvironment, "error: pick TUI requires a terminal")
 	}
-	if err := EnsureAPM(opts.Runner); err != nil {
-		return err
-	}
+	// Defer EnsureAPM to Pick so unchanged interactive picks make no APM calls.
 
 	states, err := loadPickTypeStates(opts.Project, opts.LibraryPath)
 	if err != nil {
@@ -132,7 +133,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 		if !ok {
 			return NewExitError(ExitGeneral, "error: invalid library type: "+string(state.typ))
 		}
-		selected := preserveHiddenSelections(previous.available, previous.selected, state.selected)
+		selected := state.selected
 		add, remove := selectionDiff(previous.selected, selected)
 		for _, name := range add {
 			entries = append(entries, PickEntry{Type: state.typ, Name: name})
@@ -140,13 +141,9 @@ func RunPickTUI(opts PickTUIOptions) error {
 		for _, name := range remove {
 			entries = append(entries, PickEntry{Type: state.typ, Name: name, Remove: true})
 		}
-		// Kept Library selections are auto-refreshed on every interactive
-		// Apply, across all types, even with zero adds/removes.
+		// Only refresh kept entries whose changes appeared in the review.
 		for _, name := range selected {
-			if !slices.Contains(previous.selected, name) {
-				continue
-			}
-			if !slices.Contains(state.available, name) {
+			if state.deltas[name] == "" || !slices.Contains(previous.selected, name) {
 				continue
 			}
 			entries = append(entries, PickEntry{Type: state.typ, Name: name})
@@ -190,6 +187,7 @@ func RunPickTUI(opts PickTUIOptions) error {
 		Stdin:       opts.Stdin,
 		Stderr:      opts.Stderr,
 		IsTTY:       opts.IsTTY,
+		NoSync:      opts.NoSync,
 	})
 }
 
@@ -355,19 +353,19 @@ func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overw
 	if !ok || !model.confirmed {
 		return nil, false, nil
 	}
-	model.saveCurrentItems()
+	if model.active {
+		model.saveCurrentItems()
+	}
 	return model.types, true, nil
 }
 
 func loadPickTypeStates(project Project, libraryPath string) ([]pickTypeState, error) {
-	manifest, err := ReadAPMManifest(project.ManifestPath)
+	doc, err := loadManifestDocument(project.ManifestPath)
 	if err != nil {
-		if _, statErr := os.Stat(project.ManifestPath); statErr != nil && os.IsNotExist(statErr) {
-			manifest = APMManifest{}
-		} else {
-			return nil, err
-		}
+		return nil, err
 	}
+	manifest := doc.projection
+	aliasedMCP := aliasedMCPDependencyNames(doc.document)
 
 	skills, plugins, err := loadTypedPackageCatalogs(libraryPath)
 	if err != nil {
@@ -406,12 +404,40 @@ func loadPickTypeStates(project Project, libraryPath string) ([]pickTypeState, e
 			selected:  selected,
 			entries:   entries,
 			badges:    pickBadges(typ, entries),
-			deltas:    pickRefreshDeltas(project.Root, libraryPath, typ, manifest, entries),
+			deltas:    pickRefreshDeltas(project.Root, libraryPath, typ, manifest, entries, aliasedMCP),
 		}
 		state.missing = missingSelections(state.available, state.selected)
 		states = append(states, state)
 	}
 	return states, nil
+}
+
+func aliasedMCPDependencyNames(document *yaml.Node) map[string]struct{} {
+	names := make(map[string]struct{})
+	if document == nil {
+		return names
+	}
+	root, err := apmManifestMapping(document)
+	if err != nil {
+		return names
+	}
+	dependencies := derefYAMLNode(mappingValue(root, "dependencies"))
+	if dependencies == nil || dependencies.Kind != yaml.MappingNode {
+		return names
+	}
+	mcp := derefYAMLNode(mappingValue(dependencies, "mcp"))
+	if mcp == nil || mcp.Kind != yaml.SequenceNode {
+		return names
+	}
+	for _, node := range mcp.Content {
+		if node.Kind != yaml.AliasNode {
+			continue
+		}
+		if dependency, ok := projectMCPDependency(derefYAMLNode(node)); ok && dependency.Name != "" {
+			names[dependency.Name] = struct{}{}
+		}
+	}
+	return names
 }
 
 func missingSelections(available []string, selected []string) []string {
@@ -445,7 +471,7 @@ func pickBadges(typ LibraryType, entries []CatalogEntry) map[string]string {
 	return badges
 }
 
-func pickRefreshDeltas(root string, libraryPath string, typ LibraryType, manifest APMManifest, entries []CatalogEntry) map[string]string {
+func pickRefreshDeltas(root string, libraryPath string, typ LibraryType, manifest APMManifest, entries []CatalogEntry, aliasedMCP map[string]struct{}) map[string]string {
 	deltas := make(map[string]string)
 	for _, entry := range entries {
 		switch typ {
@@ -474,6 +500,9 @@ func pickRefreshDeltas(root string, libraryPath string, typ LibraryType, manifes
 				}
 			}
 		case LibraryTypeMCP:
+			if _, aliased := aliasedMCP[entry.Name]; aliased {
+				continue
+			}
 			want := mcpDependencyFromCatalog(entry)
 			for _, have := range manifest.Dependencies.MCP {
 				if have.Name != entry.Name {
@@ -550,24 +579,76 @@ func apmDependencyDelta(have, want APMDependency) string {
 	return ""
 }
 
-// mcpDependencyDelta renders the field that actually differs between the
-// manifest entry and the catalog-built dependency. It returns "" when no
-// rendered field differs, so the caller emits no delta instead of an
-// identical "command args -> command args" rendering.
+// Show every change that Apply will make, without exposing credential values.
 func mcpDependencyDelta(have, want MCPDependency) string {
+	var changes []string
 	if have.Command != want.Command || !slices.Equal(have.Args, want.Args) {
-		return fmt.Sprintf("%s %s -> %s %s", have.Command, strings.Join(have.Args, " "), want.Command, strings.Join(want.Args, " "))
+		changes = append(changes, fmt.Sprintf("%s %s -> %s %s", have.Command, strings.Join(have.Args, " "), want.Command, strings.Join(want.Args, " ")))
 	}
 	if have.URL != want.URL {
-		return "url " + have.URL + " -> " + want.URL
+		changes = append(changes, "url "+have.URL+" -> "+want.URL)
 	}
 	if have.Transport != want.Transport {
-		return "transport " + have.Transport + " -> " + want.Transport
+		changes = append(changes, "transport "+have.Transport+" -> "+want.Transport)
 	}
 	if mcpDefaultEnabledFalse(have) != mcpDefaultEnabledFalse(want) {
-		return fmt.Sprintf("default_enabled %t -> %t", !mcpDefaultEnabledFalse(have), !mcpDefaultEnabledFalse(want))
+		changes = append(changes, fmt.Sprintf("default_enabled %t -> %t", !mcpDefaultEnabledFalse(have), !mcpDefaultEnabledFalse(want)))
 	}
-	return ""
+	if delta := stringMapDelta("env", have.Env, want.Env); delta != "" {
+		changes = append(changes, delta)
+	}
+	if delta := stringMapDelta("header", mcpHeadersMap(have), mcpHeadersMap(want)); delta != "" {
+		changes = append(changes, delta)
+	}
+	return strings.Join(changes, ", ")
+}
+
+func mcpHeadersMap(dep MCPDependency) map[string]string {
+	headers, _ := dep.Extra["headers"].(map[string]any)
+	out := make(map[string]string, len(headers))
+	for key, value := range headers {
+		out[key] = fmt.Sprintf("%v", value)
+	}
+	return out
+}
+
+func stringMapDelta(label string, have, want map[string]string) string {
+	keys := make([]string, 0, len(have)+len(want))
+	if len(have)+len(want) == 0 {
+		return ""
+	}
+	for key := range have {
+		keys = append(keys, key)
+	}
+	for key := range want {
+		if _, ok := have[key]; !ok {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		haveValue, haveOK := have[key]
+		wantValue, wantOK := want[key]
+		switch {
+		case haveOK && !wantOK:
+			parts = append(parts, label+" -"+key)
+		case !haveOK && wantOK:
+			parts = append(parts, label+" +"+key)
+		case haveValue != wantValue:
+			parts = append(parts, fmt.Sprintf("%s ~%s:%s->%s", label, key, redactSecretValue(haveValue), redactSecretValue(wantValue)))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+var pickerPlaceholder = regexp.MustCompile(`^\$\{(?:(?:env|input):)?[A-Za-z_][A-Za-z0-9_.-]*\}$`)
+
+func redactSecretValue(value string) string {
+	if pickerPlaceholder.MatchString(value) {
+		return value
+	}
+	return "<redacted>"
 }
 
 // formatExtraMap renders an inline Extra map deterministically (sorted
@@ -583,9 +664,42 @@ func formatExtraMap(extra map[string]any) string {
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
+		if strings.EqualFold(key, "env") || strings.EqualFold(key, "headers") {
+			parts = append(parts, key+"="+formatRedactedStringMap(extra[key]))
+			continue
+		}
 		parts = append(parts, key+"="+fmt.Sprintf("%v", extra[key]))
 	}
 	return strings.Join(parts, ",")
+}
+
+func formatRedactedStringMap(value any) string {
+	switch typed := value.(type) {
+	case map[string]string:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, key := range keys {
+			parts = append(parts, key+"="+redactSecretValue(typed[key]))
+		}
+		return strings.Join(parts, ",")
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, key := range keys {
+			parts = append(parts, key+"="+redactSecretValue(fmt.Sprintf("%v", typed[key])))
+		}
+		return strings.Join(parts, ",")
+	default:
+		return "<redacted>"
+	}
 }
 
 // formatLocalOptions renders a LocalDependencyOptions for the nil-vs-set
@@ -642,8 +756,11 @@ func currentProjectTypeSelection(project Project, libraryPath string, typ Librar
 		return ownedDependencyNames(manifest.Dependencies.APM, libraryPath, typ, entries), nil
 	case LibraryTypeMCP:
 		selected := make([]string, 0, len(manifest.Dependencies.MCP))
+		catalog := catalogEntriesByName(entries)
 		for _, dependency := range manifest.Dependencies.MCP {
-			selected = append(selected, dependency.Name)
+			if _, listed := catalog[dependency.Name]; listed || isSelfDefinedMCPDependency(dependency) {
+				selected = append(selected, dependency.Name)
+			}
 		}
 		return normalizeStringSlice(selected), nil
 	case LibraryTypeInstruction:
@@ -1061,7 +1178,9 @@ func (m *pickPickerModel) saveCurrentItems() {
 
 func (m pickPickerModel) itemModel() skillPickerModel {
 	state := m.currentState()
-	return newSkillPickerModelWithMeta(state.available, state.selected, state.missing, state.badges)
+	items := newSkillPickerModelWithMeta(state.available, state.selected, state.missing, state.badges)
+	items.overwrite = m.overwrite
+	return items
 }
 
 func pickTypeIndex(states []pickTypeState, typ LibraryType) int {
@@ -1080,21 +1199,6 @@ func pickStateByType(states []pickTypeState, typ LibraryType) (pickTypeState, bo
 		}
 	}
 	return pickTypeState{}, false
-}
-
-func preserveHiddenSelections(available []string, previous []string, selected []string) []string {
-	availableSet := make(map[string]struct{}, len(available))
-	for _, name := range normalizeStringSlice(available) {
-		availableSet[name] = struct{}{}
-	}
-	next := append([]string{}, selected...)
-	for _, name := range normalizeStringSlice(previous) {
-		if _, visible := availableSet[name]; visible {
-			continue
-		}
-		next = append(next, name)
-	}
-	return normalizeStringSlice(next)
 }
 
 func selectionDiff(previous []string, next []string) ([]string, []string) {
@@ -1153,6 +1257,7 @@ type skillPickerModel struct {
 	skills         []string
 	selected       map[string]bool
 	missing        map[string]bool
+	overwrite      bool
 	badges         map[string]string
 	categories     []string
 	tree           *categoryNode
@@ -1503,9 +1608,7 @@ func (m *skillPickerModel) toggleCurrent() {
 		cursor = m.searchCursor
 	}
 	skill := visible[cursor]
-	if m.missing[skill] {
-		// Library-owned selections missing from the Library stay pre-selected
-		// and cannot be unselected here; they are kept on Apply.
+	if m.overwrite && m.missing[skill] {
 		return
 	}
 	m.selected[skill] = !m.selected[skill]

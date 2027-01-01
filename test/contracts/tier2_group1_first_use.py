@@ -144,6 +144,58 @@ def check_overwrite_pty(binary: str, base: pathlib.Path, apm_bin: str, failures:
     expect(not managed.exists(), "overwrite wipes files inside managed wipe paths", failures)
 
 
+def check_incremental_alias_pty(binary: str, base: pathlib.Path, apm_bin: str, failures: list[str]) -> None:
+    from _common import PtySession
+
+    ws = make_workspace(base, "incremental-alias", apm_bin)
+    seed_skill(ws.lib, "docker", "Docker skill")
+    seed_mcp_stdio(ws.lib, "local-db", "sqlite-mcp", "Local database MCP")
+    expect(scan_library(ws, binary).returncode == 0, "incremental fixture scan succeeds", failures)
+    manifest = ws.proj / "apm.yml"
+    write_text(manifest, """name: project
+version: 0.1.0
+targets: [claude]
+x-server: &existing
+  name: local-db
+  transport: stdio
+  command: sqlite-mcp
+dependencies:
+  apm: []
+  mcp: [*existing]
+""")
+    env = ws.env()
+    env["PATH"] = str(failing_apm_shim(ws.root / "shim")) + os.pathsep + env["PATH"]
+    session = PtySession([binary, "pick", "--no-sync"], ws.proj, env)
+    expect(session.wait_for("Pick library type"), "incremental picker opens", failures)
+    session.send(b"\r")
+    expect(session.wait_for("Select skills"), "incremental picker opens skills", failures)
+    session.send(b" ")
+    session._pump(0.2)
+    session.send(b"\r")
+    session._pump(0.2)
+    session.send(b"a")
+    expect(session.wait_for("+ skill:docker"), "review shows the unrelated skill addition", failures)
+    session.send(b"\r")
+    rc, text = session.finish()
+    expect(rc == 0, f"interactive --no-sync keeps the MCP alias (rc={rc}): {text[-300:]}", failures)
+    result = manifest.read_text()
+    expect("docker" in result and "*existing" in result and "registry:" not in result,
+           "only the staged skill changes; the aliased MCP remains untouched", failures)
+
+    # Confirming a review with no changes must not even require APM on PATH.
+    env["PATH"] = str(ws.root / "empty-path")
+    before = snapshot_tree(ws.proj)
+    session = PtySession([binary, "pick"], ws.proj, env, timeout=8)
+    expect(session.wait_for("Pick library type", timeout=2), "unchanged picker opens offline", failures)
+    if session.proc.poll() is None:
+        session.send(b"a")
+        expect(session.wait_for("No staged changes"), "unchanged review is empty", failures)
+        session.send(b"\r")
+    rc, _ = session.finish()
+    expect(rc == 0 and snapshot_tree(ws.proj) == before,
+           "unchanged Apply needs no APM and preserves the project", failures)
+
+
 def check_first_pick_rollback(binary: str, base: pathlib.Path, apm_bin: str, failures: list[str]) -> None:
     ws = make_workspace(base, "rollback", apm_bin)
     seed_skill(ws.lib, "docker", "Docker skill")
@@ -196,6 +248,7 @@ def main() -> None:
         check_no_library(binary, base, apm_bin, failures)
         check_named_pick_four_types(binary, base, apm_bin, failures)
         check_overwrite_pty(binary, base, apm_bin, failures)
+        check_incremental_alias_pty(binary, base, apm_bin, failures)
         check_first_pick_rollback(binary, base, apm_bin, failures)
         check_portable_gate(binary, base, apm_bin, failures)
     finally:

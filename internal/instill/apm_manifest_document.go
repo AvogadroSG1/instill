@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -155,15 +158,16 @@ func projectManifest(document *yaml.Node, manifestDir string) APMManifest {
 	if xInstill := decodeXInstillProjection(mappingValue(root, "x-instill")); xInstill != nil {
 		manifest.XInstill = xInstill
 	}
-	dependencies := mappingValue(root, "dependencies")
+	dependencies := derefYAMLNode(mappingValue(root, "dependencies"))
 	if dependencies == nil || dependencies.Kind != yaml.MappingNode {
 		normalizeAPMManifest(&manifest)
 		return manifest
 	}
 	manifest.Dependencies.APM = projectRawAPMDependencies(document, manifestDir)
-	if mcp := mappingValue(dependencies, "mcp"); mcp != nil && mcp.Kind == yaml.SequenceNode {
+	if mcp := derefYAMLNode(mappingValue(dependencies, "mcp")); mcp != nil && mcp.Kind == yaml.SequenceNode {
 		for _, node := range mcp.Content {
-			if dependency, ok := projectMCPDependency(node); ok {
+			resolved := derefYAMLNode(node)
+			if dependency, ok := projectMCPDependency(resolved); ok {
 				manifest.Dependencies.MCP = append(manifest.Dependencies.MCP, dependency)
 			}
 		}
@@ -322,7 +326,7 @@ func resolveLocalObjectComparisonPath(raw string, manifestDir string) string {
 	return filepath.Clean(resolved)
 }
 func projectMCPDependency(node *yaml.Node) (MCPDependency, bool) {
-	if node.Kind != yaml.MappingNode {
+	if node == nil || node.Kind != yaml.MappingNode {
 		return MCPDependency{}, false
 	}
 	name := mappingValue(node, "name")
@@ -473,6 +477,7 @@ func derefYAMLNode(node *yaml.Node) *yaml.Node {
 }
 
 func decodeScalar(node *yaml.Node, destination *string) {
+	node = derefYAMLNode(node)
 	if node != nil && node.Kind == yaml.ScalarNode && node.Tag != "!!null" {
 		*destination = node.Value
 	}
@@ -495,15 +500,18 @@ func decodeStringSequence(node *yaml.Node, destination *[]string) {
 }
 
 func decodeStringMap(node *yaml.Node, destination *map[string]string) {
+	node = derefYAMLNode(node)
 	if node == nil || node.Kind != yaml.MappingNode {
 		return
 	}
 	values := make(map[string]string, len(node.Content)/2)
 	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Kind != yaml.ScalarNode || node.Content[i+1].Kind != yaml.ScalarNode {
+		keyNode := derefYAMLNode(node.Content[i])
+		valNode := derefYAMLNode(node.Content[i+1])
+		if keyNode == nil || valNode == nil || keyNode.Kind != yaml.ScalarNode || valNode.Kind != yaml.ScalarNode {
 			return
 		}
-		values[node.Content[i].Value] = node.Content[i+1].Value
+		values[keyNode.Value] = valNode.Value
 	}
 	*destination = values
 }
@@ -1176,8 +1184,32 @@ func (d *manifestDocument) reconcileGitNode(node *yaml.Node, wanted *GitDependen
 	return nil
 }
 
-func (d *manifestDocument) mutateMCP(desired []MCPDependency, ownedNames map[string]struct{}) error {
+// mcpOwnedEqual reports whether two MCP dependencies agree on every
+// field mutateMCP owns (see reconcileMCPNode), ignoring unowned Extra
+// fields. Nil and empty Args/Env are equivalent; a missing registry
+// is not equivalent to an explicit registry: false.
+func mcpOwnedEqual(have, want MCPDependency) bool {
+	if have.Name != want.Name || have.Transport != want.Transport || have.Command != want.Command || have.URL != want.URL {
+		return false
+	}
+	if !mcpRegistryEqual(have.Registry, want.Registry) {
+		return false
+	}
+	return slices.Equal(have.Args, want.Args) && maps.Equal(have.Env, want.Env) &&
+		reflect.DeepEqual(have.Extra["headers"], want.Extra["headers"]) &&
+		mcpDefaultEnabledFalse(have) == mcpDefaultEnabledFalse(want)
+}
 
+func mcpRegistryEqual(have, want any) bool {
+	haveBool, haveOK := have.(bool)
+	wantBool, wantOK := want.(bool)
+	if haveOK || wantOK {
+		return haveOK && wantOK && haveBool == wantBool
+	}
+	return have == nil && want == nil
+}
+
+func (d *manifestDocument) mutateMCP(desired []MCPDependency, ownedNames map[string]struct{}) error {
 	sequence, err := d.dependencySequence("mcp", len(desired) > 0)
 	if err != nil || sequence == nil {
 		return err
@@ -1186,12 +1218,15 @@ func (d *manifestDocument) mutateMCP(desired []MCPDependency, ownedNames map[str
 	for _, dependency := range desired {
 		desiredByName[dependency.Name] = dependency
 	}
-	seen := make(map[string]struct{})
+	// Resolve identities before editing anything. The raw node, not its
+	// projection, determines whether a requested change is safe.
+	seen := make(map[string]struct{}, len(sequence.Content))
 	for index, node := range sequence.Content {
-		if node.Kind != yaml.MappingNode {
+		resolved := derefYAMLNode(node)
+		if resolved == nil || resolved.Kind != yaml.MappingNode {
 			continue
 		}
-		name := mappingValue(node, "name")
+		name := mappingValue(resolved, "name")
 		if name == nil {
 			continue
 		}
@@ -1223,7 +1258,7 @@ func (d *manifestDocument) mutateMCP(desired []MCPDependency, ownedNames map[str
 		return nil
 	}
 	for _, node := range sequence.Content {
-		dependency, supported := projectMCPDependency(node)
+		dependency, supported := projectMCPDependency(derefYAMLNode(node))
 		if !supported {
 			nextContent = append(nextContent, node)
 			continue
@@ -1245,10 +1280,23 @@ func (d *manifestDocument) mutateMCP(desired []MCPDependency, ownedNames map[str
 			continue
 		}
 		matched[dependency.Name] = struct{}{}
-		if owned {
-			if err := d.reconcileMCPNode(node, wanted); err != nil {
-				return err
+		if !owned {
+			nextContent = append(nextContent, node)
+			continue
+		}
+		if node.Kind == yaml.AliasNode {
+			// Aliases are preserved raw: only a semantic no-op may pass
+			// through; any owned difference is an unsafe update.
+			if !mcpOwnedEqual(dependency, wanted) {
+				if err := d.checkMutation(node, node, "dependencies.mcp", "update MCP dependency"); err != nil {
+					return err
+				}
 			}
+			nextContent = append(nextContent, node)
+			continue
+		}
+		if err := d.reconcileMCPNode(node, wanted); err != nil {
+			return err
 		}
 		nextContent = append(nextContent, node)
 	}

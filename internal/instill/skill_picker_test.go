@@ -149,7 +149,7 @@ func TestPickRefreshDeltasShowsRefChangeForKeptSelection(t *testing.T) {
 
 	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRefreshedRemoteSHA}
 	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: otherRemoteSHA}}}}}
-	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry}, nil)
 	got, ok := deltas[entry.Name]
 	if !ok {
 		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
@@ -162,7 +162,7 @@ func TestPickRefreshDeltasOmitsUnchangedKeptGitSelection(t *testing.T) {
 
 	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
 	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref}}}}}
-	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry}, nil)
 	if _, ok := deltas[entry.Name]; ok {
 		t.Fatalf("deltas = %#v, want no entry for unchanged %q", deltas, entry.Name)
 	}
@@ -173,7 +173,7 @@ func TestPickRefreshDeltasShowsTargetsChangeForKeptGitSelection(t *testing.T) {
 
 	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
 	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref, Targets: []string{"claude-code"}}}}}}
-	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry}, nil)
 	got, ok := deltas[entry.Name]
 	if !ok {
 		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
@@ -186,7 +186,7 @@ func TestPickRefreshDeltasShowsAliasChangeForKeptGitSelection(t *testing.T) {
 
 	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
 	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref, Alias: "renamed"}}}}}
-	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry}, nil)
 	got, ok := deltas[entry.Name]
 	if !ok {
 		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
@@ -199,7 +199,7 @@ func TestPickRefreshDeltasShowsExtraChangeForKeptGitSelection(t *testing.T) {
 
 	entry := CatalogEntry{Type: LibraryTypeSkill, Name: "repo", Path: "skills/repo", Source: "git", Repository: "https://github.com/owner/repo.git", Ref: otherRemoteSHA}
 	manifest := APMManifest{Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: entry.Repository, Path: entry.Path, Ref: entry.Ref, Extra: map[string]any{"custom": "value"}}}}}}
-	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry})
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeSkill, manifest, []CatalogEntry{entry}, nil)
 	got, ok := deltas[entry.Name]
 	if !ok {
 		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
@@ -228,7 +228,7 @@ func TestPickRefreshDeltasShowsURLChangeForKeptMCPSelection(t *testing.T) {
 
 	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "github", Transport: "http", URL: "https://new.example.com/mcp"}
 	manifest := APMManifest{Dependencies: APMDependencies{MCP: []MCPDependency{{Name: entry.Name, Transport: entry.Transport, URL: "https://old.example.com/mcp"}}}}
-	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeMCP, manifest, []CatalogEntry{entry})
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeMCP, manifest, []CatalogEntry{entry}, nil)
 	got, ok := deltas[entry.Name]
 	if !ok {
 		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
@@ -241,7 +241,7 @@ func TestPickRefreshDeltasShowsTransportChangeForKeptMCPSelection(t *testing.T) 
 
 	entry := CatalogEntry{Type: LibraryTypeMCP, Name: "github", Transport: "http", Command: "github-mcp", Args: []string{"--stdio"}}
 	manifest := APMManifest{Dependencies: APMDependencies{MCP: []MCPDependency{{Name: entry.Name, Transport: "stdio", Command: entry.Command, Args: entry.Args}}}}
-	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeMCP, manifest, []CatalogEntry{entry})
+	deltas := pickRefreshDeltas(t.TempDir(), t.TempDir(), LibraryTypeMCP, manifest, []CatalogEntry{entry}, nil)
 	got, ok := deltas[entry.Name]
 	if !ok {
 		t.Fatalf("deltas = %#v, want entry for %q", deltas, entry.Name)
@@ -1011,20 +1011,6 @@ func TestSkillPickerDropsStaleManifestSkillsFromSelection(t *testing.T) {
 	}
 }
 
-func TestPreserveHiddenSelectionsKeepsInstalledItemsOutsideCatalog(t *testing.T) {
-	t.Parallel()
-
-	got := preserveHiddenSelections(
-		[]string{"visible"},
-		[]string{"visible", "hidden-installed"},
-		[]string{"visible"},
-	)
-
-	if !slices.Equal(got, []string{"visible", "hidden-installed"}) {
-		t.Fatalf("preserved selections = %#v, want hidden-installed and visible", got)
-	}
-}
-
 func TestSkillPickerCancelDoesNotApplySelection(t *testing.T) {
 	t.Parallel()
 
@@ -1469,7 +1455,7 @@ func TestPickPickerCleanCancelExitsImmediately(t *testing.T) {
 	}
 }
 
-func TestSkillPickerMissingEntriesArePreselectedAndUnselectable(t *testing.T) {
+func TestSkillPickerMissingEntriesArePreselectedAndToggleable(t *testing.T) {
 	t.Parallel()
 	model := newSkillPickerModelWithMeta([]string{"docker"}, []string{"docker", "gone"}, []string{"gone"}, nil)
 	if !model.selected["gone"] {
@@ -1482,8 +1468,88 @@ func TestSkillPickerMissingEntriesArePreselectedAndUnselectable(t *testing.T) {
 	model = updated.(skillPickerModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
 	model = updated.(skillPickerModel)
+	if model.selected["gone"] {
+		t.Fatal("missing entry was not unselected")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
+	model = updated.(skillPickerModel)
 	if !model.selected["gone"] {
-		t.Fatal("missing entry was unselected")
+		t.Fatal("missing entry was not reselected")
+	}
+}
+
+func TestSkillPickerMissingEntryToggleSurvivesSaveCurrentItems(t *testing.T) {
+	t.Parallel()
+	states := []pickTypeState{{typ: LibraryTypeSkill, available: []string{"docker"}, selected: []string{"docker", "gone"}, missing: []string{"gone"}}}
+	model := newPickPickerModel(states, LibraryTypeSkill, false, "")
+	model.items = newSkillPickerModelWithMeta([]string{"docker"}, []string{"docker", "gone"}, []string{"gone"}, nil)
+	updated, _ := model.items.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model.items = updated.(skillPickerModel)
+	updated, _ = model.items.Update(tea.KeyMsg{Type: tea.KeySpace})
+	model.items = updated.(skillPickerModel)
+	model.saveCurrentItems()
+	if slices.Contains(model.types[0].selected, "gone") {
+		t.Fatalf("deselected orphan restored by saveCurrentItems: %v", model.types[0].selected)
+	}
+}
+
+func TestMCPDependencyDeltaReportsEnvAndHeaderChangesRedacted(t *testing.T) {
+	t.Parallel()
+	have := MCPDependency{Name: "srv", Transport: "stdio", Registry: false, Command: "srv", Env: map[string]string{"MODE": "${MODE}", "OLD_KEY": "old-secret"}, Extra: map[string]any{"headers": map[string]any{"X-Env": "${TOKEN}", "X-Old": "old-secret"}}}
+	want := MCPDependency{Name: "srv", Transport: "stdio", Registry: false, Command: "srv", Env: map[string]string{"MODE": "literal-secret", "API_KEY": "${API_KEY}"}, Extra: map[string]any{"headers": map[string]any{"X-Env": "literal-secret", "Authorization": "Bearer ${TOKEN}"}}}
+	delta := mcpDependencyDelta(have, want)
+	for _, wantPart := range []string{"env +API_KEY", "env ~MODE:${MODE}-><redacted>", "env -OLD_KEY", "header +Authorization", "header ~X-Env:${TOKEN}-><redacted>", "header -X-Old"} {
+		if !strings.Contains(delta, wantPart) {
+			t.Fatalf("delta %q missing %q", delta, wantPart)
+		}
+	}
+	for _, secret := range []string{"literal-secret", "old-secret"} {
+		if strings.Contains(delta, secret) {
+			t.Fatalf("delta %q leaks %q", delta, secret)
+		}
+	}
+}
+
+func TestFormatExtraMapRedactsEnvAndHeaderValues(t *testing.T) {
+	t.Parallel()
+	got := formatExtraMap(map[string]any{"env": map[string]any{"API_KEY": "literal-secret", "MODE": "${MODE}"}, "headers": map[string]any{"Authorization": "Bearer literal-secret"}})
+	if strings.Contains(got, "literal-secret") {
+		t.Fatalf("formatExtraMap leaks secret: %s", got)
+	}
+	if !strings.Contains(got, "MODE=${MODE}") {
+		t.Fatalf("formatExtraMap dropped placeholder: %s", got)
+	}
+}
+
+func TestPickRefreshDeltasReportsNonAliasedMCPChange(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	library := createCatalogLibrary(t, catalogLibrarySeed{mcp: []CatalogEntry{{Name: "srv", Transport: "stdio", Command: "new-cmd"}}})
+	manifest := APMManifest{Dependencies: APMDependencies{MCP: []MCPDependency{{Name: "srv", Transport: "stdio", Registry: false, Command: "old-cmd"}}}}
+	entries, err := LoadCatalog(library, LibraryTypeMCP)
+	requireNoError(t, err)
+	deltas := pickRefreshDeltas(root, library, LibraryTypeMCP, manifest, entries, nil)
+	if deltas["srv"] == "" {
+		t.Fatalf("non-aliased changed MCP produced no delta: %v", deltas)
+	}
+}
+
+func TestLoadPickTypeStatesSkipsAliasedMCPDelta(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	library := createCatalogLibrary(t, catalogLibrarySeed{mcp: []CatalogEntry{{Name: "kept", Transport: "stdio", Command: "new-cmd"}, {Name: "other", Transport: "stdio", Command: "other"}}})
+	manifestPath := filepath.Join(root, "apm.yml")
+	requireNoError(t, os.WriteFile(manifestPath, []byte("name: project\nversion: 1.0.0\nx-server: &existing {name: kept, transport: stdio, command: node}\ndependencies:\n  mcp: [*existing]\n"), 0o644))
+	project := Project{Root: root, ManifestPath: manifestPath, SymlinkDir: filepath.Join(root, ".claude", "skills"), AgentsSymlinkDir: filepath.Join(root, ".agents", "skills")}
+	states, err := loadPickTypeStates(project, library)
+	requireNoError(t, err)
+	for _, state := range states {
+		if state.typ != LibraryTypeMCP {
+			continue
+		}
+		if _, ok := state.deltas["kept"]; ok {
+			t.Fatalf("loadPickTypeStates produced aliased MCP delta: %v", state.deltas)
+		}
 	}
 }
 

@@ -258,7 +258,14 @@ func pickLocked(ctx context.Context, held *heldLocks, opts PickOptions) error {
 		if err != nil {
 			return restoreOnError(err)
 		}
-		if err := document.mutateMCP(manifest.Dependencies.MCP, catalogEntryNamesSet(mcpCatalog)); err != nil {
+		owned := make(map[string]struct{}, len(names)+len(removes[LibraryTypeMCP]))
+		for _, name := range names {
+			owned[name] = struct{}{}
+		}
+		for _, name := range removes[LibraryTypeMCP] {
+			owned[name] = struct{}{}
+		}
+		if err := document.mutateMCP(manifest.Dependencies.MCP, owned); err != nil {
 			return restoreOnError(err)
 		}
 	}
@@ -928,7 +935,7 @@ func applyMCPPick(current []MCPDependency, entriesByName map[string]CatalogEntry
 		byName[name] = mcpDependencyFromCatalog(entry)
 	}
 	for _, name := range normalizeSkills(remove) {
-		if _, ok := entriesByName[name]; !ok {
+		if _, ok := entriesByName[name]; !ok && !isSelfDefinedMCPDependency(byName[name]) {
 			return nil, NewExitError(ExitGeneral, "error: unknown mcp: "+name)
 		}
 		delete(byName, name)
@@ -982,14 +989,6 @@ func mcpEnvironment(entries []string) map[string]string {
 		}
 	}
 	return environment
-}
-
-func catalogEntryNamesSet(entries []CatalogEntry) map[string]struct{} {
-	names := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
-		names[entry.Name] = struct{}{}
-	}
-	return names
 }
 
 func applyContentPick(projectRoot string, libraryPath string, entriesByName map[string]CatalogEntry, add []string, remove []string, typ LibraryType) error {

@@ -110,6 +110,7 @@ func newPickSkillsCommand(cfg commandConfig) *cobra.Command {
 				LibraryPath: libraryPath,
 				InitialType: typ,
 				Overwrite:   overwriteMode,
+				NoSync:      noSync,
 				Targets:     parseCSV(targetsCSV),
 				TargetsSet:  targetsFlagProvided,
 				Stdin:       cfg.stdin,
