@@ -150,3 +150,37 @@ func TestAddHooksCLIMalformedManifestExitsOneWhenTTY(t *testing.T) {
 		t.Fatalf("execute() = %d, want 1; stderr = %q", code, stderr.String())
 	}
 }
+
+func TestAddHooksHelpDocumentsTTYAndNonTTYNoOp(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := execute(commandConfig{
+		stdout: &stdout,
+		stderr: &stderr,
+		args:   []string{"add-hooks", "--help"},
+	})
+
+	if code != 0 {
+		t.Fatalf("execute() = %d, want 0; stderr = %q", code, stderr.String())
+	}
+	help := stdout.String()
+	for _, want := range []string{
+		".pi/extensions/instill-sync.ts",
+		".omp/extensions/instill-sync.ts",
+		".instill-extensions.json",
+		".claude/settings.json",
+		"TTY",
+		"no-op",
+	} {
+		if !strings.Contains(help, want) {
+			t.Fatalf("help = %q, want %q", help, want)
+		}
+	}
+	lower := strings.ToLower(help)
+	if !strings.Contains(lower, "not a tty") && !strings.Contains(lower, "non-tty") {
+		t.Fatalf("help = %q, want non-TTY condition", help)
+	}
+	if !strings.Contains(lower, "exits 0 silently") {
+		t.Fatalf("help = %q, want silent exit 0", help)
+	}
+}

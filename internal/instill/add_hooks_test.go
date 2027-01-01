@@ -77,3 +77,92 @@ func TestAddHooksPreservesOtherLedgerEntries(t *testing.T) {
 		t.Fatalf("ledger entries = %#v, want demo and generated entries", ledger.Entries)
 	}
 }
+
+func TestGeneratedExtensionContentUsesNonBlockingNodeChildProcess(t *testing.T) {
+	t.Parallel()
+
+	for _, harness := range []string{"pi", "omp"} {
+		content := string(generatedExtensionContent(harness))
+		for _, want := range []string{
+			`import { spawn } from "node:child_process";`,
+			`pi.on("session_start", (_event, ctx) => {`,
+			`const SYNC_IN_FLIGHT_KEY = Symbol.for("instill.sync.inFlight");`,
+			`if (globalThis[SYNC_IN_FLIGHT_KEY]) return;`,
+			`globalThis[SYNC_IN_FLIGHT_KEY] = true;`,
+			`globalThis[SYNC_IN_FLIGHT_KEY] = false;`,
+			`function notify(ctx, message) {
+  try {
+    if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {`,
+			`spawn("instill", ["sync"], { stdio: "ignore", detached: typeof process !== "undefined" && process.platform !== "win32" })`,
+			`if (typeof child.unref === "function") child.unref();`,
+			`const SYNC_TIMEOUT_MS = 120000;`,
+			`child.kill("SIGKILL")`,
+			`process.once("exit", onExit)`,
+			`process.removeListener("exit", onExit)`,
+			`typeof process !== "undefined" && typeof process.once === "function"`,
+			`detached: typeof process !== "undefined" && process.platform !== "win32"`,
+			`process.kill(-child.pid, "SIGKILL")`,
+			`process.once("SIGTERM", onTerm)`,
+			`process.once("SIGINT", onInt)`,
+			`process.prependOnceListener("SIGTERM", onTerm)`,
+			`process.prependOnceListener("SIGINT", onInt)`,
+			`typeof process.prependOnceListener === "function"`,
+			`child.on("close", (code, signal) => {
+      if (settled) return;
+      killChild();
+      settled = true;`,
+			`let signalHandled = false;`,
+			`signalHandled = true;`,
+			`const keepFirst = (sig, fn) => {`,
+			`if (settled || signalHandled || typeof process === "undefined") return;`,
+			`const list = process.listeners(sig);`,
+			`if (list.length <= 1 || list[0] === fn) return;`,
+			`process.removeListener(sig, fn);`,
+			`process.prependOnceListener(sig, fn);`,
+			`queueMicrotask(() => keepFirst("SIGTERM", onTerm));`,
+			`queueMicrotask(() => keepFirst("SIGINT", onInt));`,
+			`queueMicrotask(() => keepFirst("exit", onExit));`,
+			`process.prependOnceListener("exit", onExit)`,
+			`const wrappedExit = origExit ? function (...args) {`,
+			`process.exit = wrappedExit;`,
+			`if (process.exit === wrappedExit) {`,
+			`process.exit = origExit;`,
+			`process.on("newListener", onNewListener)`,
+			`process.removeListener("newListener", onNewListener)`,
+			`typeof process !== "undefined" && typeof process.listenerCount === "function" && process.listenerCount("SIGTERM") === 0`,
+			`typeof process !== "undefined" && typeof process.listenerCount === "function" && process.listenerCount("SIGINT") === 0`,
+			`process.removeListener("SIGTERM", onTerm)`,
+			`process.removeListener("SIGINT", onInt)`,
+			`process.listenerCount("SIGTERM") === 0`,
+			`process.listenerCount("SIGINT") === 0`,
+			`child.on("error",`,
+			`child.on("close", (code, signal) =>`,
+			`ctx && ctx.ui && typeof ctx.ui.notify === "function"`,
+			`ctx.ui.notify(message, "warning")`,
+			`instill sync failed (exit " + code + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.`,
+			`instill sync skipped: instill may be offline, not installed, or missing from PATH. Continuing without sync.`,
+		} {
+			requireContains(t, content, want)
+		}
+		requireNotContains(t, content, "Bun.spawn")
+		requireNotContains(t, content, `pi.on("session_start", async`)
+		requireNotContains(t, content, "await proc.exited")
+		if harness == "pi" {
+			requireContains(t, content, "pi --approve")
+			requireContains(t, content, "/trust")
+		} else {
+			requireNotContains(t, content, "pi --approve")
+			requireNotContains(t, content, "/trust")
+		}
+	}
+}
+
+func TestGeneratedExtensionContentDeterministic(t *testing.T) {
+	t.Parallel()
+
+	for _, harness := range []string{"pi", "omp"} {
+		if !bytes.Equal(generatedExtensionContent(harness), generatedExtensionContent(harness)) {
+			t.Fatalf("generatedExtensionContent(%q) is not deterministic", harness)
+		}
+	}
+}

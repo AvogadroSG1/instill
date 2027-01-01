@@ -72,7 +72,8 @@ func TestContractAddHooksPiGeneratesManagedExtension(t *testing.T) {
 	requireContains(t, content, "pi --approve")
 	requireContains(t, content, "/trust")
 	requireContains(t, content, "timeout")
-	requireNotContains(t, content, "import ")
+	requireContains(t, content, `import { spawn } from "node:child_process"`)
+	requireNotContains(t, content, "Bun.spawn")
 	requireNotContains(t, content, "require(")
 
 	paths := ahq11LedgerPaths(t, project.Root, "pi")

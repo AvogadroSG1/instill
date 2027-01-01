@@ -219,32 +219,167 @@ const piInstillSyncExtension = `// Managed by instill add-hooks. Do not edit by 
 //
 // Fail-soft: sync failures are reported with ctx.ui.notify and never
 // block the session. A missing instill binary, no network (offline),
-// or a PATH problem all surface the same way.
+// or a PATH problem all surface the same way. The sync is bounded by
+// a timeout so a hung child cannot stall the harness.
+
+import { spawn } from "node:child_process";
 
 const SYNC_TIMEOUT_MS = 120000;
 
+const SYNC_IN_FLIGHT_KEY = Symbol.for("instill.sync.inFlight");
+
 export default function (pi) {
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
+    if (globalThis[SYNC_IN_FLIGHT_KEY]) return;
+    globalThis[SYNC_IN_FLIGHT_KEY] = true;
+    let child;
     try {
-      const proc = Bun.spawn(["instill", "sync"], {
-        timeout: SYNC_TIMEOUT_MS,
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      const code = await proc.exited;
-      if (code !== 0) {
-        notify(ctx, "instill sync failed (exit " + code + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
-      }
-    } catch (err) {
+      child = spawn("instill", ["sync"], { stdio: "ignore", detached: typeof process !== "undefined" && process.platform !== "win32" });
+    } catch {
+      globalThis[SYNC_IN_FLIGHT_KEY] = false;
       notify(ctx, "instill sync skipped: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+      return;
     }
+    if (typeof child.unref === "function") child.unref();
+    let settled = false;
+    let timedOut = false;
+    let signalHandled = false;
+    const killChild = () => {
+      if (settled) return;
+      if (typeof process !== "undefined" && process.platform !== "win32" && typeof child.pid === "number") {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {}
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      killChild();
+    }, SYNC_TIMEOUT_MS);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    const onExit = () => {
+      signalHandled = true;
+      killChild();
+    };
+    const onTerm = () => {
+      signalHandled = true;
+      killChild();
+      if (typeof process !== "undefined" && typeof process.listenerCount === "function" && process.listenerCount("SIGTERM") === 0) {
+        try {
+          process.kill(process.pid, "SIGTERM");
+        } catch {}
+      }
+    };
+    const onInt = () => {
+      signalHandled = true;
+      killChild();
+      if (typeof process !== "undefined" && typeof process.listenerCount === "function" && process.listenerCount("SIGINT") === 0) {
+        try {
+          process.kill(process.pid, "SIGINT");
+        } catch {}
+      }
+    };
+    const keepFirst = (sig, fn) => {
+      if (settled || signalHandled || typeof process === "undefined") return;
+      if (typeof process.listeners === "function") {
+        const list = process.listeners(sig);
+        if (list.length <= 1 || list[0] === fn) return;
+      }
+      if (typeof process.removeListener === "function" && typeof process.prependOnceListener === "function") {
+        process.removeListener(sig, fn);
+        process.prependOnceListener(sig, fn);
+      }
+    };
+    const onNewListener = (event, listener) => {
+      if (event === "SIGTERM" && listener !== onTerm) {
+        queueMicrotask(() => keepFirst("SIGTERM", onTerm));
+      } else if (event === "SIGINT" && listener !== onInt) {
+        queueMicrotask(() => keepFirst("SIGINT", onInt));
+      } else if (event === "exit" && listener !== onExit) {
+        queueMicrotask(() => keepFirst("exit", onExit));
+      }
+    };
+    const origExit = typeof process !== "undefined" && typeof process.exit === "function" ? process.exit : null;
+    const wrappedExit = origExit ? function (...args) {
+      signalHandled = true;
+      killChild();
+      return origExit.apply(process, args);
+    } : null;
+    if (wrappedExit) {
+      try {
+        process.exit = wrappedExit;
+      } catch {}
+    }
+    const cleanupListeners = () => {
+      if (wrappedExit) {
+        try {
+          if (process.exit === wrappedExit) {
+            process.exit = origExit;
+          }
+        } catch {}
+      }
+      if (typeof process !== "undefined" && typeof process.removeListener === "function") {
+        process.removeListener("exit", onExit);
+        process.removeListener("SIGTERM", onTerm);
+        process.removeListener("SIGINT", onInt);
+        process.removeListener("newListener", onNewListener);
+      }
+    };
+    if (typeof process !== "undefined" && typeof process.once === "function") {
+      if (typeof process.on === "function") {
+        process.on("newListener", onNewListener);
+      }
+      if (typeof process.prependOnceListener === "function") {
+        process.prependOnceListener("exit", onExit);
+        process.prependOnceListener("SIGTERM", onTerm);
+        process.prependOnceListener("SIGINT", onInt);
+      } else {
+        process.once("exit", onExit);
+        process.once("SIGTERM", onTerm);
+        process.once("SIGINT", onInt);
+      }
+    }
+    child.on("error", () => {
+      if (settled) return;
+      settled = true;
+      globalThis[SYNC_IN_FLIGHT_KEY] = false;
+      clearTimeout(timer);
+      cleanupListeners();
+      notify(ctx, "instill sync skipped: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+    });
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      killChild();
+      settled = true;
+      globalThis[SYNC_IN_FLIGHT_KEY] = false;
+      clearTimeout(timer);
+      cleanupListeners();
+      if (timedOut) {
+        notify(ctx, "instill sync timed out after " + SYNC_TIMEOUT_MS + "ms: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+      } else if (code !== 0) {
+        if (code === null) {
+          notify(ctx, "instill sync failed (signal " + signal + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+        } else {
+          notify(ctx, "instill sync failed (exit " + code + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+        }
+      }
+    });
   });
 }
 
 function notify(ctx, message) {
-  if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
-    ctx.ui.notify(message, "warning");
-  }
+  try {
+    if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
+      ctx.ui.notify(message, "warning");
+    }
+  } catch {}
 }
 `
 
@@ -258,29 +393,163 @@ const ompInstillSyncExtension = `// Managed by instill add-hooks. Do not edit by
 // block the session. A missing instill binary, no network (offline),
 // or a PATH problem all surface the same way.
 
+import { spawn } from "node:child_process";
+
 const SYNC_TIMEOUT_MS = 120000;
 
+const SYNC_IN_FLIGHT_KEY = Symbol.for("instill.sync.inFlight");
+
 export default function (pi) {
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
+    if (globalThis[SYNC_IN_FLIGHT_KEY]) return;
+    globalThis[SYNC_IN_FLIGHT_KEY] = true;
+    let child;
     try {
-      const proc = Bun.spawn(["instill", "sync"], {
-        timeout: SYNC_TIMEOUT_MS,
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      const code = await proc.exited;
-      if (code !== 0) {
-        notify(ctx, "instill sync failed (exit " + code + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
-      }
-    } catch (err) {
+      child = spawn("instill", ["sync"], { stdio: "ignore", detached: typeof process !== "undefined" && process.platform !== "win32" });
+    } catch {
+      globalThis[SYNC_IN_FLIGHT_KEY] = false;
       notify(ctx, "instill sync skipped: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+      return;
     }
+    if (typeof child.unref === "function") child.unref();
+    let settled = false;
+    let timedOut = false;
+    let signalHandled = false;
+    const killChild = () => {
+      if (settled) return;
+      if (typeof process !== "undefined" && process.platform !== "win32" && typeof child.pid === "number") {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {}
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      killChild();
+    }, SYNC_TIMEOUT_MS);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    const onExit = () => {
+      signalHandled = true;
+      killChild();
+    };
+    const onTerm = () => {
+      signalHandled = true;
+      killChild();
+      if (typeof process !== "undefined" && typeof process.listenerCount === "function" && process.listenerCount("SIGTERM") === 0) {
+        try {
+          process.kill(process.pid, "SIGTERM");
+        } catch {}
+      }
+    };
+    const onInt = () => {
+      signalHandled = true;
+      killChild();
+      if (typeof process !== "undefined" && typeof process.listenerCount === "function" && process.listenerCount("SIGINT") === 0) {
+        try {
+          process.kill(process.pid, "SIGINT");
+        } catch {}
+      }
+    };
+    const keepFirst = (sig, fn) => {
+      if (settled || signalHandled || typeof process === "undefined") return;
+      if (typeof process.listeners === "function") {
+        const list = process.listeners(sig);
+        if (list.length <= 1 || list[0] === fn) return;
+      }
+      if (typeof process.removeListener === "function" && typeof process.prependOnceListener === "function") {
+        process.removeListener(sig, fn);
+        process.prependOnceListener(sig, fn);
+      }
+    };
+    const onNewListener = (event, listener) => {
+      if (event === "SIGTERM" && listener !== onTerm) {
+        queueMicrotask(() => keepFirst("SIGTERM", onTerm));
+      } else if (event === "SIGINT" && listener !== onInt) {
+        queueMicrotask(() => keepFirst("SIGINT", onInt));
+      } else if (event === "exit" && listener !== onExit) {
+        queueMicrotask(() => keepFirst("exit", onExit));
+      }
+    };
+    const origExit = typeof process !== "undefined" && typeof process.exit === "function" ? process.exit : null;
+    const wrappedExit = origExit ? function (...args) {
+      signalHandled = true;
+      killChild();
+      return origExit.apply(process, args);
+    } : null;
+    if (wrappedExit) {
+      try {
+        process.exit = wrappedExit;
+      } catch {}
+    }
+    const cleanupListeners = () => {
+      if (wrappedExit) {
+        try {
+          if (process.exit === wrappedExit) {
+            process.exit = origExit;
+          }
+        } catch {}
+      }
+      if (typeof process !== "undefined" && typeof process.removeListener === "function") {
+        process.removeListener("exit", onExit);
+        process.removeListener("SIGTERM", onTerm);
+        process.removeListener("SIGINT", onInt);
+        process.removeListener("newListener", onNewListener);
+      }
+    };
+    if (typeof process !== "undefined" && typeof process.once === "function") {
+      if (typeof process.on === "function") {
+        process.on("newListener", onNewListener);
+      }
+      if (typeof process.prependOnceListener === "function") {
+        process.prependOnceListener("exit", onExit);
+        process.prependOnceListener("SIGTERM", onTerm);
+        process.prependOnceListener("SIGINT", onInt);
+      } else {
+        process.once("exit", onExit);
+        process.once("SIGTERM", onTerm);
+        process.once("SIGINT", onInt);
+      }
+    }
+    child.on("error", () => {
+      if (settled) return;
+      settled = true;
+      globalThis[SYNC_IN_FLIGHT_KEY] = false;
+      clearTimeout(timer);
+      cleanupListeners();
+      notify(ctx, "instill sync skipped: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+    });
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      killChild();
+      settled = true;
+      globalThis[SYNC_IN_FLIGHT_KEY] = false;
+      clearTimeout(timer);
+      cleanupListeners();
+      if (timedOut) {
+        notify(ctx, "instill sync timed out after " + SYNC_TIMEOUT_MS + "ms: instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+      } else if (code !== 0) {
+        if (code === null) {
+          notify(ctx, "instill sync failed (signal " + signal + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+        } else {
+          notify(ctx, "instill sync failed (exit " + code + "): instill may be offline, not installed, or missing from PATH. Continuing without sync.");
+        }
+      }
+    });
   });
 }
 
 function notify(ctx, message) {
-  if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
-    ctx.ui.notify(message, "warning");
-  }
+  try {
+    if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
+      ctx.ui.notify(message, "warning");
+    }
+  } catch {}
 }
 `
