@@ -115,6 +115,13 @@ func UpdateRemoteSkill(ctx context.Context, root, name string, runner CommandRun
 			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) {
 				return nil
 			}
+			pluginEntries, err := LoadCatalog(root, LibraryTypePlugin)
+			if err != nil {
+				return err
+			}
+			if err := requireNoCrossTypeGitCollision([]CatalogEntry{updated}, pluginEntries, LibraryTypePlugin); err != nil {
+				return err
+			}
 			lockedEntries[lockedIndex] = updated
 			return writeCatalogLocked(ctx, held, root, LibraryTypeSkill, lockedEntries)
 		})

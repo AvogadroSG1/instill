@@ -338,6 +338,7 @@ func TestLibraryAddCodexPluginMarketplace(t *testing.T) {
 	runner := cliMarketplaceRunner(t, cliRemoteSHA, map[string]string{
 		".agents/plugins/marketplace.json":        `{"name":"stack","plugins":[{"name":"stack","source":{"source":"local","path":"./plugins/stack"}}]}`,
 		"plugins/stack/.codex-plugin/plugin.json": `{"name":"stack","description":"Stack plugin"}`,
+		"plugins/stack/SKILL.md":                  "---\nname: stack\n---\n",
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -381,6 +382,7 @@ func TestLibraryAddMarketplaceRequiresFormatWhenBothIndexesExist(t *testing.T) {
 		"plugins/claude/.claude-plugin/plugin.json": `{"name":"claude"}`,
 		".agents/plugins/marketplace.json":          `{"name":"codex-mkt","plugins":[{"name":"codex","source":{"source":"local","path":"./plugins/codex"}}]}`,
 		"plugins/codex/.codex-plugin/plugin.json":   `{"name":"codex"}`,
+		"plugins/codex/SKILL.md":                    "---\nname: codex\n---\n",
 	})
 
 	var stdout, stderr bytes.Buffer

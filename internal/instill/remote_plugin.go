@@ -120,6 +120,13 @@ func UpdateRemotePlugin(ctx context.Context, root, name string, runner CommandRu
 			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) {
 				return nil
 			}
+			skillEntries, err := LoadCatalog(root, LibraryTypeSkill)
+			if err != nil {
+				return err
+			}
+			if err := requireNoCrossTypeGitCollision([]CatalogEntry{updated}, skillEntries, LibraryTypeSkill); err != nil {
+				return err
+			}
 			lockedEntries[lockedIndex] = updated
 			return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, lockedEntries)
 		})
@@ -293,9 +300,9 @@ func isCanonicalRemotePlugin(entry CatalogEntry) bool {
 	}
 	if entry.MarketplaceFormat != "" {
 		// Marketplace-sourced git pins carry <marketplace>/<plugin> names.
-		return validMarketplaceName(entry.Category) &&
-			strings.HasPrefix(entry.Name, entry.Category+"/") &&
-			validMarketplacePluginName(strings.TrimPrefix(entry.Name, entry.Category+"/")) &&
+		// Category is user-curated and may differ from the marketplace name.
+		prefix, rest, ok := strings.Cut(entry.Name, "/")
+		return ok && validMarketplaceName(prefix) && validMarketplacePluginName(rest) &&
 			isCanonicalRemotePluginPath(entry.Path)
 	}
 	return lastPathSegment(parsed.repoPath) == entry.Name && isCanonicalRemotePluginPath(entry.Path)

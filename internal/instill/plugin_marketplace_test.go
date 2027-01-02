@@ -160,9 +160,10 @@ func TestAddCodexPluginMarketplaceSupportsManifestLayouts(t *testing.T) {
 			wantDesc:     "portable",
 		},
 		{
-			name: "compatibility manifest",
+			name: "compatibility manifest with SKILL.md",
 			pluginFiles: map[string]string{
 				"plugins/plugin/.codex-plugin/plugin.json": `{"name":"plugin","description":"compat"}`,
+				"plugins/plugin/SKILL.md":                  "---\nname: plugin\n---\n",
 			},
 			wantManifest: ".codex-plugin/plugin.json",
 			wantDesc:     "compat",
@@ -212,6 +213,7 @@ func TestAddCodexPluginMarketplaceSkipsExternalSources(t *testing.T) {
 			`{"name":"external","source":{"source":"github","repo":"owner/external"}},` +
 			`{"name":"local","source":{"source":"local","path":"./plugins/local"}}]}`,
 		"plugins/local/.codex-plugin/plugin.json": `{"name":"local"}`,
+		"plugins/local/SKILL.md":                  "---\nname: local\n---\n",
 	}
 	var stdout bytes.Buffer
 	requireNoError(t, AddPluginMarketplace(context.Background(), PluginMarketplaceOptions{
@@ -236,6 +238,7 @@ func TestAddCodexPluginMarketplaceSkipsConflictingManifests(t *testing.T) {
 		"plugins/conflict/plugin.json":               `{"name":"conflict"}`,
 		"plugins/conflict/.codex-plugin/plugin.json": `{"name":"different"}`,
 		"plugins/valid/.codex-plugin/plugin.json":    `{"name":"valid"}`,
+		"plugins/valid/SKILL.md":                     "---\nname: valid\n---\n",
 	}
 	var stdout bytes.Buffer
 	requireNoError(t, AddPluginMarketplace(context.Background(), PluginMarketplaceOptions{
@@ -433,6 +436,7 @@ func TestUpdateCodexPluginMarketplaceUsesStoredFormat(t *testing.T) {
 	initialFiles := map[string]string{
 		".agents/plugins/marketplace.json":        `{"name":"codex-mkt","plugins":[{"name":"stack","source":{"source":"local","path":"./plugins/stack"}}]}`,
 		"plugins/stack/.codex-plugin/plugin.json": `{"name":"stack","description":"old"}`,
+		"plugins/stack/SKILL.md":                  "---\nname: stack\n---\n",
 	}
 	requireNoError(t, AddPluginMarketplace(context.Background(), PluginMarketplaceOptions{
 		LibraryPath: root,

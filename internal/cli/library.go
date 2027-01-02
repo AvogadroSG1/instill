@@ -142,7 +142,7 @@ func newLibraryUpdateCommand(cfg commandConfig) *cobra.Command {
 				return err
 			}
 			if all {
-				return instill.UpdateAllLibrary(cmd.Context(), libraryPath, cfg.runner, options, confirm)
+				return instill.UpdateAllLibrary(cmd.Context(), libraryPath, cfg.runner, options, confirm, cfg.stdout)
 			}
 			if typ == "" {
 				return instill.NewExitError(instill.ExitGeneral, "error: required flag(s) \"type\" not set")
@@ -288,7 +288,7 @@ func newLibraryUpdatePluginMarketplaceCommand(cfg commandConfig) *cobra.Command 
 			if err != nil {
 				return err
 			}
-			return instill.UpdatePluginMarketplaceWithOptions(cmd.Context(), libraryPath, args[0], cfg.runner, options, confirm)
+			return instill.UpdatePluginMarketplaceWithOptions(cmd.Context(), libraryPath, args[0], cfg.runner, options, confirm, cfg.stdout)
 		},
 	}
 	command.Flags().StringVar(&ref, "ref", "", "branch, tag, or 40-character commit SHA to resolve instead of the default branch")

@@ -386,6 +386,161 @@ def check_kxn7_branch_tracking_ancestry_and_multicommit(
             failures,
         )
         expect(snapshot_tree(ws.lib) == before_deleted, "failed deleted-branch update leaves library untouched", failures)
+
+
+def check_kxn8_marketplace_skill_repo_and_cross_type(
+    binary: str, base: pathlib.Path, apm_bin: str, failures: list[str]
+) -> None:
+    # 1. Recategorizing a marketplace plugin preserves atomic membership & curated category across update
+    ws_cat = make_workspace(base, "kxn8-mkt-cat", apm_bin)
+    fix_cat = base / "kxn8-mkt-cat-repos"
+    with GitDaemon(fix_cat / "repos") as daemon:
+        work, _sha1 = build_marketplace(fix_cat, daemon)
+        add_res = ws_cat.run(binary, "library", "add", "plugin-marketplace", daemon.url("mkt"))
+        expect(add_res.returncode == 0, f"kxn8 mkt add succeeds: {add_res.stdout}{add_res.stderr}", failures)
+        import csv
+        cat_path = ws_cat.lib / "plugins" / "catalog.csv"
+        with cat_path.open(newline="") as fh:
+            raw_rows = list(csv.reader(fh))
+        cat_idx = raw_rows[0].index("category")
+        name_idx = raw_rows[0].index("name")
+        for row in raw_rows[1:]:
+            if row[name_idx] == "acme/docker":
+                row[cat_idx] = "containers"
+        with cat_path.open("w", newline="") as fh:
+            writer = csv.writer(fh, lineterminator="\n")
+            writer.writerows(raw_rows)
+        write_text(
+            work / "plugins" / "docker" / ".claude-plugin" / "plugin.json",
+            json.dumps({"name": "docker", "version": "2.0.0", "description": "Docker plugin v2"}),
+        )
+        sha2 = commit_all(work, "v2: bump docker plugin")
+        push_origin(work)
+        upd = ws_cat.run(binary, "library", "update", "--all", "--yes")
+        expect(upd.returncode == 0, f"kxn8 mkt update --all succeeds: {upd.stdout}{upd.stderr}", failures)
+        rows = {r["name"]: r for r in read_csv_rows(cat_path)}
+        expect("acme/docker" in rows, "kxn8 recategorized acme/docker survives marketplace update", failures)
+        if "acme/docker" in rows:
+            expect(
+                rows["acme/docker"]["ref"] == sha2,
+                f"kxn8 recategorized acme/docker updated to v2 sha (got {rows['acme/docker']['ref']!r}, want {sha2!r})",
+                failures,
+            )
+            expect(
+                rows["acme/docker"]["category"] == "containers",
+                f"kxn8 curated category preserved across update (got {rows['acme/docker']['category']!r})",
+                failures,
+            )
+
+    # 2. Codex-only .codex-plugin/plugin.json bundle without APM-installable manifest is skipped and reported
+    ws_codex = make_workspace(base, "kxn8-codex-skip", apm_bin)
+    fix_codex = base / "kxn8-codex-repos"
+    with GitDaemon(fix_codex / "repos") as daemon:
+        bare = fix_codex / "repos" / "codex-mkt.git"
+        init_bare(bare)
+        work = fix_codex / "work" / "codex-mkt"
+        init_work(work)
+        git_run(work, "remote", "add", "origin", str(bare))
+        write_text(
+            work / ".agents" / "plugins" / "marketplace.json",
+            json.dumps(
+                {
+                    "name": "codex-pack",
+                    "plugins": [
+                        {"name": "installable", "source": {"source": "local", "path": "./plugins/installable"}},
+                        {"name": "codex-only", "source": {"source": "local", "path": "./plugins/codex-only"}},
+                    ],
+                }
+            ),
+        )
+        write_text(
+            work / "plugins" / "installable" / ".codex-plugin" / "plugin.json",
+            json.dumps({"name": "installable", "description": "Has SKILL.md"}),
+        )
+        write_text(
+            work / "plugins" / "installable" / "SKILL.md",
+            "---\nname: installable\ndescription: APM installable\n---\n",
+        )
+        write_text(
+            work / "plugins" / "codex-only" / ".codex-plugin" / "plugin.json",
+            json.dumps({"name": "codex-only", "description": "Codex only metadata"}),
+        )
+        commit_all(work, "v1: codex marketplace")
+        push_origin(work)
+        res = ws_codex.run(binary, "library", "add", "plugin-marketplace", daemon.url("codex-mkt"))
+        expect(res.returncode == 0, f"kxn8 codex marketplace add succeeds: {res.stdout}{res.stderr}", failures)
+        rows = {r["name"]: r for r in read_csv_rows(ws_codex.lib / "plugins" / "catalog.csv")}
+        expect("codex-pack/installable" in rows, "kxn8 installable codex bundle cataloged", failures)
+        expect("codex-pack/codex-only" not in rows, "kxn8 codex-only bundle skipped from catalog", failures)
+        combined = (res.stdout + res.stderr).lower()
+        expect(
+            "codex-only" in combined and "skip" in combined,
+            f"kxn8 codex-only bundle skip reported (got:\n{res.stdout}{res.stderr})",
+            failures,
+        )
+
+    # 3. skill-repo stops descending at root SKILL.md and excludes vendor/ by default
+    ws_sr = make_workspace(base, "kxn8-skill-repo", apm_bin)
+    fix_sr = base / "kxn8-skill-repo-repos"
+    with GitDaemon(fix_sr / "repos") as daemon:
+        # Repo A: root SKILL.md + nested SKILL.md
+        bare_a = fix_sr / "repos" / "root-skill.git"
+        init_bare(bare_a)
+        work_a = fix_sr / "work" / "root-skill"
+        init_work(work_a)
+        git_run(work_a, "remote", "add", "origin", str(bare_a))
+        write_text(work_a / "SKILL.md", "---\nname: root-skill\ndescription: Root skill\n---\n")
+        write_text(work_a / "nested" / "child" / "SKILL.md", "---\nname: nested-child\ndescription: Must not descend\n---\n")
+        commit_all(work_a, "v1: root skill + nested")
+        push_origin(work_a)
+        res_a = ws_sr.run(binary, "library", "add", "skill-repo", daemon.url("root-skill"))
+        expect(res_a.returncode == 0, f"kxn8 root-skill add succeeds: {res_a.stdout}{res_a.stderr}", failures)
+        # Repo B: skills/good + vendor/vendored
+        bare_b = fix_sr / "repos" / "vendor-repo.git"
+        init_bare(bare_b)
+        work_b = fix_sr / "work" / "vendor-repo"
+        init_work(work_b)
+        git_run(work_b, "remote", "add", "origin", str(bare_b))
+        write_text(work_b / "good" / "SKILL.md", "---\nname: good\ndescription: Good skill\n---\n")
+        write_text(work_b / "vendor" / "vendored" / "SKILL.md", "---\nname: vendored\ndescription: Excluded vendor\n---\n")
+        commit_all(work_b, "v1: good + vendor")
+        push_origin(work_b)
+        res_b = ws_sr.run(binary, "library", "add", "skill-repo", daemon.url("vendor-repo"))
+        expect(res_b.returncode == 0, f"kxn8 vendor-repo add succeeds: {res_b.stdout}{res_b.stderr}", failures)
+        srows = {r["name"]: r for r in read_csv_rows(ws_sr.lib / "skills" / "catalog.csv")}
+        expect(any("root-skill" in k for k in srows), f"kxn8 root skill cataloged (got {list(srows)})", failures)
+        expect(not any("nested" in k for k in srows), f"kxn8 nested skill under root SKILL.md excluded (got {list(srows)})", failures)
+        expect(any(k.endswith("/good") or k == "good" for k in srows), f"kxn8 good skill cataloged (got {list(srows)})", failures)
+        expect(not any("vendored" in k for k in srows), f"kxn8 vendor/ skill excluded by default (got {list(srows)})", failures)
+
+    # 4. Cross-type (host/repo, subpath) Git collision rejected
+    ws_col = make_workspace(base, "kxn8-cross-type", apm_bin)
+    fix_col = base / "kxn8-cross-repos"
+    with GitDaemon(fix_col / "repos") as daemon:
+        bare = fix_col / "repos" / "shared.git"
+        init_bare(bare)
+        work = fix_col / "work" / "shared"
+        init_work(work)
+        git_run(work, "remote", "add", "origin", str(bare))
+        write_text(
+            work / ".claude-plugin" / "marketplace.json",
+            json.dumps({"name": "shared-mkt", "plugins": [{"name": "both", "source": "pkg/both"}]}),
+        )
+        write_text(work / "pkg" / "both" / "SKILL.md", "---\nname: both\ndescription: Dual skill/plugin\n---\n")
+        write_text(work / "pkg" / "both" / ".claude-plugin" / "plugin.json", json.dumps({"name": "both", "version": "1.0.0"}))
+        commit_all(work, "v1: shared pkg")
+        push_origin(work)
+        add_skill = ws_col.run(binary, "library", "add", "--type", "skill", "--repository", daemon.url("shared"), "--path", "pkg/both")
+        expect(add_skill.returncode == 0, f"kxn8 add skill succeeds: {add_skill.stdout}{add_skill.stderr}", failures)
+        before_col = snapshot_tree(ws_col.lib)
+        add_mkt = ws_col.run(binary, "library", "add", "plugin-marketplace", daemon.url("shared"))
+        expect(
+            add_mkt.returncode != 0,
+            f"kxn8 cross-type plugin-marketplace collision rejected (got rc={add_mkt.returncode}: {add_mkt.stdout}{add_mkt.stderr})",
+            failures,
+        )
+        expect(snapshot_tree(ws_col.lib) == before_col, "kxn8 rejected cross-type collision leaves library untouched", failures)
+
 def main() -> None:
     binary = sys.argv[1]
     apm_bin = find_apm_bin((1, 0, 2))
@@ -398,6 +553,7 @@ def main() -> None:
         check_plugin_marketplace(binary, base, apm_bin, failures)
         check_sync_frozen(binary, base, apm_bin, failures)
         check_kxn7_branch_tracking_ancestry_and_multicommit(binary, base, apm_bin, failures)
+        check_kxn8_marketplace_skill_repo_and_cross_type(binary, base, apm_bin, failures)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     sys.exit(1 if failures else 0)

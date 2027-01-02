@@ -79,6 +79,7 @@ type marketplaceDownload struct {
 	format                   PluginMarketplaceFormat
 	entries                  []CatalogEntry
 	skipped                  []string
+	githubIndex              bool
 }
 
 // AddPluginMarketplace resolves the default-branch commit of one plugin
@@ -114,6 +115,13 @@ func AddPluginMarketplace(ctx context.Context, options PluginMarketplaceOptions)
 			return NewExitError(ExitGeneral, "error: plugin marketplace repository already exists: "+repositoryDisplayName(dl.url))
 		}
 		if err := requireNoPluginNameCollision(plugins, dl.entries); err != nil {
+			return err
+		}
+		skillEntries, err := LoadCatalog(root, LibraryTypeSkill)
+		if err != nil {
+			return err
+		}
+		if err := requireNoCrossTypeGitCollision(dl.entries, skillEntries, LibraryTypeSkill); err != nil {
 			return err
 		}
 		for i := range dl.entries {
@@ -179,6 +187,16 @@ func UpdatePluginMarketplace(ctx context.Context, root, name string, runner Comm
 		}
 		if err := requireNoPluginNameCollision(others, dl.entries); err != nil {
 			return err
+		}
+		skillEntries, err := LoadCatalog(root, LibraryTypeSkill)
+		if err != nil {
+			return err
+		}
+		if err := requireNoCrossTypeGitCollision(dl.entries, skillEntries, LibraryTypeSkill); err != nil {
+			return err
+		}
+		for i := range dl.entries {
+			dl.entries[i].RefTracking = dl.tracking
 		}
 		return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(others, dl.entries...))
 	})
@@ -252,7 +270,7 @@ func downloadPluginMarketplace(ctx context.Context, source pluginMarketplaceSour
 	if err != nil {
 		return nil, NewExitError(ExitFilesystem, "error: cannot resolve plugin marketplace staging directory: "+err.Error())
 	}
-	dl := &marketplaceDownload{name: mf.Name, url: snapshot.url, sha: snapshot.sha, tracking: tracking, format: format}
+	dl := &marketplaceDownload{name: mf.Name, url: snapshot.url, sha: snapshot.sha, tracking: tracking, format: format, githubIndex: strings.HasPrefix(filepath.ToSlash(strings.TrimPrefix(metadataPath, staging+string(filepath.Separator))), ".github/plugin/")}
 	for _, plugin := range mf.Plugins {
 		entry, reason := dl.resolvePlugin(stagingReal, staging, plugin)
 		if reason != "" {
@@ -262,6 +280,9 @@ func downloadPluginMarketplace(ctx context.Context, source pluginMarketplaceSour
 		dl.entries = append(dl.entries, entry)
 	}
 	if len(dl.entries) == 0 {
+		if len(dl.skipped) > 0 {
+			return dl, NewExitError(ExitGeneral, "error: remote marketplace has no installable plugins: "+strings.Join(dl.skipped, "; "))
+		}
 		return nil, NewExitError(ExitGeneral, "error: remote marketplace has no installable plugins")
 	}
 	return dl, nil
@@ -287,7 +308,7 @@ func (dl *marketplaceDownload) resolvePlugin(stagingReal, staging string, plugin
 	if err != nil || !isInOrUnderDir(stagingReal, realDir) {
 		return CatalogEntry{}, "source outside marketplace"
 	}
-	marker, reason := marketplacePluginManifest(dir, dl.format, plugin.Name)
+	marker, reason := marketplacePluginManifest(dir, dl.format, plugin.Name, dl.githubIndex)
 	if reason != "" {
 		return CatalogEntry{}, reason
 	}
@@ -405,71 +426,187 @@ func marketplacePluginSourcePath(raw json.RawMessage, format PluginMarketplaceFo
 	}
 }
 
-func marketplacePluginManifest(dir string, format PluginMarketplaceFormat, pluginName string) (string, string) {
+func marketplacePluginManifest(dir string, format PluginMarketplaceFormat, pluginName string, githubIndex bool) (string, string) {
+	// Format-specific primary manifest takes precedence: a valid primary
+	// manifest accepts the bundle even if an alternate manifest differs.
 	switch format {
 	case PluginMarketplaceFormatClaude:
-		marker := filepath.Join(dir, ".claude-plugin", "plugin.json")
-		info, err := os.Lstat(marker)
-		if err != nil || !info.Mode().IsRegular() {
-			return "", "no plugin manifest"
+		if githubIndex {
+			if p := filepath.Join(dir, ".github", "plugin", "plugin.json"); fileExistsInDir(dir, ".github/plugin/plugin.json") {
+				manifest, _, malformed := readPluginManifestStrict(p)
+				if malformed || strings.TrimSpace(manifest.Name) == "" {
+					return "", "invalid plugin manifest"
+				}
+				return p, ""
+			}
 		}
-		return marker, ""
+		if p := filepath.Join(dir, ".claude-plugin", "plugin.json"); fileExistsInDir(dir, ".claude-plugin/plugin.json") {
+			manifest, _, malformed := readPluginManifestStrict(p)
+			if malformed || strings.TrimSpace(manifest.Name) == "" {
+				return "", "invalid plugin manifest"
+			}
+			return p, ""
+		}
+		// No Claude primary: fall through to the APM-installable gate.
 	case PluginMarketplaceFormatCodex:
-		portablePath := filepath.Join(dir, "plugin.json")
-		compatPath := filepath.Join(dir, ".codex-plugin", "plugin.json")
-		portable, hasPortable, reason := readCodexPluginManifest(portablePath)
-		if reason != "" {
-			return "", reason
+		// Codex bundles are gated below: installable only with an APM
+		// marker other than .codex-plugin/plugin.json alone.
+	}
+	// APM-installable gate: at least one APM 1.0.2 installable package
+	// manifest marker. A bundle with only .codex-plugin/plugin.json is
+	// Codex-only and must be skipped.
+	var found string
+	for _, rel := range apmInstallableMarkers {
+		if fileExistsInDir(dir, rel) {
+			found = filepath.Join(dir, filepath.FromSlash(rel))
+			break
 		}
-		compat, hasCompat, reason := readCodexPluginManifest(compatPath)
-		if reason != "" {
-			return "", reason
+	}
+	if found == "" {
+		if _, err := os.Lstat(filepath.Join(dir, ".codex-plugin", "plugin.json")); err == nil {
+			return "", "codex-only bundle: only .codex-plugin/plugin.json, no APM-installable manifest"
 		}
-		if !hasPortable && !hasCompat {
-			return "", "no plugin manifest"
-		}
-		if hasPortable && hasCompat && portable.Name != compat.Name {
-			return "", "conflicting plugin manifests"
-		}
-		manifest := portable
-		marker := portablePath
-		if !hasPortable {
-			manifest = compat
-			marker = compatPath
-		}
-		if manifest.Name != pluginName {
-			return "", "plugin manifest name mismatch"
-		}
-		return marker, ""
-	default:
 		return "", "no plugin manifest"
 	}
+	// Malformed JSON in any present JSON manifest marker is an error,
+	// never silently treated as absent.
+	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", ".github/plugin/plugin.json", ".cursor-plugin/plugin.json", ".codex-plugin/plugin.json"} {
+		if fileExistsInDir(dir, rel) {
+			if _, _, malformed := readPluginManifestStrict(filepath.Join(dir, filepath.FromSlash(rel))); malformed {
+				return "", "invalid plugin manifest"
+			}
+		}
+	}
+	portable, hasPortable := readPluginManifestLenient(filepath.Join(dir, "plugin.json"))
+	compat, hasCompat := readPluginManifestLenient(filepath.Join(dir, ".codex-plugin", "plugin.json"))
+	// Codex portable/compat manifests must carry a nonblank name.
+	if format == PluginMarketplaceFormatCodex {
+		if hasPortable && strings.TrimSpace(portable.Name) == "" {
+			return "", "invalid plugin manifest"
+		}
+		if hasCompat && strings.TrimSpace(compat.Name) == "" {
+			return "", "invalid plugin manifest"
+		}
+	}
+	// Codex portable/compat conflict and name checks apply only when a
+	// Codex manifest is present alongside an installable marker.
+	if hasPortable && hasCompat && portable.Name != "" && compat.Name != "" && portable.Name != compat.Name {
+		return "", "conflicting plugin manifests"
+	}
+	if hasPortable && portable.Name != "" && portable.Name != pluginName {
+		return "", "plugin manifest name mismatch"
+	}
+	if hasCompat && compat.Name != "" && compat.Name != pluginName {
+		return "", "plugin manifest name mismatch"
+	}
+	// Installable JSON manifests selected as the bundle's manifest must
+	// carry a nonblank name (same rule as Codex/Claude primaries).
+	for _, rel := range []string{".github/plugin/plugin.json", ".cursor-plugin/plugin.json"} {
+		if fileExistsInDir(dir, rel) {
+			if manifest, ok, _ := readPluginManifestStrict(filepath.Join(dir, filepath.FromSlash(rel))); ok && strings.TrimSpace(manifest.Name) == "" {
+				return "", "invalid plugin manifest"
+			}
+		}
+	}
+	// Prefer the format-primary JSON manifest for description extraction:
+	// Codex prefers the portable root plugin.json over the compat manifest.
+	preference := []string{".claude-plugin/plugin.json", ".github/plugin/plugin.json", ".cursor-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json"}
+	if format == PluginMarketplaceFormatCodex {
+		preference = []string{"plugin.json", ".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".github/plugin/plugin.json", ".cursor-plugin/plugin.json"}
+	}
+	for _, rel := range preference {
+		if fileExistsInDir(dir, rel) {
+			return filepath.Join(dir, filepath.FromSlash(rel)), ""
+		}
+	}
+	return found, ""
 }
 
-func readCodexPluginManifest(path string) (pluginMetadataFile, bool, string) {
+var apmInstallableMarkers = []string{
+	"plugin.json",
+	".claude-plugin/plugin.json",
+	".github/plugin/plugin.json",
+	".cursor-plugin/plugin.json",
+	"apm.yml",
+	"SKILL.md",
+}
+
+func fileExistsInDir(dir, rel string) bool {
+	info, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(rel)))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// readPluginManifestLenient parses a JSON manifest without requiring a
+// name, so manifests that omit name (common in fixtures) still validate.
+// Non-object JSON (null, arrays, primitives) is not a manifest.
+func readPluginManifestLenient(path string) (pluginMetadataFile, bool) {
 	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return pluginMetadataFile{}, false, ""
-	}
 	if err != nil || !info.Mode().IsRegular() {
-		return pluginMetadataFile{}, true, "invalid plugin manifest"
+		return pluginMetadataFile{}, false
 	}
 	data, err := os.ReadFile(path) //nolint:gosec // Path is inside the checked-out repository staging tree.
 	if err != nil {
-		return pluginMetadataFile{}, true, "invalid plugin manifest"
+		return pluginMetadataFile{}, false
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return pluginMetadataFile{}, false
 	}
 	var manifest pluginMetadataFile
-	if json.Unmarshal(data, &manifest) != nil || strings.TrimSpace(manifest.Name) == "" {
-		return pluginMetadataFile{}, true, "invalid plugin manifest"
+	if json.Unmarshal(data, &manifest) != nil {
+		return pluginMetadataFile{}, false
 	}
-	return manifest, true, ""
+	return manifest, true
+}
+
+// readPluginManifestStrict distinguishes missing from malformed JSON:
+// ok=false/malformed=false when absent, malformed=true on invalid JSON
+// or non-object JSON (null, arrays, primitives).
+func readPluginManifestStrict(path string) (pluginMetadataFile, bool, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return pluginMetadataFile{}, false, false
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // Path is inside the checked-out repository staging tree.
+	if err != nil {
+		return pluginMetadataFile{}, true, true
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return pluginMetadataFile{}, true, true
+	}
+	var manifest pluginMetadataFile
+	if json.Unmarshal(data, &manifest) != nil {
+		return pluginMetadataFile{}, true, true
+	}
+	return manifest, true, false
+}
+
+// requireNoCrossTypeGitCollision rejects any candidate whose canonical
+// (host/repo, subpath) identity is already claimed by an entry in the
+// other catalog. Candidates that are themselves updates of an existing
+// row in the same catalog are not checked against that catalog here;
+// callers pass the other catalog only.
+func requireNoCrossTypeGitCollision(candidates, other []CatalogEntry, otherType LibraryType) error {
+	for _, cand := range candidates {
+		if cand.Source != "git" {
+			continue
+		}
+		for _, existing := range other {
+			if existing.Source == "git" && stableCatalogGitIdentity(existing) == stableCatalogGitIdentity(cand) {
+				return NewExitError(ExitGeneral, "error: remote package already exists in "+string(otherType)+" catalog: "+existing.Name+" (same git repository and subpath as "+cand.Name+")")
+			}
+		}
+	}
+	return nil
 }
 
 // isMarketplaceEntry reports whether entry is a marketplace-sourced plugin
-// belonging to marketplace name. Marketplace entries are direct git pins
-// identified by their <marketplace>/<plugin> name and category.
+// belonging to marketplace name. Membership is immutable source metadata:
+// a non-empty MarketplaceFormat plus a <marketplace>/<plugin> name prefix.
+// Category is user-curated and must not gate membership.
 func isMarketplaceEntry(entry CatalogEntry, name string) bool {
-	return entry.Source == "git" && entry.Category == name &&
+	return entry.Source == "git" && entry.MarketplaceFormat != "" &&
 		strings.HasPrefix(entry.Name, name+"/") && validMarketplacePluginName(strings.TrimPrefix(entry.Name, name+"/"))
 }
 
@@ -486,8 +623,10 @@ func marketplaceRows(entries []CatalogEntry, name string) []CatalogEntry {
 func marketplaceRowsForRepository(entries []CatalogEntry, repository string) []CatalogEntry {
 	var rows []CatalogEntry
 	for _, entry := range entries {
-		if entry.Source == "git" && entry.Repository == repository && isMarketplaceEntry(entry, entry.Category) {
-			rows = append(rows, entry)
+		if entry.Source == "git" && entry.MarketplaceFormat != "" && entry.Repository == repository {
+			if prefix, _, ok := strings.Cut(entry.Name, "/"); ok && validMarketplaceName(prefix) {
+				rows = append(rows, entry)
+			}
 		}
 	}
 	return rows

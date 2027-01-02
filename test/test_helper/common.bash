@@ -79,6 +79,7 @@ case "$command" in
         mkdir -p "$work_tree/.agents/plugins" "$work_tree/plugins/stack/.codex-plugin"
         printf '%s\n' '{"name":"stack","plugins":[{"name":"stack","source":{"source":"local","path":"./plugins/stack"}}]}' > "$work_tree/.agents/plugins/marketplace.json"
         printf '%s\n' '{"name":"stack","description":"Stack plugin"}' > "$work_tree/plugins/stack/.codex-plugin/plugin.json"
+        printf '%s\n' '---' 'name: stack' '---' > "$work_tree/plugins/stack/SKILL.md"
         ;;
       *)
         printf 'unsupported fake marketplace format: %s\n' "$format" >&2

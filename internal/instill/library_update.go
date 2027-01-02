@@ -3,6 +3,7 @@ package instill
 import (
 	"context"
 	"fmt"
+	"io"
 	"path"
 	"sort"
 	"strings"
@@ -40,6 +41,156 @@ func gateUpdate(options UpdateOptions, confirm ConfirmUpdate, summary string) (b
 		return false, nil
 	}
 	return true, nil
+}
+
+// updatePlan is a fully resolved, confirmation-gated catalog mutation
+// prepared without holding the library lock. UpdateAllLibrary prepares
+// every source first, then commits all plans under one lock so a
+// cross-type collision in any source prevents every catalog write.
+type updatePlan struct {
+	typ       LibraryType
+	kind      string
+	name      string
+	preLocked CatalogEntry
+	members   []CatalogEntry
+	entry     CatalogEntry
+	entries   []CatalogEntry
+	tracking  string
+	movedFrom map[string]CatalogEntry
+	skipped   []string
+}
+
+// apply mutates working catalog copies according to the plan, revalidating
+// the pre-lock snapshot against the working copies. It returns the new
+// catalogs, the replacement entries this plan installs, and whether the
+// plan's catalog actually changed.
+func (p *updatePlan) apply(root string, skills, plugins []CatalogEntry) ([]CatalogEntry, []CatalogEntry, []CatalogEntry, bool, error) {
+	switch p.kind {
+	case "remote-skill":
+		for i, locked := range skills {
+			if locked.Name != p.name {
+				continue
+			}
+			if !catalogRowSnapshotEqual(p.preLocked, locked) {
+				return nil, nil, nil, false, concurrentCatalogConflict("skill", p.name)
+			}
+			p.entry.Name = locked.Name
+			p.entry.Category = locked.Category
+			p.entry.Description = locked.Description
+			if exactCatalogGitIdentity(p.entry) == exactCatalogGitIdentity(locked) && p.entry.RefTracking == locked.RefTracking {
+				return skills, plugins, nil, false, nil
+			}
+			skills[i] = p.entry
+			return skills, plugins, []CatalogEntry{p.entry}, true, nil
+		}
+		return nil, nil, nil, false, concurrentCatalogConflict("skill", p.name)
+	case "remote-plugin":
+		for i, locked := range plugins {
+			if locked.Name != p.name {
+				continue
+			}
+			if !catalogRowSnapshotEqual(p.preLocked, locked) {
+				return nil, nil, nil, false, concurrentCatalogConflict("plugin", p.name)
+			}
+			p.entry.Category = locked.Category
+			if locked.Description != "" {
+				p.entry.Description = locked.Description
+			}
+			if exactCatalogGitIdentity(p.entry) == exactCatalogGitIdentity(locked) && p.entry.RefTracking == locked.RefTracking {
+				return skills, plugins, nil, false, nil
+			}
+			plugins[i] = p.entry
+			return skills, plugins, []CatalogEntry{p.entry}, true, nil
+		}
+		return nil, nil, nil, false, concurrentCatalogConflict("plugin", p.name)
+	case "skill-repo":
+		var lockedMembers []CatalogEntry
+		for _, entry := range skills {
+			if entry.Source == "git" && isSkillRepoRemoteSkill(root, entry) && (strings.HasPrefix(entry.Name, p.name+"/") || entry.Name == p.name) {
+				lockedMembers = append(lockedMembers, entry)
+			}
+		}
+		if len(lockedMembers) != len(p.members) {
+			return nil, nil, nil, false, concurrentCatalogConflict("skill-repo", p.name)
+		}
+		for _, member := range lockedMembers {
+			if member.Ref != p.members[0].Ref {
+				return nil, nil, nil, false, concurrentCatalogConflict("skill-repo", p.name)
+			}
+		}
+		byName := make(map[string]CatalogEntry, len(lockedMembers))
+		for _, member := range lockedMembers {
+			byName[member.Name] = member
+		}
+		var merged []CatalogEntry
+		for _, entry := range skills {
+			if entry.Source == "git" && isSkillRepoRemoteSkill(root, entry) && (strings.HasPrefix(entry.Name, p.name+"/") || entry.Name == p.name) {
+				continue
+			}
+			merged = append(merged, entry)
+		}
+		replacements := make([]CatalogEntry, len(p.entries))
+		copy(replacements, p.entries)
+		for i := range replacements {
+			existing, ok := byName[replacements[i].Name]
+			if !ok {
+				existing, ok = p.movedFrom[replacements[i].Name]
+			}
+			if ok {
+				if existing.Category != "" {
+					replacements[i].Category = existing.Category
+				}
+				if existing.Description != "" {
+					replacements[i].Description = existing.Description
+				}
+			}
+			replacements[i].RefTracking = p.tracking
+		}
+		return append(merged, replacements...), plugins, replacements, true, nil
+	case "plugin-marketplace":
+		var lockedCurrent []CatalogEntry
+		for _, entry := range plugins {
+			if isMarketplaceEntry(entry, p.name) {
+				lockedCurrent = append(lockedCurrent, entry)
+			}
+		}
+		if len(lockedCurrent) == 0 {
+			return nil, nil, nil, false, concurrentCatalogConflict("plugin marketplace", p.name)
+		}
+		for _, row := range lockedCurrent {
+			if row.Repository != p.members[0].Repository || row.MarketplaceFormat != p.members[0].MarketplaceFormat || row.Ref != p.members[0].Ref {
+				return nil, nil, nil, false, concurrentCatalogConflict("plugin marketplace", p.name)
+			}
+		}
+		others := make([]CatalogEntry, 0, len(plugins))
+		for _, entry := range plugins {
+			if !isMarketplaceEntry(entry, p.name) {
+				others = append(others, entry)
+			}
+		}
+		if err := requireNoPluginNameCollision(others, p.entries); err != nil {
+			return nil, nil, nil, false, err
+		}
+		byName := make(map[string]CatalogEntry, len(lockedCurrent))
+		for _, row := range lockedCurrent {
+			byName[row.Name] = row
+		}
+		entries := make([]CatalogEntry, len(p.entries))
+		copy(entries, p.entries)
+		for i := range entries {
+			if existing, ok := byName[entries[i].Name]; ok {
+				if existing.Category != "" {
+					entries[i].Category = existing.Category
+				}
+				if existing.Description != "" {
+					entries[i].Description = existing.Description
+				}
+			}
+			entries[i].RefTracking = p.tracking
+		}
+		return skills, append(others, entries...), entries, true, nil
+	}
+	return nil, nil, nil, false, fmt.Errorf("unknown update plan kind %q", p.kind)
 }
 
 // isFixedPin reports whether entry is pinned to a literal tag or SHA that
@@ -152,35 +303,39 @@ func diffReview(ctx context.Context, kind, name, repository string, runner Comma
 func UpdateRemoteSkillWithOptions(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) error {
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
+	plan, err := prepareRemoteSkill(boundedCtx, root, name, runner, options, confirm)
+	if err != nil || plan == nil {
+		return err
+	}
+	return commitUpdatePlans(boundedCtx, root, []updatePlan{*plan})
+}
+
+func prepareRemoteSkill(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) (*updatePlan, error) {
 	entries, err := LoadCatalog(root, LibraryTypeSkill)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, entry := range entries {
 		if entry.Name != name {
 			continue
 		}
 		if entry.Source != "git" {
-			return NewExitError(ExitGeneral, "error: skill is not remotely sourced: "+name)
+			return nil, NewExitError(ExitGeneral, "error: skill is not remotely sourced: "+name)
 		}
 		if isSkillRepoRemoteSkill(root, entry) {
-			return NewExitError(ExitGeneral, "error: skill is a skill-repo member; refresh the whole repository with 'instill library update skill-repo "+strings.SplitN(entry.Name, "/", 2)[0]+"'")
+			return nil, NewExitError(ExitGeneral, "error: skill is a skill-repo member; refresh the whole repository with 'instill library update skill-repo "+strings.SplitN(entry.Name, "/", 2)[0]+"'")
 		}
 		if isFixedPin(entry, options) {
-			return nil
+			return nil, nil
 		}
-		updated, snapshot, err := resolveRemoteSkillSnapshot(boundedCtx, entry.Repository, runner, RemoteSkillOptions{Path: entry.Path, Ref: updateTargetRef(entry, options), BranchOnly: updateBranchOnly(entry, options)})
+		updated, snapshot, err := resolveRemoteSkillSnapshot(ctx, entry.Repository, runner, RemoteSkillOptions{Path: entry.Path, Ref: updateTargetRef(entry, options), BranchOnly: updateBranchOnly(entry, options)})
 		if err != nil && snapshot != nil {
-			// The ref resolved but the pinned subpath is gone: rediscover
-			// inside the already-resolved snapshot at the same commit,
-			// without a second ref lookup. A ref-lookup failure leaves
-			// snapshot nil and is never retried as a move.
 			if strings.Contains(err.Error(), "is missing") && entry.Path != "" && entry.Path != "." {
 				if moved, locateErr := locateRemoteSkill(snapshot, updated.Repository, updated.Name, updated.RefTracking, ""); locateErr == nil && moved.Path != entry.Path {
 					updated, err = moved, nil
 				} else if locateErr != nil {
 					snapshot.close()
-					return locateErr
+					return nil, locateErr
 				}
 			}
 		}
@@ -188,60 +343,28 @@ func UpdateRemoteSkillWithOptions(ctx context.Context, root, name string, runner
 			snapshot.close()
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := boundedContextError(boundedCtx, updated.Repository); err != nil {
-			return err
+		if err := boundedContextError(ctx, updated.Repository); err != nil {
+			return nil, err
 		}
 		if updated.Ref == entry.Ref && updated.Path == entry.Path && updated.RefTracking == entry.RefTracking {
-			return nil
+			return nil, nil
 		}
 		if updated.Path != entry.Path && !options.AcceptMove {
-			return NewExitError(ExitGeneral, "error: remote skill moved from "+entry.Path+" to "+updated.Path+" at "+updated.Ref+"; rerun with --accept-move to accept the subpath move")
+			return nil, NewExitError(ExitGeneral, "error: remote skill moved from "+entry.Path+" to "+updated.Path+" at "+updated.Ref+"; rerun with --accept-move to accept the subpath move")
 		}
-		summary, err := diffReview(boundedCtx, "skill", name, entry.Repository, runner, entry.Ref, updated.Ref, entry.Path)
+		summary, err := diffReview(ctx, "skill", name, entry.Repository, runner, entry.Ref, updated.Ref, entry.Path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		proceed, err := gateUpdate(options, confirm, summary)
 		if err != nil || !proceed {
-			return err
+			return nil, err
 		}
-		preLocked := entry
-		return withRootLocks(boundedCtx, []string{root}, func(ctx context.Context, held *heldLocks) error {
-			emitMutationTestEvent("revalidation:remote-skill:" + name)
-			if err := boundedContextError(ctx, updated.Repository); err != nil {
-				return err
-			}
-			lockedEntries, err := LoadCatalog(root, LibraryTypeSkill)
-			if err != nil {
-				return err
-			}
-			lockedIndex := -1
-			for index, locked := range lockedEntries {
-				if locked.Name == name {
-					lockedIndex = index
-					if !catalogRowSnapshotEqual(preLocked, locked) {
-						return concurrentCatalogConflict("skill", name)
-					}
-					updated.Name = locked.Name
-					updated.Category = locked.Category
-					updated.Description = locked.Description
-					// RefTracking already resolved pre-lock; do not re-query under lock.
-					break
-				}
-			}
-			if lockedIndex < 0 {
-				return concurrentCatalogConflict("skill", name)
-			}
-			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) && updated.RefTracking == lockedEntries[lockedIndex].RefTracking {
-				return nil
-			}
-			lockedEntries[lockedIndex] = updated
-			return writeCatalogLocked(ctx, held, root, LibraryTypeSkill, lockedEntries)
-		})
+		return &updatePlan{typ: LibraryTypeSkill, kind: "remote-skill", name: name, preLocked: entry, entry: updated}, nil
 	}
-	return NewExitError(ExitGeneral, "error: unknown skill: "+name)
+	return nil, NewExitError(ExitGeneral, "error: unknown skill: "+name)
 }
 
 // UpdateRemotePluginWithOptions re-resolves a remote plugin from its
@@ -251,38 +374,45 @@ func UpdateRemoteSkillWithOptions(ctx context.Context, root, name string, runner
 func UpdateRemotePluginWithOptions(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) error {
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
+	plan, err := prepareRemotePlugin(boundedCtx, root, name, runner, options, confirm)
+	if err != nil || plan == nil {
+		return err
+	}
+	return commitUpdatePlans(boundedCtx, root, []updatePlan{*plan})
+}
+
+func prepareRemotePlugin(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) (*updatePlan, error) {
 	entries, err := LoadCatalog(root, LibraryTypePlugin)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, entry := range entries {
 		if entry.Name != name {
 			continue
 		}
 		if entry.Source == pluginMarketplaceSource {
-			return NewExitError(ExitGeneral, "error: plugin is marketplace-sourced; refresh with 'instill library update plugin-marketplace "+entry.Category+"'")
+			return nil, NewExitError(ExitGeneral, "error: plugin is marketplace-sourced; refresh with 'instill library update plugin-marketplace "+entry.Category+"'")
 		}
 		if entry.Source != "git" {
-			return NewExitError(ExitGeneral, "error: plugin is not remotely sourced: "+name)
+			return nil, NewExitError(ExitGeneral, "error: plugin is not remotely sourced: "+name)
 		}
-		if isMarketplaceEntry(entry, entry.Category) {
-			return NewExitError(ExitGeneral, "error: plugin is marketplace-sourced; refresh with 'instill library update plugin-marketplace "+entry.Category+"'")
+		if entry.MarketplaceFormat != "" {
+			if prefix, _, ok := strings.Cut(entry.Name, "/"); ok {
+				return nil, NewExitError(ExitGeneral, "error: plugin is marketplace-sourced; refresh with 'instill library update plugin-marketplace "+prefix+"'")
+			}
+			return nil, NewExitError(ExitGeneral, "error: plugin is marketplace-sourced; refresh with 'instill library update plugin-marketplace "+entry.Category+"'")
 		}
 		if isFixedPin(entry, options) {
-			return nil
+			return nil, nil
 		}
-		updated, snapshot, err := resolveRemotePluginSnapshot(boundedCtx, entry.Repository, runner, RemotePluginOptions{Path: entry.Path, Ref: updateTargetRef(entry, options), BranchOnly: updateBranchOnly(entry, options)})
+		updated, snapshot, err := resolveRemotePluginSnapshot(ctx, entry.Repository, runner, RemotePluginOptions{Path: entry.Path, Ref: updateTargetRef(entry, options), BranchOnly: updateBranchOnly(entry, options)})
 		if err != nil && snapshot != nil {
-			// The ref resolved but the pinned subpath is gone: rediscover
-			// inside the already-resolved snapshot at the same commit,
-			// without a second ref lookup. A ref-lookup failure leaves
-			// snapshot nil and is never retried as a move.
 			if strings.Contains(err.Error(), "is missing") && entry.Path != "" && entry.Path != "." {
 				if moved, locateErr := locateRemotePlugin(snapshot, updated.Repository, updated.Name, updated.RefTracking, ""); locateErr == nil && moved.Path != entry.Path {
 					updated, err = moved, nil
 				} else if locateErr != nil {
 					snapshot.close()
-					return locateErr
+					return nil, locateErr
 				}
 			}
 		}
@@ -290,61 +420,28 @@ func UpdateRemotePluginWithOptions(ctx context.Context, root, name string, runne
 			snapshot.close()
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := boundedContextError(boundedCtx, updated.Repository); err != nil {
-			return err
+		if err := boundedContextError(ctx, updated.Repository); err != nil {
+			return nil, err
 		}
 		if updated.Ref == entry.Ref && updated.Path == entry.Path && updated.RefTracking == entry.RefTracking {
-			return nil
+			return nil, nil
 		}
 		if updated.Path != entry.Path && !options.AcceptMove {
-			return NewExitError(ExitGeneral, "error: remote plugin moved from "+entry.Path+" to "+updated.Path+" at "+updated.Ref+"; rerun with --accept-move to accept the subpath move")
+			return nil, NewExitError(ExitGeneral, "error: remote plugin moved from "+entry.Path+" to "+updated.Path+" at "+updated.Ref+"; rerun with --accept-move to accept the subpath move")
 		}
-		summary, err := diffReview(boundedCtx, "plugin", name, entry.Repository, runner, entry.Ref, updated.Ref, entry.Path)
+		summary, err := diffReview(ctx, "plugin", name, entry.Repository, runner, entry.Ref, updated.Ref, entry.Path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		proceed, err := gateUpdate(options, confirm, summary)
 		if err != nil || !proceed {
-			return err
+			return nil, err
 		}
-		preLocked := entry
-		return withRootLocks(boundedCtx, []string{root}, func(ctx context.Context, held *heldLocks) error {
-			emitMutationTestEvent("revalidation:remote-plugin:" + name)
-			if err := boundedContextError(ctx, updated.Repository); err != nil {
-				return err
-			}
-			lockedEntries, err := LoadCatalog(root, LibraryTypePlugin)
-			if err != nil {
-				return err
-			}
-			lockedIndex := -1
-			for index, locked := range lockedEntries {
-				if locked.Name == name {
-					lockedIndex = index
-					if !catalogRowSnapshotEqual(preLocked, locked) {
-						return concurrentCatalogConflict("plugin", name)
-					}
-					updated.Category = locked.Category
-					if locked.Description != "" {
-						updated.Description = locked.Description
-					}
-					// RefTracking already resolved pre-lock; do not re-query under lock.
-					break
-				}
-			}
-			if lockedIndex < 0 {
-				return concurrentCatalogConflict("plugin", name)
-			}
-			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) && updated.RefTracking == lockedEntries[lockedIndex].RefTracking {
-				return nil
-			}
-			lockedEntries[lockedIndex] = updated
-			return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, lockedEntries)
-		})
+		return &updatePlan{typ: LibraryTypePlugin, kind: "remote-plugin", name: name, preLocked: entry, entry: updated}, nil
 	}
-	return NewExitError(ExitGeneral, "error: unknown plugin: "+name)
+	return nil, NewExitError(ExitGeneral, "error: unknown plugin: "+name)
 }
 
 // atomicDiff computes added/removed/moved entry names between the old
@@ -549,37 +646,45 @@ func atomicSummary(kind, name, oldSHA, newSHA string, count int, subjects, chang
 func UpdateSkillRepo(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) error {
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
+	plan, err := prepareSkillRepo(boundedCtx, root, name, runner, options, confirm)
+	if err != nil || plan == nil {
+		return err
+	}
+	return commitUpdatePlans(boundedCtx, root, []updatePlan{*plan})
+}
+
+func prepareSkillRepo(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) (*updatePlan, error) {
 	entries, err := LoadCatalog(root, LibraryTypeSkill)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var members []CatalogEntry
 	for _, entry := range entries {
-		if entry.Source == "git" && strings.HasPrefix(entry.Name, name+"/") && isSkillRepoRemoteSkill(root, entry) {
+		if entry.Source == "git" && isSkillRepoRemoteSkill(root, entry) && (strings.HasPrefix(entry.Name, name+"/") || entry.Name == name) {
 			members = append(members, entry)
 		}
 	}
 	if len(members) == 0 {
-		return NewExitError(ExitGeneral, "error: unknown skill-repo: "+name)
+		return nil, NewExitError(ExitGeneral, "error: unknown skill-repo: "+name)
 	}
 	repository := members[0].Repository
 	for _, member := range members {
 		if member.Repository != repository {
-			return NewExitError(ExitGeneral, "error: skill-repo "+name+" spans multiple repositories; update each repository separately")
+			return nil, NewExitError(ExitGeneral, "error: skill-repo "+name+" spans multiple repositories; update each repository separately")
 		}
 	}
 	oldSHA := members[0].Ref
 	for _, member := range members {
 		if member.Ref != oldSHA {
-			return NewExitError(ExitGeneral, "error: skill-repo "+name+" members are pinned to different SHAs; re-add the repository to reconcile")
+			return nil, NewExitError(ExitGeneral, "error: skill-repo "+name+" members are pinned to different SHAs; re-add the repository to reconcile")
 		}
 	}
 	if isFixedPin(members[0], options) {
-		return nil
+		return nil, nil
 	}
 	parsed, err := parseGitRepository(repository)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	prefix, scanRoot, excludes := name, "", []string{}
 	if records, err := loadSkillRepoSidecar(root); err == nil {
@@ -594,130 +699,96 @@ func UpdateSkillRepo(ctx context.Context, root, name string, runner CommandRunne
 			}
 		}
 	}
-	snapshot, tracking, err := openGitSnapshotWithTracking(boundedCtx, repository, updateTargetRef(members[0], options), runner, true, resolveOptions{BranchOnly: updateBranchOnly(members[0], options)})
+	snapshot, tracking, err := openGitSnapshotWithTracking(ctx, repository, updateTargetRef(members[0], options), runner, true, resolveOptions{BranchOnly: updateBranchOnly(members[0], options)})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer snapshot.close()
-	discovered, err := discoverSkillRepoEntries(snapshot, parsed.cloneURL, prefix, scanRoot, excludes)
+	discovered, _, err := discoverSkillRepoEntries(snapshot, parsed.cloneURL, prefix, scanRoot, excludes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(discovered) == 0 {
-		return NewExitError(ExitGeneral, "error: remote repository contains no skills at "+snapshot.sha)
+		return nil, NewExitError(ExitGeneral, "error: remote repository contains no skills at "+snapshot.sha)
 	}
 	newSHA := snapshot.sha
 	if newSHA == oldSHA && tracking == members[0].RefTracking {
-		return nil
+		return nil, nil
 	}
-	// Diff in a fresh snapshot fetching both pins: the discovery snapshot
-	// above fetched only the new SHA, so range queries need oldSHA too.
-	diffSnapshot, _, err := openGitSnapshotWithSHAs(boundedCtx, repository, []string{oldSHA, newSHA}, runner)
+	diffSnapshot, _, err := openGitSnapshotWithSHAs(ctx, repository, []string{oldSHA, newSHA}, runner)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer diffSnapshot.close()
 	count, err := diffSnapshot.commitCount(oldSHA, newSHA)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	subjects, err := diffSnapshot.commitSubjects(oldSHA, newSHA)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	changed, err := diffSnapshot.changedFiles(oldSHA, newSHA, "")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	renames, err := diffSnapshot.renamedFiles(oldSHA, newSHA)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	added, removed, moved, movedFrom := atomicDiff(members, discovered, renames)
 	summary := atomicSummary("skill-repo", name, oldSHA, newSHA, count, subjects, changed, added, removed, moved)
 	proceed, err := gateUpdate(options, confirm, summary)
 	if err != nil || !proceed {
-		return err
+		return nil, err
 	}
-	return withRootLocks(boundedCtx, []string{root}, func(ctx context.Context, held *heldLocks) error {
-		if err := boundedContextError(ctx, parsed.cloneURL); err != nil {
-			return err
-		}
-		locked, err := LoadCatalog(root, LibraryTypeSkill)
-		if err != nil {
-			return err
-		}
-		var lockedMembers []CatalogEntry
-		for _, entry := range locked {
-			if entry.Source == "git" && strings.HasPrefix(entry.Name, name+"/") && isSkillRepoRemoteSkill(root, entry) {
-				lockedMembers = append(lockedMembers, entry)
-			}
-		}
-		if len(lockedMembers) != len(members) {
-			return concurrentCatalogConflict("skill-repo", name)
-		}
-		for _, member := range lockedMembers {
-			if member.Ref != oldSHA {
-				return concurrentCatalogConflict("skill-repo", name)
-			}
-		}
-		byName := make(map[string]CatalogEntry, len(lockedMembers))
-		for _, member := range lockedMembers {
-			byName[member.Name] = member
-		}
-		var merged []CatalogEntry
-		for _, entry := range locked {
-			if entry.Source == "git" && strings.HasPrefix(entry.Name, name+"/") && isSkillRepoRemoteSkill(root, entry) {
-				continue
-			}
-			merged = append(merged, entry)
-		}
-		for _, entry := range discovered {
-			// Carry curated metadata only from the exact entry the
-			// reviewed diff paired this one with: a surviving entry
-			// by Name, or the reviewed 1-to-1 move source. A newly
-			// added entry never inherits a surviving or removed
-			// skill's metadata by leaf coincidence.
-			existing, ok := byName[entry.Name]
-			if !ok {
-				existing, ok = movedFrom[entry.Name]
-			}
-			if ok {
-				if existing.Category != "" {
-					entry.Category = existing.Category
-				}
-				if existing.Description != "" {
-					entry.Description = existing.Description
-				}
-			}
-			entry.RefTracking = tracking
-			merged = append(merged, entry)
-		}
-		return writeCatalogLocked(ctx, held, root, LibraryTypeSkill, merged)
-	})
+	return &updatePlan{typ: LibraryTypeSkill, kind: "skill-repo", name: name, members: members, entries: discovered, tracking: tracking, movedFrom: movedFrom}, nil
 }
 
 // UpdatePluginMarketplaceWithOptions re-resolves a marketplace atomically,
 // gating any pin change on one confirmation. Added, removed, and moved
 // plugins are enumerated in the summary; curated Category/Description
 // are preserved for surviving plugins.
-func UpdatePluginMarketplaceWithOptions(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) error {
-	plugins, err := LoadCatalog(root, LibraryTypePlugin)
+func UpdatePluginMarketplaceWithOptions(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate, stdout ...io.Writer) error {
+	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
+	defer cancel()
+	plan, err := preparePluginMarketplace(boundedCtx, root, name, runner, options, confirm, stdout...)
 	if err != nil {
 		return err
 	}
+	if plan == nil {
+		return nil
+	}
+	if err := commitUpdatePlans(boundedCtx, root, []updatePlan{*plan}); err != nil {
+		return err
+	}
+	if len(stdout) > 0 && stdout[0] != nil {
+		for _, line := range plan.skipped {
+			if err := writeLine(stdout[0], line); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func preparePluginMarketplace(ctx context.Context, root, name string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate, stdout ...io.Writer) (*updatePlan, error) {
+	plugins, err := LoadCatalog(root, LibraryTypePlugin)
+	if err != nil {
+		return nil, err
+	}
 	current := marketplaceRows(plugins, name)
 	if len(current) == 0 {
-		return NewExitError(ExitGeneral, "error: unknown plugin marketplace: "+name)
+		return nil, NewExitError(ExitGeneral, "error: unknown plugin marketplace: "+name)
 	}
 	oldSHA := current[0].Ref
 	for _, row := range current {
 		if row.Ref != oldSHA {
-			return NewExitError(ExitGeneral, "error: plugin marketplace "+name+" members are pinned to different SHAs; re-add the marketplace to reconcile")
+			return nil, NewExitError(ExitGeneral, "error: plugin marketplace "+name+" members are pinned to different SHAs; re-add the marketplace to reconcile")
 		}
 	}
 	if isFixedPin(current[0], options) {
-		return nil
+		return nil, nil
 	}
 	source := pluginMarketplaceSourceRef{
 		repository: current[0].Repository,
@@ -725,73 +796,132 @@ func UpdatePluginMarketplaceWithOptions(ctx context.Context, root, name string, 
 		ref:        updateTargetRef(current[0], options),
 		branchOnly: updateBranchOnly(current[0], options),
 	}
-	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
-	defer cancel()
-	dl, err := downloadPluginMarketplace(boundedCtx, source, runner)
+	dl, err := downloadPluginMarketplace(ctx, source, runner)
 	if err != nil {
-		return err
+		if dl != nil && len(stdout) > 0 && stdout[0] != nil {
+			for _, line := range dl.skipped {
+				if writeErr := writeLine(stdout[0], line); writeErr != nil {
+					return nil, writeErr
+				}
+			}
+		}
+		return nil, err
 	}
 	if dl.name != name {
-		return NewExitError(ExitGeneral, "error: plugin marketplace name changed from "+name+" to "+dl.name+"; remove it from the catalog and add it again")
+		return nil, NewExitError(ExitGeneral, "error: plugin marketplace name changed from "+name+" to "+dl.name+"; remove it from the catalog and add it again")
 	}
-	if dl.sha == oldSHA && dl.tracking == current[0].RefTracking {
-		return nil
-	}
-	if err := boundedContextError(boundedCtx, dl.url); err != nil {
-		return err
-	}
-	count, subjects, changed, err := marketplaceDiffReview(boundedCtx, dl.url, runner, oldSHA, dl.sha)
-	if err != nil {
-		return err
-	}
-	added, removed, moved, _ := atomicDiff(current, dl.entries, nil)
-	summary := atomicSummary("plugin-marketplace", name, oldSHA, dl.sha, count, subjects, changed, added, removed, moved)
-	proceed, err := gateUpdate(options, confirm, summary)
-	if err != nil || !proceed {
-		return err
-	}
-	return withRootLocks(boundedCtx, []string{root}, func(ctx context.Context, held *heldLocks) error {
+	unchanged := dl.sha == oldSHA && dl.tracking == current[0].RefTracking
+	if !unchanged {
 		if err := boundedContextError(ctx, dl.url); err != nil {
-			return err
+			return nil, err
 		}
-		locked, err := LoadCatalog(root, LibraryTypePlugin)
+		count, subjects, changed, err := marketplaceDiffReview(ctx, dl.url, runner, oldSHA, dl.sha)
+		if err != nil {
+			return nil, err
+		}
+		added, removed, moved, _ := atomicDiff(current, dl.entries, nil)
+		summary := atomicSummary("plugin-marketplace", name, oldSHA, dl.sha, count, subjects, changed, added, removed, moved)
+		if len(dl.skipped) > 0 {
+			summary += "\n" + strings.Join(dl.skipped, "\n")
+		}
+		proceed, err := gateUpdate(options, confirm, summary)
+		if err != nil || !proceed {
+			return nil, err
+		}
+	}
+	// Unchanged pin: still report skips and reconcile membership
+	// differences (e.g. legacy Codex-only rows dropped from the index).
+	changedMembership := len(dl.entries) != len(current)
+	if !changedMembership {
+		for _, entry := range dl.entries {
+			found := false
+			for _, row := range current {
+				if row.Name == entry.Name && row.Path == entry.Path {
+					found = true
+					break
+				}
+			}
+			if !found {
+				changedMembership = true
+				break
+			}
+		}
+	}
+	if unchanged && !changedMembership {
+		if len(stdout) > 0 && stdout[0] != nil {
+			for _, line := range dl.skipped {
+				if err := writeLine(stdout[0], line); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return nil, nil
+	}
+	if unchanged && changedMembership {
+		// Membership-only reconciliation needs no diff review, but
+		// confirmation still gates the catalog mutation.
+		added, removed, moved, _ := atomicDiff(current, dl.entries, nil)
+		summary := atomicSummary("plugin-marketplace", name, oldSHA, dl.sha, 0, nil, nil, added, removed, moved)
+		if len(dl.skipped) > 0 {
+			summary += "\n" + strings.Join(dl.skipped, "\n")
+		}
+		proceed, err := gateUpdate(options, confirm, summary)
+		if err != nil || !proceed {
+			return nil, err
+		}
+	}
+	return &updatePlan{typ: LibraryTypePlugin, kind: "plugin-marketplace", name: name, members: current, entries: dl.entries, tracking: dl.tracking, skipped: dl.skipped}, nil
+}
+
+// commitUpdatePlans applies every plan under one library lock. All plans
+// are applied to in-memory working copies and every cross-type collision
+// is checked against the fully merged catalogs before any catalog file
+// is written, so a collision in any plan leaves every catalog untouched.
+func commitUpdatePlans(ctx context.Context, root string, plans []updatePlan) error {
+	return withRootLocks(ctx, []string{root}, func(ctx context.Context, held *heldLocks) error {
+		skills, err := LoadCatalog(root, LibraryTypeSkill)
 		if err != nil {
 			return err
 		}
-		lockedCurrent := marketplaceRows(locked, name)
-		if len(lockedCurrent) == 0 {
-			return concurrentCatalogConflict("plugin marketplace", name)
-		}
-		for _, row := range lockedCurrent {
-			if row.Repository != current[0].Repository || row.MarketplaceFormat != current[0].MarketplaceFormat || row.Ref != oldSHA {
-				return concurrentCatalogConflict("plugin marketplace", name)
-			}
-		}
-		others := make([]CatalogEntry, 0, len(locked))
-		for _, entry := range locked {
-			if !isMarketplaceEntry(entry, name) {
-				others = append(others, entry)
-			}
-		}
-		if err := requireNoPluginNameCollision(others, dl.entries); err != nil {
+		plugins, err := LoadCatalog(root, LibraryTypePlugin)
+		if err != nil {
 			return err
 		}
-		byName := make(map[string]CatalogEntry, len(lockedCurrent))
-		for _, row := range lockedCurrent {
-			byName[row.Name] = row
-		}
-		for i := range dl.entries {
-			if existing, ok := byName[dl.entries[i].Name]; ok {
-				if existing.Category != "" {
-					dl.entries[i].Category = existing.Category
-				}
-				if existing.Description != "" {
-					dl.entries[i].Description = existing.Description
-				}
+		var skillReplacements, pluginReplacements []CatalogEntry
+		skillChanged, pluginChanged := false, false
+		for i := range plans {
+			plan := &plans[i]
+			var replacements []CatalogEntry
+			var changed bool
+			skills, plugins, replacements, changed, err = plan.apply(root, skills, plugins)
+			if err != nil {
+				return err
 			}
-			dl.entries[i].RefTracking = dl.tracking
+			if plan.typ == LibraryTypeSkill {
+				skillReplacements = append(skillReplacements, replacements...)
+				skillChanged = skillChanged || changed
+			} else {
+				pluginReplacements = append(pluginReplacements, replacements...)
+				pluginChanged = pluginChanged || changed
+			}
 		}
-		return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(others, dl.entries...))
+		if err := requireNoCrossTypeGitCollision(skillReplacements, plugins, LibraryTypePlugin); err != nil {
+			return err
+		}
+		if err := requireNoCrossTypeGitCollision(pluginReplacements, skills, LibraryTypeSkill); err != nil {
+			return err
+		}
+		if skillChanged {
+			if err := writeCatalogLocked(ctx, held, root, LibraryTypeSkill, skills); err != nil {
+				return err
+			}
+		}
+		if pluginChanged {
+			if err := writeCatalogLocked(ctx, held, root, LibraryTypePlugin, plugins); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -824,7 +954,7 @@ func marketplaceDiffReview(ctx context.Context, url string, runner CommandRunner
 // for all of its members, and each standalone remote skill or plugin
 // gets one confirmation. Local entries are untouched. A decline or
 // dry-run for one source does not block the others.
-func UpdateAllLibrary(ctx context.Context, root string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate) error {
+func UpdateAllLibrary(ctx context.Context, root string, runner CommandRunner, options UpdateOptions, confirm ConfirmUpdate, stdout ...io.Writer) error {
 	skills, err := LoadCatalog(root, LibraryTypeSkill)
 	if err != nil {
 		return err
@@ -845,19 +975,25 @@ func UpdateAllLibrary(ctx context.Context, root string, runner CommandRunner, op
 				skillRepos[segments[0]] = true
 				continue
 			}
+			// Root-only skill-repo: Name == prefix, Path == ".".
+			skillRepos[entry.Name] = true
+			continue
 		}
 		standaloneSkills = append(standaloneSkills, entry)
 	}
-	// Group marketplace members by category.
+	// Group marketplace members by <marketplace>/ name prefix (immutable
+	// source metadata), not by curated Category.
 	marketplaces := map[string]bool{}
 	var standalonePlugins []CatalogEntry
 	for _, entry := range plugins {
 		if entry.Source != "git" {
 			continue
 		}
-		if isMarketplaceEntry(entry, entry.Category) {
-			marketplaces[entry.Category] = true
-			continue
+		if entry.MarketplaceFormat != "" {
+			if prefix, _, ok := strings.Cut(entry.Name, "/"); ok && validMarketplaceName(prefix) {
+				marketplaces[prefix] = true
+				continue
+			}
 		}
 		standalonePlugins = append(standalonePlugins, entry)
 	}
@@ -879,17 +1015,47 @@ func UpdateAllLibrary(ctx context.Context, root string, runner CommandRunner, op
 			firstErr = err
 		}
 	}
+	// Prepare every source without holding the lock, continuing past
+	// errors so a later cross-type collision is still detected even
+	// when an earlier source failed with an unrelated error. No
+	// catalog is written until every plan is ready.
+	var plans []updatePlan
+	collect := func(plan *updatePlan, err error) {
+		record(err)
+		if plan != nil {
+			plans = append(plans, *plan)
+		}
+	}
 	for _, name := range repoNames {
-		record(UpdateSkillRepo(ctx, root, name, runner, options, confirm))
+		collect(prepareSkillRepo(ctx, root, name, runner, options, confirm))
 	}
 	for _, entry := range standaloneSkills {
-		record(UpdateRemoteSkillWithOptions(ctx, root, entry.Name, runner, options, confirm))
+		collect(prepareRemoteSkill(ctx, root, entry.Name, runner, options, confirm))
 	}
 	for _, name := range marketplaceNames {
-		record(UpdatePluginMarketplaceWithOptions(ctx, root, name, runner, options, confirm))
+		plan, err := preparePluginMarketplace(ctx, root, name, runner, options, confirm, stdout...)
+		if plan != nil && err == nil {
+			plans = append(plans, *plan)
+		} else {
+			record(err)
+		}
 	}
 	for _, entry := range standalonePlugins {
-		record(UpdateRemotePluginWithOptions(ctx, root, entry.Name, runner, options, confirm))
+		collect(prepareRemotePlugin(ctx, root, entry.Name, runner, options, confirm))
+	}
+	if len(plans) > 0 {
+		if err := commitUpdatePlans(ctx, root, plans); err != nil {
+			record(err)
+		}
+	}
+	if len(stdout) > 0 && stdout[0] != nil {
+		for _, plan := range plans {
+			for _, line := range plan.skipped {
+				if err := writeLine(stdout[0], line); err != nil {
+					record(err)
+				}
+			}
+		}
 	}
 	return firstErr
 }

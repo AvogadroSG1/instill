@@ -31,6 +31,7 @@ var skillRepoAutoExcludeSegments = map[string]bool{
 	"tests":        true,
 	"testdata":     true,
 	"fixtures":     true,
+	"vendor":       true,
 }
 
 // AddSkillRepo discovers every SKILL.md under the scan root of a remote
@@ -104,7 +105,7 @@ func AddSkillRepo(ctx context.Context, root, repository string, runner CommandRu
 	}
 	defer snapshot.close()
 
-	entries, err := discoverSkillRepoEntries(snapshot, parsed.cloneURL, prefix, scanRoot, excludes)
+	entries, effectiveScanRoot, err := discoverSkillRepoEntries(snapshot, parsed.cloneURL, prefix, scanRoot, excludes)
 	if err != nil {
 		return err
 	}
@@ -173,7 +174,7 @@ func AddSkillRepo(ctx context.Context, root, repository string, runner CommandRu
 		record := skillRepoScanRecord{
 			Repository: parsed.cloneURL,
 			Prefix:     prefix,
-			Root:       scanRoot,
+			Root:       effectiveScanRoot,
 			Exclude:    excludes,
 			SHA:        snapshot.sha,
 		}
@@ -340,10 +341,10 @@ func skillRepoHasPrefix(root, repository, prefix string) bool {
 // nested inside another skill belongs to that skill), and derives each
 // entry's name, category, and description. An empty scanRoot selects
 // skills/ when the repository has one, else the repository root.
-func discoverSkillRepoEntries(snapshot *gitSnapshot, cloneURL, prefix, scanRoot string, excludes []string) ([]CatalogEntry, error) {
+func discoverSkillRepoEntries(snapshot *gitSnapshot, cloneURL, prefix, scanRoot string, excludes []string) ([]CatalogEntry, string, error) {
 	files, err := snapshot.listFiles()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if scanRoot == "" {
 		scanRoot = "."
@@ -375,6 +376,12 @@ func discoverSkillRepoEntries(snapshot *gitSnapshot, cloneURL, prefix, scanRoot 
 		dirs = append(dirs, dir)
 	}
 	sort.SliceStable(dirs, func(i, j int) bool {
+		if dirs[i] == "." {
+			return dirs[j] != "."
+		}
+		if dirs[j] == "." {
+			return false
+		}
 		return strings.Count(dirs[i], "/") < strings.Count(dirs[j], "/")
 	})
 
@@ -383,7 +390,7 @@ func discoverSkillRepoEntries(snapshot *gitSnapshot, cloneURL, prefix, scanRoot 
 	for _, dir := range dirs {
 		nested := false
 		for _, ancestor := range accepted {
-			if ancestor != "." && strings.HasPrefix(dir, ancestor+"/") {
+			if ancestor == "." || strings.HasPrefix(dir, ancestor+"/") {
 				nested = true
 				break
 			}
@@ -416,7 +423,7 @@ func discoverSkillRepoEntries(snapshot *gitSnapshot, cloneURL, prefix, scanRoot 
 		}
 		content, err := snapshot.regularFile(skillFile)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		entries = append(entries, CatalogEntry{
 			Type:        LibraryTypeSkill,
@@ -429,7 +436,7 @@ func discoverSkillRepoEntries(snapshot *gitSnapshot, cloneURL, prefix, scanRoot 
 			Description: skillRepoFrontmatterDescription(content),
 		})
 	}
-	return entries, nil
+	return entries, scanRoot, nil
 }
 
 func skillRepoDirExcluded(dir string, excludes []string) bool {
@@ -505,7 +512,24 @@ func isSkillRepoRemoteSkill(root string, entry CatalogEntry) bool {
 	if err != nil || parsed.repoPath == "" {
 		return false
 	}
-	if entry.Path == "" || entry.Path == "." || entry.Path != normalizedGitPath(entry.Path) {
+	if entry.Path == "" || entry.Path != normalizedGitPath(entry.Path) {
+		return false
+	}
+	// Root-only skill-repo: a single SKILL.md at the repository root
+	// produces Name == prefix and Path == "."; recognize it only via a
+	// persisted sidecar scan record for this repository and prefix that
+	// actually scanned the repository root (Root == "."), so a
+	// standalone root skill is not hijacked by a --root skills scan or
+	// by an auto-scoped skills/ scan (which now persists Root "skills").
+	if entry.Path == "." {
+		if len(strings.Split(entry.Name, "/")) != 1 {
+			return false
+		}
+		for _, record := range skillRepoScanRecordsForRepository(root, entry.Repository) {
+			if record.Prefix == entry.Name && record.Root == "." {
+				return true
+			}
+		}
 		return false
 	}
 	segments := strings.Split(entry.Name, "/")
