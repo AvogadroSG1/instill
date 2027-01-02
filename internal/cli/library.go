@@ -180,6 +180,14 @@ func newLibraryUpdateCommand(cfg commandConfig) *cobra.Command {
 // confirm so the library fails cleanly naming --yes. When neither stdin
 // nor an isTTY probe is configured (legacy callers), accept unprompted.
 func updateConfirm(cfg commandConfig, options instill.UpdateOptions) (instill.ConfirmUpdate, error) {
+	if options.DryRun {
+		return func(summary string) (bool, error) {
+			if _, err := fmt.Fprintln(cfg.stdout, summary); err != nil {
+				return false, instill.NewExitError(instill.ExitFilesystem, "error: cannot write output: "+err.Error())
+			}
+			return true, nil
+		}, nil
+	}
 	if options.Yes {
 		return func(string) (bool, error) { return true, nil }, nil
 	}

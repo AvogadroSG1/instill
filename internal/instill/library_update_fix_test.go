@@ -48,12 +48,19 @@ func fixGitRunner(t *testing.T, url, oldSHA, newSHA string, files, oldFiles map[
 		case strings.HasSuffix(command, " fetch --depth 1 origin "+oldSHA):
 			fetchedOld = true
 			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, nil
+		case strings.Contains(command, " fetch --deepen "):
+			return nil, nil
 		case strings.Contains(command, " rev-list --count "):
 			requireFetched(command)
 			return []byte("2\n"), nil
 		case strings.Contains(command, " log --format="):
 			requireFetched(command)
 			return []byte(strings.Join(logSubjects, "\n") + "\n"), nil
+		case strings.Contains(command, " diff --name-status -M "):
+			requireFetched(command)
+			return []byte(""), nil
 		case strings.Contains(command, " diff --name-only "):
 			requireFetched(command)
 			return []byte(strings.Join(changedFiles, "\n") + "\n"), nil
@@ -220,13 +227,22 @@ func TestFixRealGitSkillUpdateFetchesBothSHAs(t *testing.T) {
 	_ = probe.Close() //nolint:errcheck // best-effort release of the probe port
 	// Serve the bare repo over git:// so parseGitRepository accepts the
 	// transport; skip cleanly when no daemon is available.
-	daemon := exec.Command("git", "daemon", "--base-path="+base, "--export-all", "--reuseaddr", "--listen=127.0.0.1", "--port="+strconv.Itoa(port))
+	pidFile := filepath.Join(base, "git-daemon.pid")
+	daemon := exec.Command("git", "daemon", "--base-path="+base, "--export-all", "--reuseaddr", "--listen=127.0.0.1", "--port="+strconv.Itoa(port), "--pid-file="+pidFile)
 	daemon.Dir = base
 	daemon.Env = os.Environ()
 	if err := daemon.Start(); err != nil {
 		t.Skip("cannot start git daemon: " + err.Error())
 	}
-	defer daemon.Process.Kill() //nolint:errcheck // best-effort cleanup
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				killTestDaemon(pid)
+			}
+		}
+		_ = daemon.Process.Kill() //nolint:errcheck // best-effort cleanup
+		_ = daemon.Wait()         //nolint:errcheck // reap the daemon process
+	})
 	repoURL := "git://127.0.0.1:" + strconv.Itoa(port) + "/skills.git"
 	deadline := time.Now().Add(5 * time.Second)
 	var lastOut []byte
@@ -265,30 +281,29 @@ func TestFixRealGitSkillUpdateFetchesBothSHAs(t *testing.T) {
 
 // TestFixRefTrackingForTagsAndBranches pins the tag-vs-branch detection:
 // a ref resolving under refs/tags/ records "fixed", a branch records
-// "branch", and a 40-char SHA records "fixed" without any lookup.
+// "branch:<name>", and a 40-char SHA records "fixed" without any lookup.
+// A branch wins over a same-named tag.
 func TestFixRefTrackingForTagsAndBranches(t *testing.T) {
 	url := "https://github.com/owner/skills.git"
-	runner := func(name string, args ...string) ([]byte, error) {
-		if name == "git" && len(args) >= 2 && args[0] == "ls-remote" && args[1] == url {
-			return []byte(
-				"3333333333333333333333333333333333333333\trefs/heads/main\n" +
-					"4444444444444444444444444444444444444444\trefs/tags/v1.2.3\n" +
-					"5555555555555555555555555555555555555555\trefs/tags/v1.2.3^{}\n"), nil
-		}
-		t.Fatalf("unexpected command: %s %v", name, args)
-		return nil, nil
+	output := "3333333333333333333333333333333333333333\trefs/heads/main\n" +
+		"4444444444444444444444444444444444444444\trefs/tags/v1.2.3\n" +
+		"5555555555555555555555555555555555555555\trefs/tags/v1.2.3^{}\n" +
+		"6666666666666666666666666666666666666666\trefs/heads/release\n" +
+		"7777777777777777777777777777777777777777\trefs/tags/release\n"
+	if _, got, err := resolveRefWithTracking(output, "v1.2.3", url, false); err != nil || got != "fixed" {
+		t.Fatalf("resolveRefWithTracking(v1.2.3) = %q, %v; want fixed", got, err)
 	}
-	if got := refTrackingFor(context.Background(), url, "v1.2.3", runner); got != "fixed" {
-		t.Fatalf("refTrackingFor(v1.2.3) = %q, want fixed", got)
+	if _, got, err := resolveRefWithTracking(output, "main", url, false); err != nil || got != "branch:main" {
+		t.Fatalf("resolveRefWithTracking(main) = %q, %v; want branch:main", got, err)
 	}
-	if got := refTrackingFor(context.Background(), url, "main", runner); got != "branch" {
-		t.Fatalf("refTrackingFor(main) = %q, want branch", got)
+	if _, got, err := resolveRefWithTracking(output, "release", url, false); err != nil || got != "branch:release" {
+		t.Fatalf("resolveRefWithTracking(release) = %q, %v; want branch:release", got, err)
 	}
-	if got := refTrackingFor(context.Background(), url, "4444444444444444444444444444444444444444", runner); got != "fixed" {
-		t.Fatalf("refTrackingFor(SHA) = %q, want fixed", got)
+	if _, got, err := resolveRefWithTracking(output, "release", url, true); err != nil || got != "branch:release" {
+		t.Fatalf("resolveRefWithTracking(release, branchOnly) = %q, %v; want branch:release", got, err)
 	}
-	if got := refTrackingFor(context.Background(), url, "", runner); got != "" {
-		t.Fatalf("refTrackingFor(\"\") = %q, want empty", got)
+	if _, _, err := resolveRefWithTracking(output, "v1.2.3", url, true); err == nil {
+		t.Fatalf("resolveRefWithTracking(v1.2.3, branchOnly) expected error, got nil")
 	}
 }
 
@@ -388,6 +403,8 @@ func TestFixMarketplaceUpdateHonorsRef(t *testing.T) {
 			return []byte("1\n"), nil
 		case strings.Contains(command, " log --format="):
 			return []byte("release v1.2.3\n"), nil
+		case strings.Contains(command, " diff --name-status -M "):
+			return []byte(""), nil
 		case strings.Contains(command, " diff --name-only "):
 			return []byte("plugins/a/.claude-plugin/plugin.json\n"), nil
 		default:

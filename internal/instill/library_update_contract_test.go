@@ -104,10 +104,16 @@ func ahq8GitRunner(t *testing.T, url, oldSHA, newSHA string, files, oldFiles map
 			strings.HasSuffix(command, " fetch --depth 1 origin "+newSHA),
 			strings.HasSuffix(command, " fetch --depth 1 origin "+oldSHA):
 			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, nil
+		case strings.Contains(command, " fetch --deepen "):
+			return nil, nil
 		case strings.Contains(command, " rev-list --count "):
 			return []byte("2\n"), nil
 		case strings.Contains(command, " log --format="):
 			return []byte(strings.Join(logSubjects, "\n") + "\n"), nil
+		case strings.Contains(command, " diff --name-status -M "):
+			return []byte(""), nil
 		case strings.Contains(command, " diff --name-only "):
 			return []byte(strings.Join(changedFiles, "\n") + "\n"), nil
 		case strings.Contains(command, " rev-parse HEAD"):
@@ -519,5 +525,29 @@ func TestContractLibraryUpdateSingleEntryMoveAcceptedWithFlag(t *testing.T) {
 	}
 	if entry.Description != "Docker skill" {
 		t.Fatalf("Description = %q, want curated description preserved", entry.Description)
+	}
+}
+
+func TestContractLibraryUpdatePersistsTrackingOnlyChange(t *testing.T) {
+	root := t.TempDir()
+	url := "https://github.com/owner/skills.git"
+	// Same SHA and Path, but the stored tracking is legacy "branch"
+	// while an explicit --ref main resolves as branch:main. The
+	// update must persist the tracking change instead of early-returning.
+	ahq8WriteCatalog(t, root, LibraryTypeSkill, []CatalogEntry{{
+		Name: "docker", Category: "devops", Path: "docker", Source: "git",
+		Repository: url, Ref: ahq8NewSHA, RefTracking: "branch", Description: "Docker skill",
+	}})
+	runner := ahq8GitRunner(t, url, ahq8OldSHA, ahq8NewSHA,
+		map[string]string{"docker/SKILL.md": ahq8SkillMD("Docker skill v2")},
+		map[string]string{"docker/SKILL.md": ahq8SkillMD("Docker skill")},
+		[]string{"fix docker docs"}, []string{"docker/SKILL.md"})
+	confirm := &ahq8Confirm{answers: []bool{true}}
+	if err := UpdateRemoteSkillWithOptions(context.Background(), root, "docker", runner, UpdateOptions{Ref: "main"}, confirm.confirm); err != nil {
+		t.Fatalf("UpdateRemoteSkillWithOptions error = %v", err)
+	}
+	entry := ahq8EntryByName(t, ahq8Load(t, root, LibraryTypeSkill), "docker")
+	if entry.RefTracking != "branch:main" {
+		t.Fatalf("RefTracking = %q, want branch:main", entry.RefTracking)
 	}
 }

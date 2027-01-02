@@ -10,12 +10,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// RemotePluginOptions controls a remote plugin add. Path and Ref are
-// optional: an empty Path triggers default discovery, and an empty Ref pins
-// the repository HEAD.
 type RemotePluginOptions struct {
-	Path string
-	Ref  string
+	Path       string
+	Ref        string
+	BranchOnly bool
 }
 
 // AddRemotePlugin adds a remote plugin with default discovery and HEAD
@@ -34,7 +32,6 @@ func AddRemotePluginWithOptions(ctx context.Context, root, repository string, ru
 	if err != nil {
 		return err
 	}
-	entry.RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
 	if err := boundedContextError(boundedCtx, entry.Repository); err != nil {
 		return err
 	}
@@ -144,33 +141,53 @@ var remotePluginMarketplaceIndexes = []string{
 }
 
 func resolveRemotePlugin(ctx context.Context, repository string, runner CommandRunner, options RemotePluginOptions) (CatalogEntry, error) {
+	entry, snapshot, err := resolveRemotePluginSnapshot(ctx, repository, runner, options)
+	if snapshot != nil {
+		snapshot.close()
+	}
+	return entry, err
+}
+
+// resolveRemotePluginSnapshot resolves the ref and returns the open
+// snapshot so a missing pinned subpath can be rediscovered at the same
+// commit without a second ref lookup. The caller owns closing it.
+func resolveRemotePluginSnapshot(ctx context.Context, repository string, runner CommandRunner, options RemotePluginOptions) (CatalogEntry, *gitSnapshot, error) {
 	parsed, err := parseGitRepository(repository)
 	if err != nil {
-		return CatalogEntry{}, err
+		return CatalogEntry{}, nil, err
 	}
 	name := lastPathSegment(parsed.repoPath)
 	if name == "" {
-		return CatalogEntry{}, NewExitError(ExitGeneral, "error: repository "+repository+" does not name a plugin")
+		return CatalogEntry{}, nil, NewExitError(ExitGeneral, "error: repository "+repository+" does not name a plugin")
 	}
-	snapshot, _, err := openGitSnapshotWithOptions(ctx, repository, options.Ref, runner, true)
+	snapshot, tracking, err := openGitSnapshotWithTracking(ctx, repository, options.Ref, runner, true, resolveOptions{BranchOnly: options.BranchOnly})
 	if err != nil {
-		return CatalogEntry{}, err
+		return CatalogEntry{}, nil, err
 	}
-	defer snapshot.close()
+	entry, err := locateRemotePlugin(snapshot, parsed.cloneURL, name, tracking, options.Path)
+	if err != nil {
+		return CatalogEntry{Type: LibraryTypePlugin, Name: name, Source: "git", Repository: parsed.cloneURL, Ref: snapshot.sha, RefTracking: tracking}, snapshot, err
+	}
+	return entry, snapshot, nil
+}
 
+// locateRemotePlugin finds the plugin package in an already-resolved
+// snapshot. A pinned Path is probed directly; otherwise the root
+// manifests or the single discovered package wins.
+func locateRemotePlugin(snapshot *gitSnapshot, cloneURL, name, tracking, pinnedPath string) (CatalogEntry, error) {
 	packagePath := "."
-	if options.Path != "" {
-		packagePath = normalizedGitPath(options.Path)
+	if pinnedPath != "" {
+		packagePath = normalizedGitPath(pinnedPath)
 		if packagePath == "" {
-			return CatalogEntry{}, NewExitError(ExitGeneral, "error: invalid --path "+options.Path)
+			return CatalogEntry{}, NewExitError(ExitGeneral, "error: invalid --path "+pinnedPath)
 		}
 	}
 	if description, found, err := probePluginManifests(snapshot, packagePath); err != nil {
 		return CatalogEntry{}, err
 	} else if found {
-		return CatalogEntry{Type: LibraryTypePlugin, Name: name, Path: packagePath, Source: "git", Repository: parsed.cloneURL, Ref: snapshot.sha, Description: description}, nil
+		return CatalogEntry{Type: LibraryTypePlugin, Name: name, Path: packagePath, Source: "git", Repository: cloneURL, Ref: snapshot.sha, RefTracking: tracking, Description: description}, nil
 	}
-	if options.Path != "" {
+	if pinnedPath != "" {
 		return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote plugin is missing .claude-plugin/plugin.json, .codex-plugin/plugin.json, plugin.json, or apm.yml at "+packagePath+" in "+snapshot.sha)
 	}
 	discovered, ok, err := discoverPluginPackage(snapshot)
@@ -181,12 +198,12 @@ func resolveRemotePlugin(ctx context.Context, repository string, runner CommandR
 		if description, found, err := probePluginManifests(snapshot, discovered); err != nil {
 			return CatalogEntry{}, err
 		} else if found {
-			return CatalogEntry{Type: LibraryTypePlugin, Name: name, Path: discovered, Source: "git", Repository: parsed.cloneURL, Ref: snapshot.sha, Description: description}, nil
+			return CatalogEntry{Type: LibraryTypePlugin, Name: name, Path: discovered, Source: "git", Repository: cloneURL, Ref: snapshot.sha, RefTracking: tracking, Description: description}, nil
 		}
 	}
 	for _, index := range remotePluginMarketplaceIndexes {
 		if snapshot.fileExists(index) {
-			return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote repository is a plugin marketplace; add it with 'instill library add plugin-marketplace "+repository+"'")
+			return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote repository is a plugin marketplace; add it with 'instill library add plugin-marketplace "+cloneURL+"'")
 		}
 	}
 	return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote plugin is missing .claude-plugin/plugin.json, .codex-plugin/plugin.json, plugin.json, or apm.yml at "+snapshot.sha)

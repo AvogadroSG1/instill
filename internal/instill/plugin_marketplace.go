@@ -68,16 +68,17 @@ type pluginMarketplaceSourceRef struct {
 	repository string
 	format     PluginMarketplaceFormat
 	ref        string
+	branchOnly bool
 }
 
 // marketplaceDownload is the result of resolving a marketplace repository
 // into an ephemeral snapshot. No disk mirror is created: entries are direct
 // git pins into the marketplace repository.
 type marketplaceDownload struct {
-	name, url, sha string
-	format         PluginMarketplaceFormat
-	entries        []CatalogEntry
-	skipped        []string
+	name, url, sha, tracking string
+	format                   PluginMarketplaceFormat
+	entries                  []CatalogEntry
+	skipped                  []string
 }
 
 // AddPluginMarketplace resolves the default-branch commit of one plugin
@@ -114,6 +115,9 @@ func AddPluginMarketplace(ctx context.Context, options PluginMarketplaceOptions)
 		}
 		if err := requireNoPluginNameCollision(plugins, dl.entries); err != nil {
 			return err
+		}
+		for i := range dl.entries {
+			dl.entries[i].RefTracking = dl.tracking
 		}
 		return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(plugins, dl.entries...))
 	})
@@ -187,13 +191,13 @@ func UpdatePluginMarketplace(ctx context.Context, root, name string, runner Comm
 // downloadPluginMarketplace checks out the commit for source.ref (or the
 // default-branch HEAD when ref is empty) into an ephemeral temporary
 // directory outside the library, resolves its plugins, and removes the
-// checkout. Reachability validation is skipped: the marketplace index is
-// read from the pinned snapshot.
+// checkout. Reachability validation is always on, so an explicit
+// --ref <40-char-sha> pin cannot bypass origin-reachability checks.
 func downloadPluginMarketplace(ctx context.Context, source pluginMarketplaceSourceRef, runner CommandRunner) (*marketplaceDownload, error) {
 	if source.format != "" && source.format != PluginMarketplaceFormatClaude && source.format != PluginMarketplaceFormatCodex {
 		return nil, NewExitError(ExitGeneral, "error: unsupported plugin marketplace format: "+string(source.format))
 	}
-	snapshot, url, err := openGitSnapshotWithOptions(ctx, source.repository, source.ref, runner, false)
+	snapshot, tracking, err := openGitSnapshotWithTracking(ctx, source.repository, source.ref, runner, true, resolveOptions{BranchOnly: source.branchOnly})
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +252,7 @@ func downloadPluginMarketplace(ctx context.Context, source pluginMarketplaceSour
 	if err != nil {
 		return nil, NewExitError(ExitFilesystem, "error: cannot resolve plugin marketplace staging directory: "+err.Error())
 	}
-	dl := &marketplaceDownload{name: mf.Name, url: url, sha: snapshot.sha, format: format}
+	dl := &marketplaceDownload{name: mf.Name, url: snapshot.url, sha: snapshot.sha, tracking: tracking, format: format}
 	for _, plugin := range mf.Plugins {
 		entry, reason := dl.resolvePlugin(stagingReal, staging, plugin)
 		if reason != "" {

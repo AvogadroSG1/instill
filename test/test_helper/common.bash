@@ -48,7 +48,10 @@ sha="3333333333333333333333333333333333333333"
 command="$*"
 case "$command" in
   "ls-remote --symref https://github.com/mattpocock/skills.git HEAD")
-    printf '%s\tHEAD\n' "$sha"
+    printf 'ref: refs/heads/main\tHEAD\n%s\tHEAD\n' "$sha"
+    ;;
+  "ls-remote https://github.com/mattpocock/skills.git")
+    printf '%s\trefs/heads/main\n' "$sha"
     ;;
   init\ *)
     mkdir -p "$2/.git"

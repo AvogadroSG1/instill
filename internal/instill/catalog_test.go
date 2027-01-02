@@ -1050,3 +1050,22 @@ func TestPluginCatalogMigratesLegacyRowsOnlyOnWrite(t *testing.T) {
 	requireNoError(t, WriteCatalog(root, LibraryTypePlugin, entries))
 	requireContains(t, readFile(t, path), "name,category,path,source,repository,ref,description,marketplace_format")
 }
+
+func TestValidBranchTrackingRejectsBadComponents(t *testing.T) {
+	t.Parallel()
+	for _, tracking := range []string{
+		"branch:main", "branch:feature/topic", "branch:release-1.2", "branch:org/team/feature",
+	} {
+		if !validBranchTracking(tracking) {
+			t.Errorf("validBranchTracking(%q) = false, want true", tracking)
+		}
+	}
+	for _, tracking := range []string{
+		"branch:.hidden", "branch:main.lock/topic", "branch:topic/.hidden", "branch:topic/x.",
+		"branch:topic/x.lock", "branch:/main", "branch:main/", "branch:main//topic", "branch:",
+	} {
+		if validBranchTracking(tracking) {
+			t.Errorf("validBranchTracking(%q) = true, want false", tracking)
+		}
+	}
+}

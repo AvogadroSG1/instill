@@ -214,7 +214,11 @@ func TestUpdateRemoteSkillRejectsStaleSnapshotAfterRemoteResolution(t *testing.T
 	baseRunner := remoteSkillRunner(t, refreshedRemoteSkillSHA)
 	runner := func(name string, args ...string) ([]byte, error) {
 		if name == "git" && len(args) > 1 && args[0] == "ls-remote" && args[1] == "--symref" {
-			close(remoteStarted)
+			select {
+			case <-remoteStarted:
+			default:
+				close(remoteStarted)
+			}
 			<-finishRemote
 		}
 		return baseRunner(name, args...)

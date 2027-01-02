@@ -333,7 +333,11 @@ func TestUpdateRemotePluginLifecycleAndErrors(t *testing.T) {
 		})
 		runner := func(name string, args ...string) ([]byte, error) {
 			if name == "git" && len(args) > 0 && args[0] == "ls-remote" && len(args) > 1 && args[1] == "--symref" {
-				close(remoteStarted)
+				select {
+				case <-remoteStarted:
+				default:
+					close(remoteStarted)
+				}
 				<-finishRemote
 			}
 			return baseRunner(name, args...)

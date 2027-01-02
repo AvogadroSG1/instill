@@ -283,3 +283,31 @@ func TestRemoteSkillFetchStaysShallowAndSHAPinned(t *testing.T) {
 		t.Fatalf("fetch = %q, want shallow SHA-pinned fetch", fetches[0])
 	}
 }
+
+func TestBranchOnlyResolvesSHAShapedBranchName(t *testing.T) {
+	t.Parallel()
+	url := "https://github.com/owner/example.git"
+	branchSHA := "0123456789abcdef0123456789abcdef01234567"
+	runner := func(name string, args ...string) ([]byte, error) {
+		command := name + " " + strings.Join(args, " ")
+		switch {
+		case command == "git ls-remote "+url:
+			return []byte(branchSHA + "\trefs/heads/" + branchSHA + "\n"), nil
+		case strings.Contains(command, " init ") || strings.Contains(command, " remote add origin "):
+			return nil, nil
+		case strings.HasSuffix(command, " fetch --depth 1 origin "+branchSHA):
+			return nil, nil
+		default:
+			t.Fatalf("unexpected command: %s", command)
+			return nil, nil
+		}
+	}
+	snapshot, tracking, err := openGitSnapshotWithTracking(context.Background(), url, branchSHA, runner, false, resolveOptions{BranchOnly: true})
+	if err != nil {
+		t.Fatalf("openGitSnapshotWithTracking error = %v", err)
+	}
+	defer snapshot.close()
+	if snapshot.sha != branchSHA || tracking != "branch:"+branchSHA {
+		t.Fatalf("sha=%q tracking=%q, want branch resolution of SHA-shaped name", snapshot.sha, tracking)
+	}
+}

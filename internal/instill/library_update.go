@@ -48,46 +48,29 @@ func isFixedPin(entry CatalogEntry, options UpdateOptions) bool {
 	return entry.RefTracking == "fixed" && options.Ref == ""
 }
 
-// refTrackingFor records how an add-time ref was chosen: a 40-char SHA or a
-// ref resolving under refs/tags/ is a fixed pin; a branch name tracks the
-// branch. The ls-remote lookup is skipped for empty refs and SHAs, and a
-// lookup failure falls back to branch tracking so a transient remote error
-// never blocks an otherwise successful add.
-func refTrackingFor(ctx context.Context, repository, ref string, runner CommandRunner) string {
-	if ref == "" {
-		return ""
+// trackedBranchName returns the branch persisted in entry.RefTracking
+// ("branch:<name>"), or "" for HEAD, legacy "branch", and fixed pins.
+func trackedBranchName(entry CatalogEntry) string {
+	if name, ok := strings.CutPrefix(entry.RefTracking, "branch:"); ok && name != "" {
+		return name
 	}
-	if isFullGitSHA(ref) {
-		return "fixed"
-	}
-	if isTagRef(ctx, repository, ref, runner) {
-		return "fixed"
-	}
-	return "branch"
+	return ""
 }
 
-// isTagRef reports whether ref resolves under refs/tags/ at repository.
-func isTagRef(ctx context.Context, repository, ref string, runner CommandRunner) bool {
-	parsed, err := parseGitRepository(repository)
-	if err != nil {
-		return false
+// updateTargetRef picks the ref an update resolves: an explicit --ref
+// wins, then the tracked branch, then HEAD ("").
+func updateTargetRef(entry CatalogEntry, options UpdateOptions) string {
+	if options.Ref != "" {
+		return options.Ref
 	}
-	var executor *boundedGitExecutor
-	if runner == nil {
-		executor = newBoundedGitExecutor(ctx)
-		runner = executor.run
-	}
-	output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", parsed.cloneURL)
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(output), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && isFullGitSHA(fields[0]) && (fields[1] == "refs/tags/"+ref || fields[1] == "refs/tags/"+ref+"^{}") {
-			return true
-		}
-	}
-	return false
+	return trackedBranchName(entry)
+}
+
+// updateBranchOnly reports whether the target ref came from a stored
+// branch:<name> with no explicit --ref override, so resolution must stay
+// under refs/heads/ and never fall back to a tag of the same name.
+func updateBranchOnly(entry CatalogEntry, options UpdateOptions) bool {
+	return options.Ref == "" && trackedBranchName(entry) != ""
 }
 
 // updateSummary renders the diff-review summary for a single entry:
@@ -96,9 +79,13 @@ func isTagRef(ctx context.Context, repository, ref string, runner CommandRunner)
 func updateSummary(kind, name, oldSHA, newSHA string, count int, subjects, changed []string, subpath string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "update %s %s: %s -> %s\n", kind, name, oldSHA, newSHA)
-	fmt.Fprintf(&b, "%d commit(s) between %s and %s:\n", count, oldSHA, newSHA)
-	for _, subject := range subjects {
-		fmt.Fprintf(&b, "  - %s\n", subject)
+	if count < 0 {
+		fmt.Fprintf(&b, "commit history between %s and %s: (non-fast-forward or shallow boundary)\n", oldSHA, newSHA)
+	} else {
+		fmt.Fprintf(&b, "%d commit(s) between %s and %s:\n", count, oldSHA, newSHA)
+		for _, subject := range subjects {
+			fmt.Fprintf(&b, "  - %s\n", subject)
+		}
 	}
 	scope := subpath
 	if scope == "" || scope == "." {
@@ -182,26 +169,31 @@ func UpdateRemoteSkillWithOptions(ctx context.Context, root, name string, runner
 		if isFixedPin(entry, options) {
 			return nil
 		}
-		updated, err := resolveRemoteSkill(boundedCtx, entry.Repository, runner, RemoteSkillOptions{Path: entry.Path, Ref: options.Ref})
-		if err != nil {
-			// The tracked subpath may have moved: rediscover without a
-			// pinned path so the move can be gated on --accept-move
-			// instead of failing as a missing SKILL.md.
-			if entry.Path != "" && entry.Path != "." {
-				if moved, retryErr := resolveRemoteSkill(boundedCtx, entry.Repository, runner, RemoteSkillOptions{Ref: options.Ref}); retryErr == nil && moved.Path != entry.Path {
+		updated, snapshot, err := resolveRemoteSkillSnapshot(boundedCtx, entry.Repository, runner, RemoteSkillOptions{Path: entry.Path, Ref: updateTargetRef(entry, options), BranchOnly: updateBranchOnly(entry, options)})
+		if err != nil && snapshot != nil {
+			// The ref resolved but the pinned subpath is gone: rediscover
+			// inside the already-resolved snapshot at the same commit,
+			// without a second ref lookup. A ref-lookup failure leaves
+			// snapshot nil and is never retried as a move.
+			if strings.Contains(err.Error(), "is missing") && entry.Path != "" && entry.Path != "." {
+				if moved, locateErr := locateRemoteSkill(snapshot, updated.Repository, updated.Name, updated.RefTracking, ""); locateErr == nil && moved.Path != entry.Path {
 					updated, err = moved, nil
-				} else if retryErr != nil {
-					return retryErr
+				} else if locateErr != nil {
+					snapshot.close()
+					return locateErr
 				}
 			}
-			if err != nil {
-				return err
-			}
+		}
+		if snapshot != nil {
+			snapshot.close()
+		}
+		if err != nil {
+			return err
 		}
 		if err := boundedContextError(boundedCtx, updated.Repository); err != nil {
 			return err
 		}
-		if updated.Ref == entry.Ref && updated.Path == entry.Path {
+		if updated.Ref == entry.Ref && updated.Path == entry.Path && updated.RefTracking == entry.RefTracking {
 			return nil
 		}
 		if updated.Path != entry.Path && !options.AcceptMove {
@@ -215,7 +207,7 @@ func UpdateRemoteSkillWithOptions(ctx context.Context, root, name string, runner
 		if err != nil || !proceed {
 			return err
 		}
-		snapshot := entry
+		preLocked := entry
 		return withRootLocks(boundedCtx, []string{root}, func(ctx context.Context, held *heldLocks) error {
 			emitMutationTestEvent("revalidation:remote-skill:" + name)
 			if err := boundedContextError(ctx, updated.Repository); err != nil {
@@ -229,23 +221,20 @@ func UpdateRemoteSkillWithOptions(ctx context.Context, root, name string, runner
 			for index, locked := range lockedEntries {
 				if locked.Name == name {
 					lockedIndex = index
-					if !catalogRowSnapshotEqual(snapshot, locked) {
+					if !catalogRowSnapshotEqual(preLocked, locked) {
 						return concurrentCatalogConflict("skill", name)
 					}
 					updated.Name = locked.Name
 					updated.Category = locked.Category
 					updated.Description = locked.Description
-					updated.RefTracking = locked.RefTracking
-					if options.Ref != "" {
-						updated.RefTracking = refTrackingFor(boundedCtx, updated.Repository, options.Ref, runner)
-					}
+					// RefTracking already resolved pre-lock; do not re-query under lock.
 					break
 				}
 			}
 			if lockedIndex < 0 {
 				return concurrentCatalogConflict("skill", name)
 			}
-			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) {
+			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) && updated.RefTracking == lockedEntries[lockedIndex].RefTracking {
 				return nil
 			}
 			lockedEntries[lockedIndex] = updated
@@ -282,23 +271,31 @@ func UpdateRemotePluginWithOptions(ctx context.Context, root, name string, runne
 		if isFixedPin(entry, options) {
 			return nil
 		}
-		updated, err := resolveRemotePlugin(boundedCtx, entry.Repository, runner, RemotePluginOptions{Path: entry.Path, Ref: options.Ref})
-		if err != nil {
-			if entry.Path != "" && entry.Path != "." {
-				if moved, retryErr := resolveRemotePlugin(boundedCtx, entry.Repository, runner, RemotePluginOptions{Ref: options.Ref}); retryErr == nil && moved.Path != entry.Path {
+		updated, snapshot, err := resolveRemotePluginSnapshot(boundedCtx, entry.Repository, runner, RemotePluginOptions{Path: entry.Path, Ref: updateTargetRef(entry, options), BranchOnly: updateBranchOnly(entry, options)})
+		if err != nil && snapshot != nil {
+			// The ref resolved but the pinned subpath is gone: rediscover
+			// inside the already-resolved snapshot at the same commit,
+			// without a second ref lookup. A ref-lookup failure leaves
+			// snapshot nil and is never retried as a move.
+			if strings.Contains(err.Error(), "is missing") && entry.Path != "" && entry.Path != "." {
+				if moved, locateErr := locateRemotePlugin(snapshot, updated.Repository, updated.Name, updated.RefTracking, ""); locateErr == nil && moved.Path != entry.Path {
 					updated, err = moved, nil
-				} else if retryErr != nil {
-					return retryErr
+				} else if locateErr != nil {
+					snapshot.close()
+					return locateErr
 				}
 			}
-			if err != nil {
-				return err
-			}
+		}
+		if snapshot != nil {
+			snapshot.close()
+		}
+		if err != nil {
+			return err
 		}
 		if err := boundedContextError(boundedCtx, updated.Repository); err != nil {
 			return err
 		}
-		if updated.Ref == entry.Ref && updated.Path == entry.Path {
+		if updated.Ref == entry.Ref && updated.Path == entry.Path && updated.RefTracking == entry.RefTracking {
 			return nil
 		}
 		if updated.Path != entry.Path && !options.AcceptMove {
@@ -312,7 +309,7 @@ func UpdateRemotePluginWithOptions(ctx context.Context, root, name string, runne
 		if err != nil || !proceed {
 			return err
 		}
-		snapshot := entry
+		preLocked := entry
 		return withRootLocks(boundedCtx, []string{root}, func(ctx context.Context, held *heldLocks) error {
 			emitMutationTestEvent("revalidation:remote-plugin:" + name)
 			if err := boundedContextError(ctx, updated.Repository); err != nil {
@@ -326,24 +323,21 @@ func UpdateRemotePluginWithOptions(ctx context.Context, root, name string, runne
 			for index, locked := range lockedEntries {
 				if locked.Name == name {
 					lockedIndex = index
-					if !catalogRowSnapshotEqual(snapshot, locked) {
+					if !catalogRowSnapshotEqual(preLocked, locked) {
 						return concurrentCatalogConflict("plugin", name)
 					}
 					updated.Category = locked.Category
 					if locked.Description != "" {
 						updated.Description = locked.Description
 					}
-					updated.RefTracking = locked.RefTracking
-					if options.Ref != "" {
-						updated.RefTracking = refTrackingFor(boundedCtx, updated.Repository, options.Ref, runner)
-					}
+					// RefTracking already resolved pre-lock; do not re-query under lock.
 					break
 				}
 			}
 			if lockedIndex < 0 {
 				return concurrentCatalogConflict("plugin", name)
 			}
-			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) {
+			if exactCatalogGitIdentity(updated) == exactCatalogGitIdentity(lockedEntries[lockedIndex]) && updated.RefTracking == lockedEntries[lockedIndex].RefTracking {
 				return nil
 			}
 			lockedEntries[lockedIndex] = updated
@@ -354,32 +348,148 @@ func UpdateRemotePluginWithOptions(ctx context.Context, root, name string, runne
 }
 
 // atomicDiff computes added/removed/moved entry names between the old
-// and new entry sets, keyed by Name. Moved means same Name, different Path.
-func atomicDiff(oldEntries, newEntries []CatalogEntry) (added, removed, moved []string) {
+// and new entry sets, keyed by Name. Moved means same Name, different
+// Path. Unmatched old/new pairs sharing a leaf Path segment (e.g. a
+// skill moved from skills/old/foo to packages/new/foo) are also
+// reported as moves when the pairing is unambiguous. When renames
+// carries exact Git rename pairs, an unmatched old/new pair whose
+// SKILL.md (or package marker) file was renamed between the two
+// directories pairs as a move even when the leaf name changed. The
+// returned movedFrom maps each new entry name to the exact old entry
+// it was reviewed as a move from, so metadata preservation only ever
+// carries curated fields across a reviewed 1-to-1 pairing.
+func atomicDiff(oldEntries, newEntries []CatalogEntry, renames map[string]string) (added, removed, moved []string, movedFrom map[string]CatalogEntry) {
+	movedFrom = make(map[string]CatalogEntry)
 	oldByName := make(map[string]CatalogEntry, len(oldEntries))
 	for _, entry := range oldEntries {
 		oldByName[entry.Name] = entry
 	}
 	newNames := make(map[string]bool, len(newEntries))
+	matchedOld := make(map[string]bool, len(oldEntries))
+	var unmatchedNew []CatalogEntry
 	for _, entry := range newEntries {
 		newNames[entry.Name] = true
 		if old, ok := oldByName[entry.Name]; ok {
+			matchedOld[old.Name] = true
 			if old.Path != entry.Path {
 				moved = append(moved, entry.Name+" ("+old.Path+" -> "+entry.Path+")")
+				movedFrom[entry.Name] = old
 			}
 		} else {
+			unmatchedNew = append(unmatchedNew, entry)
+		}
+	}
+	var unmatchedOld []CatalogEntry
+	for _, entry := range oldEntries {
+		if !matchedOld[entry.Name] {
+			unmatchedOld = append(unmatchedOld, entry)
+		}
+	}
+	// Exact Git renames first: pair an unmatched old entry with the
+	// unmatched new entry whose directory the old entry's marker file
+	// was renamed into. This covers directory renames that change the
+	// leaf name, which leaf matching cannot see.
+	renamePairedOld := make(map[string]bool, len(unmatchedOld))
+	renamePairedNew := make(map[string]bool, len(unmatchedNew))
+	if len(renames) > 0 {
+		for _, old := range unmatchedOld {
+			for _, newEntry := range unmatchedNew {
+				if renamePairedNew[newEntry.Name] {
+					continue
+				}
+				if renamePairsPaths(renames, old.Path, newEntry.Path) {
+					renamePairedOld[old.Name] = true
+					renamePairedNew[newEntry.Name] = true
+					moved = append(moved, newEntry.Name+" ("+old.Path+" -> "+newEntry.Path+")")
+					movedFrom[newEntry.Name] = old
+					break
+				}
+			}
+		}
+	}
+	var remainingOld, remainingNew []CatalogEntry
+	for _, entry := range unmatchedOld {
+		if !renamePairedOld[entry.Name] {
+			remainingOld = append(remainingOld, entry)
+		}
+	}
+	for _, entry := range unmatchedNew {
+		if !renamePairedNew[entry.Name] {
+			remainingNew = append(remainingNew, entry)
+		}
+	}
+	// Pair by leaf Path segment only when exactly one unmatched old and
+	// one unmatched new entry share that leaf.
+	byLeaf := make(map[string][]CatalogEntry, len(remainingOld))
+	for _, entry := range remainingOld {
+		byLeaf[leafSegment(entry.Path)] = append(byLeaf[leafSegment(entry.Path)], entry)
+	}
+	pairedOld := make(map[string]bool, len(remainingOld))
+	pairedNew := make(map[string]bool, len(remainingNew))
+	for _, entry := range remainingNew {
+		candidates := byLeaf[leafSegment(entry.Path)]
+		if len(candidates) != 1 || pairedOld[candidates[0].Name] {
+			continue
+		}
+		// Require the reverse direction to be unique too.
+		reverse := 0
+		for _, other := range remainingNew {
+			if !pairedNew[other.Name] && leafSegment(other.Path) == leafSegment(entry.Path) {
+				reverse++
+			}
+		}
+		if reverse != 1 {
+			continue
+		}
+		old := candidates[0]
+		pairedOld[old.Name] = true
+		pairedNew[entry.Name] = true
+		moved = append(moved, entry.Name+" ("+old.Path+" -> "+entry.Path+")")
+		movedFrom[entry.Name] = old
+	}
+	for _, entry := range remainingNew {
+		if !pairedNew[entry.Name] {
 			added = append(added, entry.Name)
 		}
 	}
-	for _, entry := range oldEntries {
-		if !newNames[entry.Name] {
+	for _, entry := range remainingOld {
+		if !pairedOld[entry.Name] {
 			removed = append(removed, entry.Name)
 		}
 	}
 	sort.Strings(added)
 	sort.Strings(removed)
 	sort.Strings(moved)
-	return added, removed, moved
+	return added, removed, moved, movedFrom
+}
+
+// renamePairsPaths reports whether renames contains a file rename from
+// oldPath's directory to newPath's directory. Any renamed file whose
+// parent directory equals oldPath and whose new parent equals newPath
+// proves the package directory itself moved.
+func renamePairsPaths(renames map[string]string, oldPath, newPath string) bool {
+	for oldFile, newFile := range renames {
+		if parentDir(oldFile) == oldPath && parentDir(newFile) == newPath {
+			return true
+		}
+	}
+	return false
+}
+
+func parentDir(p string) string {
+	p = strings.Trim(p, "/")
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[:i]
+	}
+	return "."
+}
+
+func leafSegment(p string) string {
+	p = strings.Trim(p, "/")
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 // atomicSummary renders the diff-review summary for an atomic source:
@@ -389,9 +499,13 @@ func atomicDiff(oldEntries, newEntries []CatalogEntry) (added, removed, moved []
 func atomicSummary(kind, name, oldSHA, newSHA string, count int, subjects, changed []string, added, removed, moved []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "update %s %s: %s -> %s\n", kind, name, oldSHA, newSHA)
-	fmt.Fprintf(&b, "%d commit(s) between %s and %s:\n", count, oldSHA, newSHA)
-	for _, subject := range subjects {
-		fmt.Fprintf(&b, "  - %s\n", subject)
+	if count < 0 {
+		fmt.Fprintf(&b, "commit history between %s and %s: (non-fast-forward or shallow boundary)\n", oldSHA, newSHA)
+	} else {
+		fmt.Fprintf(&b, "%d commit(s) between %s and %s:\n", count, oldSHA, newSHA)
+		for _, subject := range subjects {
+			fmt.Fprintf(&b, "  - %s\n", subject)
+		}
 	}
 	fmt.Fprintf(&b, "changed files:\n")
 	var flagged []string
@@ -480,7 +594,7 @@ func UpdateSkillRepo(ctx context.Context, root, name string, runner CommandRunne
 			}
 		}
 	}
-	snapshot, _, err := openGitSnapshotWithOptions(boundedCtx, repository, options.Ref, runner, true)
+	snapshot, tracking, err := openGitSnapshotWithTracking(boundedCtx, repository, updateTargetRef(members[0], options), runner, true, resolveOptions{BranchOnly: updateBranchOnly(members[0], options)})
 	if err != nil {
 		return err
 	}
@@ -493,7 +607,7 @@ func UpdateSkillRepo(ctx context.Context, root, name string, runner CommandRunne
 		return NewExitError(ExitGeneral, "error: remote repository contains no skills at "+snapshot.sha)
 	}
 	newSHA := snapshot.sha
-	if newSHA == oldSHA {
+	if newSHA == oldSHA && tracking == members[0].RefTracking {
 		return nil
 	}
 	// Diff in a fresh snapshot fetching both pins: the discovery snapshot
@@ -515,10 +629,11 @@ func UpdateSkillRepo(ctx context.Context, root, name string, runner CommandRunne
 	if err != nil {
 		return err
 	}
-	added, removed, moved := atomicDiff(members, discovered)
-	if len(moved) > 0 && !options.AcceptMove {
-		return NewExitError(ExitGeneral, "error: skill-repo "+name+" moved entries ("+strings.Join(moved, ", ")+"); rerun with --accept-move to accept the subpath moves")
+	renames, err := diffSnapshot.renamedFiles(oldSHA, newSHA)
+	if err != nil {
+		return err
 	}
+	added, removed, moved, movedFrom := atomicDiff(members, discovered, renames)
 	summary := atomicSummary("skill-repo", name, oldSHA, newSHA, count, subjects, changed, added, removed, moved)
 	proceed, err := gateUpdate(options, confirm, summary)
 	if err != nil || !proceed {
@@ -558,7 +673,16 @@ func UpdateSkillRepo(ctx context.Context, root, name string, runner CommandRunne
 			merged = append(merged, entry)
 		}
 		for _, entry := range discovered {
-			if existing, ok := byName[entry.Name]; ok {
+			// Carry curated metadata only from the exact entry the
+			// reviewed diff paired this one with: a surviving entry
+			// by Name, or the reviewed 1-to-1 move source. A newly
+			// added entry never inherits a surviving or removed
+			// skill's metadata by leaf coincidence.
+			existing, ok := byName[entry.Name]
+			if !ok {
+				existing, ok = movedFrom[entry.Name]
+			}
+			if ok {
 				if existing.Category != "" {
 					entry.Category = existing.Category
 				}
@@ -566,9 +690,7 @@ func UpdateSkillRepo(ctx context.Context, root, name string, runner CommandRunne
 					entry.Description = existing.Description
 				}
 			}
-			if options.Ref != "" {
-				entry.RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
-			}
+			entry.RefTracking = tracking
 			merged = append(merged, entry)
 		}
 		return writeCatalogLocked(ctx, held, root, LibraryTypeSkill, merged)
@@ -600,7 +722,8 @@ func UpdatePluginMarketplaceWithOptions(ctx context.Context, root, name string, 
 	source := pluginMarketplaceSourceRef{
 		repository: current[0].Repository,
 		format:     current[0].MarketplaceFormat,
-		ref:        options.Ref,
+		ref:        updateTargetRef(current[0], options),
+		branchOnly: updateBranchOnly(current[0], options),
 	}
 	boundedCtx, cancel := context.WithTimeout(ctx, remoteGitTimeout)
 	defer cancel()
@@ -611,7 +734,7 @@ func UpdatePluginMarketplaceWithOptions(ctx context.Context, root, name string, 
 	if dl.name != name {
 		return NewExitError(ExitGeneral, "error: plugin marketplace name changed from "+name+" to "+dl.name+"; remove it from the catalog and add it again")
 	}
-	if dl.sha == oldSHA {
+	if dl.sha == oldSHA && dl.tracking == current[0].RefTracking {
 		return nil
 	}
 	if err := boundedContextError(boundedCtx, dl.url); err != nil {
@@ -621,10 +744,7 @@ func UpdatePluginMarketplaceWithOptions(ctx context.Context, root, name string, 
 	if err != nil {
 		return err
 	}
-	added, removed, moved := atomicDiff(current, dl.entries)
-	if len(moved) > 0 && !options.AcceptMove {
-		return NewExitError(ExitGeneral, "error: plugin marketplace "+name+" moved entries ("+strings.Join(moved, ", ")+"); rerun with --accept-move to accept the subpath moves")
-	}
+	added, removed, moved, _ := atomicDiff(current, dl.entries, nil)
 	summary := atomicSummary("plugin-marketplace", name, oldSHA, dl.sha, count, subjects, changed, added, removed, moved)
 	proceed, err := gateUpdate(options, confirm, summary)
 	if err != nil || !proceed {
@@ -669,9 +789,7 @@ func UpdatePluginMarketplaceWithOptions(ctx context.Context, root, name string, 
 					dl.entries[i].Description = existing.Description
 				}
 			}
-			if options.Ref != "" {
-				dl.entries[i].RefTracking = refTrackingFor(boundedCtx, current[0].Repository, options.Ref, runner)
-			}
+			dl.entries[i].RefTracking = dl.tracking
 		}
 		return writeCatalogLocked(ctx, held, root, LibraryTypePlugin, append(others, dl.entries...))
 	})

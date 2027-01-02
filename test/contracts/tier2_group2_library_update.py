@@ -105,14 +105,36 @@ def check_skill_repo_update(binary: str, base: pathlib.Path, apm_bin: str, failu
         sha_v2 = bump_skill_repo(work)
         push_origin(work)
 
+        before_dry = snapshot_tree(ws.lib)
         dry = ws.run(binary, "library", "update", "skill-repo", "ai_support", "--dry-run")
-        expect(dry.returncode != 0, f"non-TTY --dry-run requires confirmation (got {dry.returncode})", failures)
+        expect(dry.returncode == 0, f"non-TTY --dry-run exits 0 (got {dry.returncode}: {dry.stdout}{dry.stderr})", failures)
         expect(
-            "pass --yes" in (dry.stdout + dry.stderr),
-            "non-TTY update names --yes",
+            "update skill-repo ai_support:" in dry.stdout and "commit(s) between" in dry.stdout,
+            f"non-TTY --dry-run prints diff-review summary on stdout (got: {dry.stdout!r})",
             failures,
         )
+        expect(snapshot_tree(ws.lib) == before_dry, "non-TTY --dry-run leaves library untouched", failures)
 
+        dry_yes = ws.run(binary, "library", "update", "skill-repo", "ai_support", "--dry-run", "--yes")
+        expect(dry_yes.returncode == 0, f"--dry-run --yes exits 0 (got {dry_yes.returncode})", failures)
+        expect(
+            "update skill-repo ai_support:" in dry_yes.stdout,
+            f"--dry-run --yes still prints diff-review summary on stdout (got: {dry_yes.stdout!r})",
+            failures,
+        )
+        expect(snapshot_tree(ws.lib) == before_dry, "--dry-run --yes leaves library untouched", failures)
+
+        pty_dry = PtySession(
+            [binary, "library", "update", "skill-repo", "ai_support", "--dry-run"],
+            ws.proj,
+            ws.env(),
+            timeout=30,
+        )
+        pty_rc, pty_text = pty_dry.finish()
+        expect(pty_rc == 0, f"TTY --dry-run exits 0 without input (got {pty_rc}: {pty_text!r})", failures)
+        expect("update skill-repo ai_support:" in pty_text, f"TTY --dry-run shows review summary (got {pty_text!r})", failures)
+        expect("Update Library pin? [y/N]" not in pty_text, f"TTY --dry-run never prompts (got {pty_text!r})", failures)
+        expect(snapshot_tree(ws.lib) == before_dry, "TTY --dry-run leaves library untouched", failures)
         updated = ws.run(binary, "library", "update", "skill-repo", "ai_support", "--yes")
         expect(updated.returncode == 0, f"skill-repo update --yes succeeds: {updated.stdout}{updated.stderr}", failures)
         rows = read_csv_rows(ws.lib / "skills" / "catalog.csv")
@@ -259,6 +281,111 @@ def check_sync_frozen(binary: str, base: pathlib.Path, apm_bin: str, failures: l
     )
 
 
+def check_kxn7_branch_tracking_ancestry_and_multicommit(
+    binary: str, base: pathlib.Path, apm_bin: str, failures: list[str]
+) -> None:
+    ws = make_workspace(base, "kxn7-git", apm_bin)
+    fixture = base / "kxn7-git"
+    with GitDaemon(fixture / "repos") as daemon:
+        bare = fixture / "repos" / "multi.git"
+        init_bare(bare)
+        work = fixture / "work" / "multi"
+        init_work(work)
+        git_run(work, "remote", "add", "origin", str(bare))
+        write_text(work / "skills" / "docker" / "SKILL.md", "---\nname: docker\ndescription: Docker v1\n---\n# v1\n")
+        write_text(work / "skills" / "eks" / "SKILL.md", "---\nname: eks\ndescription: EKS v1\n---\n# v1\n")
+        sha_v1 = commit_all(work, "base: initial skills")
+        push_origin(work)
+
+        # Create release branch at v1, advance main to a different commit so origin/HEAD != release.
+        git_run(work, "checkout", "-b", "release")
+        write_text(work / "skills" / "eks" / "SKILL.md", "---\nname: eks\ndescription: EKS rel0\n---\n# rel0\n")
+        sha_rel0 = commit_all(work, "rel-0: start release branch")
+        git_run(work, "push", "-u", "origin", "release")
+
+        git_run(work, "checkout", "main")
+        write_text(work / "skills" / "docker" / "SKILL.md", "---\nname: docker\ndescription: Docker main2\n---\n# main2\n")
+        commit_all(work, "main-only: advance default branch")
+        push_origin(work)
+
+        # 1. Explicit non-tip, untagged ancestor 40-char SHA pin must be accepted by library add.
+        add_anc = ws.run(
+            binary, "library", "add", "--type", "skill", "--repository", daemon.url("multi"), "--path", "skills/docker", "--ref", sha_v1
+        )
+        expect(
+            add_anc.returncode == 0,
+            f"library add accepts non-tip ancestor SHA {sha_v1[:8]} (got {add_anc.returncode}: {add_anc.stdout}{add_anc.stderr})",
+            failures,
+        )
+
+        # Now push a same-named tag at a different SHA to ensure branch precedence over tag.
+        git_run(work, "tag", "release", sha_v1)
+        git_run(work, "push", "origin", "refs/tags/release")
+
+        # 2. --ref release persists branch:release and tracks release across updates (not main or tag).
+        add_rel = ws.run(
+            binary, "library", "add", "--type", "skill", "--repository", daemon.url("multi"), "--path", "skills/eks", "--ref", "release"
+        )
+        expect(
+            add_rel.returncode == 0,
+            f"library add --ref release succeeds (got {add_rel.returncode}: {add_rel.stdout}{add_rel.stderr})",
+            failures,
+        )
+        rows = read_csv_rows(ws.lib / "skills" / "catalog.csv") if (ws.lib / "skills" / "catalog.csv").exists() else []
+        eks_row = next((r for r in rows if r.get("path") == "skills/eks"), None)
+        expect(eks_row is not None, f"eks row recorded in catalog (got {rows!r})", failures)
+        eks_name = eks_row["name"] if eks_row else "eks"
+        if eks_row is not None:
+            expect(eks_row["ref"] == sha_rel0, "eks pins release tip sha", failures)
+            tracking = eks_row.get("ref_tracking") or ((eks_row.get(None) or [""])[0])
+            expect(
+                tracking == "branch:release",
+                f"eks persists ref_tracking=branch:release (got {tracking!r})",
+                failures,
+            )
+
+        # Advance release by 3 commits so old..new has 3 commits.
+        git_run(work, "checkout", "release")
+        for idx in (1, 2, 3):
+            write_text(work / "skills" / "eks" / "SKILL.md", f"---\nname: eks\ndescription: EKS rel{idx}\n---\n# rel{idx}\n")
+            sha_rel_tip = commit_all(work, f"rel-{idx}: commit {idx} on release")
+        git_run(work, "push", "origin", "refs/heads/release")
+
+        before = snapshot_tree(ws.lib)
+        dry = ws.run(binary, "library", "update", "--type", "skill", "--name", eks_name, "--dry-run")
+        expect(dry.returncode == 0, f"skill --dry-run exits 0 (got {dry.returncode}: {dry.stdout}{dry.stderr})", failures)
+        expect("3 commit(s)" in dry.stdout, f"multi-commit update reports 3 commits (got:\n{dry.stdout})", failures)
+        for subj in ("rel-1: commit 1 on release", "rel-2: commit 2 on release", "rel-3: commit 3 on release"):
+            expect(subj in dry.stdout, f"multi-commit update lists subject {subj!r} (got:\n{dry.stdout})", failures)
+        expect(snapshot_tree(ws.lib) == before, "skill --dry-run writes nothing", failures)
+
+        upd = ws.run(binary, "library", "update", "--type", "skill", "--name", eks_name, "--yes")
+        expect(upd.returncode == 0, f"skill update --yes succeeds (got {upd.returncode}: {upd.stdout}{upd.stderr})", failures)
+        rows_after = {r["name"]: r for r in read_csv_rows(ws.lib / "skills" / "catalog.csv")} if (ws.lib / "skills" / "catalog.csv").exists() else {}
+        expect(eks_name in rows_after, f"updated {eks_name} row remains in catalog", failures)
+        if eks_name in rows_after:
+            expect(
+                rows_after[eks_name]["ref"] == sha_rel_tip,
+                f"eks advanced along release to {sha_rel_tip[:8]} (got {rows_after[eks_name]['ref'][:8]})",
+                failures,
+            )
+            tracking_after = rows_after[eks_name].get("ref_tracking") or ((rows_after[eks_name].get(None) or [""])[0])
+            expect(
+                tracking_after == "branch:release",
+                f"eks kept ref_tracking=branch:release (got {tracking_after!r})",
+                failures,
+            )
+
+        # Deleting refs/heads/release while refs/tags/release still exists must fail update without falling back to the tag.
+        git_run(work, "push", "origin", ":refs/heads/release")
+        before_deleted = snapshot_tree(ws.lib)
+        del_upd = ws.run(binary, "library", "update", "--type", "skill", "--name", eks_name, "--yes")
+        expect(
+            del_upd.returncode != 0,
+            f"update of deleted tracked branch fails even when same-named tag exists (got {del_upd.returncode}: {del_upd.stdout}{del_upd.stderr})",
+            failures,
+        )
+        expect(snapshot_tree(ws.lib) == before_deleted, "failed deleted-branch update leaves library untouched", failures)
 def main() -> None:
     binary = sys.argv[1]
     apm_bin = find_apm_bin((1, 0, 2))
@@ -270,6 +397,7 @@ def main() -> None:
         check_skill_repo_update_pty_decline(binary, base, apm_bin, failures)
         check_plugin_marketplace(binary, base, apm_bin, failures)
         check_sync_frozen(binary, base, apm_bin, failures)
+        check_kxn7_branch_tracking_ancestry_and_multicommit(binary, base, apm_bin, failures)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     sys.exit(1 if failures else 0)

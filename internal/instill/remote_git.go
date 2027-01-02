@@ -221,7 +221,45 @@ func canonicalGitRepositoryKey(repository string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	if key, ok := azureDevOpsCanonicalKey(parsed); ok {
+		return key, true
+	}
 	return parsed.hostKey() + "/" + strings.ToLower(parsed.repoPath), true
+}
+
+// azureDevOpsCanonicalKey maps Azure DevOps transports (dev.azure.com,
+// ssh.dev.azure.com, and legacy <org>.visualstudio.com) onto one
+// dev.azure.com/<org>/<project>/<repo> identity. It only shapes the
+// canonical key; parsed.cloneURL is preserved verbatim elsewhere.
+func azureDevOpsCanonicalKey(parsed parsedGitRepository) (string, bool) {
+	segments := strings.Split(parsed.repoPath, "/")
+	switch parsed.host {
+	case "dev.azure.com":
+		// <org>/<project>/_git/<repo>
+		if len(segments) == 4 && strings.EqualFold(segments[2], "_git") && segments[0] != "" && segments[1] != "" && segments[3] != "" {
+			return "dev.azure.com/" + strings.ToLower(strings.Join(segments[:2], "/")+"/"+segments[3]), true
+		}
+	case "ssh.dev.azure.com":
+		// v3/<org>/<project>/<repo>
+		if len(segments) == 4 && strings.EqualFold(segments[0], "v3") && segments[1] != "" && segments[2] != "" && segments[3] != "" {
+			return "dev.azure.com/" + strings.ToLower(strings.Join(segments[1:], "/")), true
+		}
+	default:
+		if strings.HasSuffix(parsed.host, ".visualstudio.com") {
+			org := strings.TrimSuffix(parsed.host, ".visualstudio.com")
+			if org == "" || strings.Contains(org, ".") {
+				return "", false
+			}
+			// [DefaultCollection/]<project>/_git/<repo>
+			if len(segments) == 4 && strings.EqualFold(segments[0], "DefaultCollection") && strings.EqualFold(segments[2], "_git") {
+				return "dev.azure.com/" + strings.ToLower(org+"/"+segments[1]+"/"+segments[3]), true
+			}
+			if len(segments) == 3 && strings.EqualFold(segments[1], "_git") {
+				return "dev.azure.com/" + strings.ToLower(org+"/"+segments[0]+"/"+segments[2]), true
+			}
+		}
+	}
+	return "", false
 }
 
 func isCanonicalRemoteRepository(repository string) bool {
@@ -229,7 +267,30 @@ func isCanonicalRemoteRepository(repository string) bool {
 	return err == nil
 }
 
+// resolveOptions controls ref resolution for openGitSnapshotWithTracking.
+type resolveOptions struct {
+	// BranchOnly resolves a named ref under refs/heads/ only, never
+	// falling back to a same-named tag. Used when an update re-resolves
+	// a stored "branch:<name>" tracking: a deleted branch must fail
+	// rather than silently pinning a tag.
+	BranchOnly bool
+}
+
 func openGitSnapshotWithOptions(ctx context.Context, repository, ref string, runner CommandRunner, validateReachable bool) (*gitSnapshot, string, error) {
+	snapshot, _, err := openGitSnapshotWithTracking(ctx, repository, ref, runner, validateReachable, resolveOptions{})
+	if snapshot != nil {
+		return snapshot, snapshot.url, err
+	}
+	if parsed, perr := parseGitRepository(repository); perr == nil {
+		return nil, parsed.cloneURL, err
+	}
+	return nil, repository, err
+}
+
+// openGitSnapshotWithTracking resolves ref and reports the tracking to
+// persist: "" for HEAD, "fixed" for a SHA or tag-only ref, and
+// "branch:<name>" when refs/heads/<ref> wins over any same-named tag.
+func openGitSnapshotWithTracking(ctx context.Context, repository, ref string, runner CommandRunner, validateReachable bool, opts resolveOptions) (*gitSnapshot, string, error) {
 	parsed, err := parseGitRepository(repository)
 	if err != nil {
 		return nil, "", err
@@ -242,12 +303,23 @@ func openGitSnapshotWithOptions(ctx context.Context, repository, ref string, run
 		runner = executor.run
 	}
 
-	var sha string
+	var sha, tracking string
+	var proof *gitSnapshot
 	switch {
+	case ref != "" && opts.BranchOnly:
+		output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", url)
+		if err != nil {
+			return nil, "", classifyGitError(err, output, url)
+		}
+		sha, tracking, err = resolveRefWithTracking(string(output), ref, url, true)
+		if err != nil {
+			return nil, "", err
+		}
 	case isFullGitSHA(ref):
-		sha = ref
+		sha, tracking = ref, "fixed"
 		if validateReachable {
-			if err := validateSHAReachable(ctx, executor, runner, url, sha); err != nil {
+			proof, err = validateSHAReachable(ctx, executor, runner, url, sha)
+			if err != nil {
 				return nil, "", err
 			}
 		}
@@ -256,24 +328,30 @@ func openGitSnapshotWithOptions(ctx context.Context, repository, ref string, run
 		if err != nil {
 			return nil, "", classifyGitError(err, output, url)
 		}
-		sha, err = resolveRefSHA(string(output), ref, url)
+		sha, tracking, err = resolveRefWithTracking(string(output), ref, url, opts.BranchOnly)
 		if err != nil {
 			return nil, "", err
 		}
 	default:
-		output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", "--symref", url, "HEAD")
+		symrefOut, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", "--symref", url, "HEAD")
 		if err != nil {
-			return nil, "", classifyGitError(err, output, url)
+			return nil, "", classifyGitError(err, symrefOut, url)
 		}
-		sha, err = remoteHeadSHA(string(output))
+		sha, err = remoteHeadSHA(string(symrefOut))
 		if err != nil {
 			return nil, "", err
 		}
 		if validateReachable {
-			if err := validateSHAReachable(ctx, executor, runner, url, sha); err != nil {
+			proof, err = validateSHAReachableWithSymref(ctx, executor, runner, url, sha, string(symrefOut))
+			if err != nil {
 				return nil, "", err
 			}
 		}
+	}
+	if proof != nil {
+		// The ancestry proof already fetched sha (and its branch/tag
+		// history); reuse it instead of fetching sha a second time.
+		return proof, tracking, nil
 	}
 	snapshot, err := initGitSnapshot(ctx, executor, runner, parsed, sha)
 	if err != nil {
@@ -284,7 +362,7 @@ func openGitSnapshotWithOptions(ctx context.Context, repository, ref string, run
 		snapshot.close()
 		return nil, "", classifyGitError(err, output, url)
 	}
-	return snapshot, url, nil
+	return snapshot, tracking, nil
 }
 
 // openGitSnapshotWithSHAs opens one snapshot fetching every given SHA with
@@ -321,8 +399,30 @@ func openGitSnapshotWithSHAs(ctx context.Context, repository string, shas []stri
 	for _, sha := range unique {
 		var output []byte
 		if output, err = runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--depth", "1", "origin", sha); err != nil {
+			// An unadvertised OID may be rejected (e.g. protocol-v0
+			// origins). Fall back to bounded advertised branch/tag
+			// history, which carries the SHA when it is an ancestor
+			// of an advertised tip.
+			if ctx.Err() != nil {
+				snapshot.close()
+				return nil, "", classifyGitError(err, output, url)
+			}
+			if _, advErr := runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--depth", "1024", "origin", "+refs/heads/*:refs/remotes/origin/heads/*", "+refs/tags/*:refs/remotes/origin/tags/*"); advErr == nil {
+				if _, probeErr := runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "cat-file", "-e", sha); probeErr == nil {
+					continue
+				}
+			}
 			snapshot.close()
 			return nil, "", classifyGitError(err, output, url)
+		}
+	}
+	// --depth 1 fetches leave old..new ranges disconnected, so rev-list/log
+	// would report a false single-commit history. Deepen both endpoints
+	// until old is an ancestor of new (or the bounded cap is reached).
+	if len(unique) == 2 {
+		if err := deepenForAncestry(ctx, executor, runner, snapshot, unique[0], unique[1]); err != nil {
+			snapshot.close()
+			return nil, "", err
 		}
 	}
 	return snapshot, url, nil
@@ -348,24 +448,158 @@ func initGitSnapshot(ctx context.Context, executor *boundedGitExecutor, runner C
 	return snapshot, nil
 }
 
-// validateSHAReachable requires sha to appear on a refs/heads/* or
-// refs/tags/* line of a bare ls-remote listing, so a resolved commit that
-// no origin ref can reach is rejected before any catalog write.
-func validateSHAReachable(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, url, sha string) error {
-	output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", url)
-	if err != nil {
-		return classifyGitError(err, output, url)
+// validateSHAReachable requires sha to be reachable from a refs/heads/*
+// or refs/tags/* ref. A symref-backed HEAD match or an advertised tip
+// match returns immediately with no snapshot; a non-tip ancestor is
+// proved by fetching bounded branch/tag history (never fetching the
+// unadvertised sha first) and returns that snapshot for reuse.
+func validateSHAReachable(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, url, sha string) (*gitSnapshot, error) {
+	symref, symErr := runGitBounded(ctx, executor, runner, "git", "ls-remote", "--symref", url, "HEAD")
+	if symErr != nil {
+		return validateSHAReachableWithSymref(ctx, executor, runner, url, sha, "", true)
 	}
-	for _, line := range strings.Split(string(output), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == sha && (strings.HasPrefix(fields[1], "refs/heads/") || strings.HasPrefix(fields[1], "refs/tags/")) {
-			return nil
-		}
-	}
-	return NewExitError(ExitGeneral, "error: remote commit "+sha+" is not reachable from any branch or tag at "+url)
+	return validateSHAReachableWithSymref(ctx, executor, runner, url, sha, string(symref), true)
 }
 
-func resolveRefSHA(output, ref, url string) (string, error) {
+func validateSHAReachableWithSymref(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, url, sha, symref string, explicitSHA ...bool) (*gitSnapshot, error) {
+	isExplicitSHA := len(explicitSHA) > 0 && explicitSHA[0]
+	symErr := symref == ""
+	symrefTarget := ""
+	headSHA := ""
+	if !symErr {
+		for _, line := range strings.Split(symref, "\n") {
+			if strings.HasPrefix(line, "ref: ") {
+				if fields := strings.Fields(line); len(fields) >= 2 {
+					symrefTarget = fields[1]
+				}
+				continue
+			}
+			if fields := strings.Fields(line); len(fields) == 2 && fields[1] == "HEAD" && isFullGitSHA(fields[0]) {
+				headSHA = fields[0]
+			}
+		}
+	}
+	output, err := runGitBounded(ctx, executor, runner, "git", "ls-remote", url)
+	if err != nil || output == nil {
+		if err != nil {
+			if !isExplicitSHA && !symErr && headSHA == sha && (strings.HasPrefix(symrefTarget, "refs/heads/") || strings.HasPrefix(symrefTarget, "refs/tags/")) {
+				return nil, nil
+			}
+			return nil, classifyGitError(err, output, url)
+		}
+		return nil, NewExitError(ExitGeneral, "error: remote commit "+sha+" is not reachable from any branch or tag at "+url)
+	}
+	// Cross-check the symref claim against the bare listing: a symref
+	// line alone does not prove the target ref points at sha.
+	if headSHA == sha && (strings.HasPrefix(symrefTarget, "refs/heads/") || strings.HasPrefix(symrefTarget, "refs/tags/")) {
+		for _, line := range strings.Split(string(output), "\n") {
+			if fields := strings.Fields(line); len(fields) == 2 && fields[1] == symrefTarget && fields[0] == sha {
+				return nil, nil
+			}
+		}
+	}
+	var tips []string
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && (strings.HasPrefix(fields[1], "refs/heads/") || strings.HasPrefix(fields[1], "refs/tags/")) {
+			if fields[0] == sha {
+				return nil, nil
+			}
+			if isFullGitSHA(fields[0]) {
+				tips = append(tips, fields[0])
+			}
+		}
+	}
+	if len(tips) == 0 {
+		return nil, NewExitError(ExitGeneral, "error: remote commit "+sha+" is not reachable from any branch or tag at "+url)
+	}
+	parsed, err := parseGitRepository(url)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := initGitSnapshot(ctx, executor, runner, parsed, sha)
+	if err != nil {
+		return nil, err
+	}
+	for _, depth := range []int{64, 256, 1024} {
+		if err := ctx.Err(); err != nil {
+			snapshot.close()
+			return nil, classifyGitError(err, nil, url)
+		}
+		fetchOut, fetchErr := runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--depth", strconv.Itoa(depth), "origin", "+refs/heads/*:refs/remotes/origin/heads/*", "+refs/tags/*:refs/remotes/origin/tags/*")
+		if fetchErr != nil {
+			snapshot.close()
+			return nil, classifyGitError(fetchErr, fetchOut, url)
+		}
+		for _, tip := range tips {
+			if _, isAnc := runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "merge-base", "--is-ancestor", sha, tip); isAnc == nil {
+				return snapshot, nil
+			}
+		}
+	}
+	return nil, NewExitError(ExitGeneral, "error: remote commit "+sha+" is not reachable from any branch or tag at "+url+" (ancestry proof incomplete: not an ancestor of any advertised tip within the bounded fetch depth)")
+}
+
+// shallowInRange reports whether any commit in oldSHA..newSHA is still a
+// shallow boundary. It reads .git/shallow first so fakes without a real
+// checkout never see an extra git invocation.
+func shallowInRange(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, snapshot *gitSnapshot, oldSHA, newSHA string) bool {
+	data, err := os.ReadFile(filepath.Join(snapshot.dir, ".git", "shallow"))
+	if err != nil {
+		return false
+	}
+	shallow := make(map[string]bool)
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			shallow[line] = true
+		}
+	}
+	if len(shallow) == 0 {
+		return false
+	}
+	for _, rev := range []string{oldSHA, newSHA, oldSHA + ".." + newSHA} {
+		output, err := runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "rev-list", rev)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(output), "\n") {
+			if shallow[strings.TrimSpace(line)] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// deepenForAncestry deepens a two-SHA snapshot until oldSHA is an ancestor
+// of newSHA with no shallow boundary reachable from either endpoint.
+// Reaching the root or the bounded cap stops deepening; the caller then
+// surfaces an explicit non-fast-forward / shallow-boundary note.
+func deepenForAncestry(ctx context.Context, executor *boundedGitExecutor, runner CommandRunner, snapshot *gitSnapshot, oldSHA, newSHA string) error {
+	for _, step := range []int{32, 128, 512} {
+		if _, err := runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "merge-base", "--is-ancestor", oldSHA, newSHA); err == nil && !shallowInRange(ctx, executor, runner, snapshot, oldSHA, newSHA) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return classifyGitError(err, nil, snapshot.url)
+		}
+		if _, err := runGitBounded(ctx, executor, runner, "git", "-C", snapshot.dir, "fetch", "--deepen", strconv.Itoa(step), "origin", newSHA, oldSHA); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return classifyGitError(ctxErr, nil, snapshot.url)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return classifyGitError(err, nil, snapshot.url)
+	}
+	return nil
+}
+
+// resolveRefWithTracking resolves ref from one ls-remote listing. A
+// refs/heads/<ref> match wins over a same-named tag and reports
+// "branch:<ref>"; a tag-only match reports "fixed". When branchOnly is
+// set, only refs/heads/<ref> is considered.
+func resolveRefWithTracking(output, ref, url string, branchOnly bool) (string, string, error) {
 	var tagSHA, tagPeel string
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
@@ -374,20 +608,24 @@ func resolveRefSHA(output, ref, url string) (string, error) {
 		}
 		switch fields[1] {
 		case "refs/heads/" + ref:
-			return fields[0], nil
+			return fields[0], "branch:" + ref, nil
 		case "refs/tags/" + ref + "^{}":
-			tagPeel = fields[0]
+			if !branchOnly {
+				tagPeel = fields[0]
+			}
 		case "refs/tags/" + ref:
-			tagSHA = fields[0]
+			if !branchOnly {
+				tagSHA = fields[0]
+			}
 		}
 	}
 	if tagPeel != "" {
-		return tagPeel, nil
+		return tagPeel, "fixed", nil
 	}
 	if tagSHA != "" {
-		return tagSHA, nil
+		return tagSHA, "fixed", nil
 	}
-	return "", NewExitError(ExitGeneral, "error: remote ref not found: "+ref+" at "+url)
+	return "", "", NewExitError(ExitGeneral, "error: remote ref not found: "+ref+" at "+url)
 }
 
 func (s *gitSnapshot) close() {
@@ -501,8 +739,20 @@ func (s *gitSnapshot) fileExists(file string) bool {
 	return strings.TrimSpace(string(output)) != ""
 }
 
-// commitCount returns the number of commits in oldSHA..newSHA.
+// isAncestor reports whether oldSHA is reachable from newSHA in this
+// snapshot, false when the history is still shallow-disconnected.
+func (s *gitSnapshot) isAncestor(oldSHA, newSHA string) bool {
+	_, err := s.run("-C", s.dir, "merge-base", "--is-ancestor", oldSHA, newSHA)
+	return err == nil
+}
+
+// commitCount returns the number of commits in oldSHA..newSHA, or -1 when
+// ancestry is still unproven after bounded deepening (non-fast-forward or
+// shallow boundary) so callers can say so instead of reporting a false 1.
 func (s *gitSnapshot) commitCount(oldSHA, newSHA string) (int, error) {
+	if !s.isAncestor(oldSHA, newSHA) || shallowInRange(s.ctx, s.executor, s.runner, s, oldSHA, newSHA) {
+		return -1, nil
+	}
 	output, err := s.run("-C", s.dir, "rev-list", "--count", oldSHA+".."+newSHA)
 	if err != nil {
 		if isBoundedContextError(err) {
@@ -518,7 +768,12 @@ func (s *gitSnapshot) commitCount(oldSHA, newSHA string) (int, error) {
 }
 
 // commitSubjects returns the commit subjects in oldSHA..newSHA, oldest first.
+// When ancestry is unproven it returns nil without error so the summary
+// can carry the explicit non-fast-forward / shallow-boundary note.
 func (s *gitSnapshot) commitSubjects(oldSHA, newSHA string) ([]string, error) {
+	if !s.isAncestor(oldSHA, newSHA) || shallowInRange(s.ctx, s.executor, s.runner, s, oldSHA, newSHA) {
+		return nil, nil
+	}
 	output, err := s.run("-C", s.dir, "log", "--format=%s", "--reverse", oldSHA+".."+newSHA)
 	if err != nil {
 		if isBoundedContextError(err) {
@@ -557,6 +812,27 @@ func (s *gitSnapshot) changedFiles(oldSHA, newSHA, subpath string) ([]string, er
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+// renamedFiles returns exact Git rename pairs (status R...) between
+// oldSHA and newSHA, keyed by old file path.
+func (s *gitSnapshot) renamedFiles(oldSHA, newSHA string) (map[string]string, error) {
+	output, err := s.run("-C", s.dir, "diff", "--name-status", "-M", oldSHA, newSHA)
+	if err != nil {
+		if isBoundedContextError(err) {
+			return nil, err
+		}
+		return nil, NewExitError(ExitGeneral, "error: cannot diff "+oldSHA+" and "+newSHA+": "+strings.TrimSpace(string(output)))
+	}
+	renames := make(map[string]string)
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 || !strings.HasPrefix(fields[0], "R") {
+			continue
+		}
+		renames[fields[1]] = fields[2]
+	}
+	return renames, nil
 }
 
 func remoteHeadSHA(output string) (string, error) {
@@ -620,5 +896,6 @@ func catalogRowSnapshotEqual(left CatalogEntry, right CatalogEntry) bool {
 		left.Source == right.Source &&
 		left.Repository == right.Repository &&
 		stableCatalogGitIdentity(left) == stableCatalogGitIdentity(right) &&
-		left.Ref == right.Ref
+		left.Ref == right.Ref &&
+		left.RefTracking == right.RefTracking
 }

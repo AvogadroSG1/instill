@@ -98,7 +98,7 @@ func AddSkillRepo(ctx context.Context, root, repository string, runner CommandRu
 		return NewExitError(ExitGeneral, "error: skill-repo --name must be a single path segment without \"/\"")
 	}
 
-	snapshot, _, err := openGitSnapshotWithOptions(boundedCtx, repository, options.Ref, runner, true)
+	snapshot, tracking, err := openGitSnapshotWithTracking(boundedCtx, repository, options.Ref, runner, true, resolveOptions{})
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func AddSkillRepo(ctx context.Context, root, repository string, runner CommandRu
 		return err
 	}
 	for i := range entries {
-		entries[i].RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
+		entries[i].RefTracking = tracking
 	}
 	// A SKILL.md at the scan root has no path below it, so a non-basename
 	// prefix would produce a single-segment name that no catalog validator
@@ -232,7 +232,41 @@ func loadSkillRepoSidecar(root string) (map[string][]skillRepoScanRecord, error)
 	if sidecar.Repositories == nil {
 		sidecar.Repositories = map[string][]skillRepoScanRecord{}
 	}
+	// Normalize legacy Azure DevOps keys to the canonical
+	// dev.azure.com/<org>/<project>/<repo> so existing scan rules keep
+	// matching. Legacy forms: dev.azure.com/<org>/<project>/_git/<repo>,
+	// ssh.dev.azure.com/v3/<org>/<project>/<repo>, and
+	// <org>.visualstudio.com/[DefaultCollection/]<project>/_git/<repo>.
+	keys := make([]string, 0, len(sidecar.Repositories))
+	for key := range sidecar.Repositories {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if canonical, ok := legacyAzureSidecarKey(key); ok && canonical != key {
+			if _, exists := sidecar.Repositories[canonical]; !exists {
+				sidecar.Repositories[canonical] = sidecar.Repositories[key]
+			} else {
+				sidecar.Repositories[canonical] = append(sidecar.Repositories[canonical], sidecar.Repositories[key]...)
+			}
+			delete(sidecar.Repositories, key)
+		}
+	}
 	return sidecar.Repositories, nil
+}
+
+func legacyAzureSidecarKey(key string) (string, bool) {
+	if canonical, ok := canonicalGitRepositoryKey("https://" + key); ok && canonical != key {
+		return canonical, true
+	}
+	parts := strings.Split(key, "/")
+	if len(parts) == 5 && strings.EqualFold(parts[0], "dev.azure.com") && strings.EqualFold(parts[3], "_git") && parts[1] != "" && parts[2] != "" && parts[4] != "" {
+		return strings.ToLower(parts[0]) + "/" + strings.ToLower(parts[1]) + "/" + strings.ToLower(parts[2]) + "/" + strings.ToLower(parts[4]), true
+	}
+	if len(parts) == 4 && strings.EqualFold(parts[0], "dev.azure.com") && strings.EqualFold(parts[2], "_git") && parts[1] != "" && parts[3] != "" {
+		return strings.ToLower(parts[0]) + "/" + strings.ToLower(parts[1]) + "/" + strings.ToLower(parts[3]), true
+	}
+	return "", false
 }
 
 func saveSkillRepoSidecarLocked(ctx context.Context, held *heldLocks, root string, records map[string][]skillRepoScanRecord) error {

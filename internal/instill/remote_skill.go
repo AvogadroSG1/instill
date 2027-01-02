@@ -11,8 +11,9 @@ import (
 // an empty Path triggers default discovery, and an empty Ref pins the
 // repository HEAD.
 type RemoteSkillOptions struct {
-	Path string
-	Ref  string
+	Path       string
+	Ref        string
+	BranchOnly bool
 }
 
 // AddRemoteSkill adds a remote skill with default discovery and HEAD pinning.
@@ -30,7 +31,6 @@ func AddRemoteSkillWithOptions(ctx context.Context, root, repository string, run
 	if err != nil {
 		return err
 	}
-	entry.RefTracking = refTrackingFor(boundedCtx, repository, options.Ref, runner)
 	if err := boundedContextError(boundedCtx, entry.Repository); err != nil {
 		return err
 	}
@@ -127,26 +127,53 @@ func concurrentCatalogConflict(typ string, name string) error {
 }
 
 func resolveRemoteSkill(ctx context.Context, repository string, runner CommandRunner, options RemoteSkillOptions) (CatalogEntry, error) {
+	entry, snapshot, err := resolveRemoteSkillSnapshot(ctx, repository, runner, options)
+	if snapshot != nil {
+		snapshot.close()
+	}
+	return entry, err
+}
+
+// resolveRemoteSkillSnapshot resolves the ref and returns the open
+// snapshot so a missing pinned subpath can be rediscovered at the same
+// commit without a second ref lookup. The caller owns closing it.
+func resolveRemoteSkillSnapshot(ctx context.Context, repository string, runner CommandRunner, options RemoteSkillOptions) (CatalogEntry, *gitSnapshot, error) {
 	parsed, err := parseGitRepository(repository)
 	if err != nil {
-		return CatalogEntry{}, err
+		return CatalogEntry{}, nil, err
 	}
 	name := lastPathSegment(parsed.repoPath)
+	if options.Path != "" {
+		if base := lastPathSegment(normalizedGitPath(options.Path)); base != "" && base != "." {
+			name = base
+		}
+	}
 	if name == "" {
-		return CatalogEntry{}, NewExitError(ExitGeneral, "error: repository "+repository+" does not name a skill")
+		return CatalogEntry{}, nil, NewExitError(ExitGeneral, "error: repository "+repository+" does not name a skill")
 	}
-	snapshot, _, err := openGitSnapshotWithOptions(ctx, repository, options.Ref, runner, true)
+	snapshot, tracking, err := openGitSnapshotWithTracking(ctx, repository, options.Ref, runner, true, resolveOptions{BranchOnly: options.BranchOnly})
 	if err != nil {
-		return CatalogEntry{}, err
+		return CatalogEntry{}, nil, err
 	}
-	defer snapshot.close()
+	entry, err := locateRemoteSkill(snapshot, parsed.cloneURL, name, tracking, options.Path)
+	if err != nil {
+		// Preserve the resolved pin/tracking so a caller rediscovering
+		// inside this snapshot can rebuild the entry without a lookup.
+		return CatalogEntry{Type: LibraryTypeSkill, Name: name, Source: "git", Repository: parsed.cloneURL, Ref: snapshot.sha, RefTracking: tracking}, snapshot, err
+	}
+	return entry, snapshot, nil
+}
 
+// locateRemoteSkill finds the skill package in an already-resolved
+// snapshot. A pinned Path is probed directly; otherwise the root
+// SKILL.md or the single discovered skill wins.
+func locateRemoteSkill(snapshot *gitSnapshot, cloneURL, name, tracking, pinnedPath string) (CatalogEntry, error) {
 	var packagePath string
 	switch {
-	case options.Path != "":
-		packagePath = normalizedGitPath(options.Path)
+	case pinnedPath != "":
+		packagePath = normalizedGitPath(pinnedPath)
 		if packagePath == "" {
-			return CatalogEntry{}, NewExitError(ExitGeneral, "error: invalid --path "+options.Path)
+			return CatalogEntry{}, NewExitError(ExitGeneral, "error: invalid --path "+pinnedPath)
 		}
 		if !snapshot.fileExists(path.Join(packagePath, "SKILL.md")) {
 			return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote skill is missing "+path.Join(packagePath, "SKILL.md")+" at "+snapshot.sha)
@@ -167,7 +194,7 @@ func resolveRemoteSkill(ctx context.Context, repository string, runner CommandRu
 			return CatalogEntry{}, NewExitError(ExitGeneral, "error: remote repository contains multiple skills ("+strings.Join(candidates, ", ")+"); specify --path")
 		}
 	}
-	return CatalogEntry{Type: LibraryTypeSkill, Name: name, Path: packagePath, Source: "git", Repository: parsed.cloneURL, Ref: snapshot.sha}, nil
+	return CatalogEntry{Type: LibraryTypeSkill, Name: name, Path: packagePath, Source: "git", Repository: cloneURL, Ref: snapshot.sha, RefTracking: tracking}, nil
 }
 
 // discoverSkillPaths returns the sorted directories containing a SKILL.md

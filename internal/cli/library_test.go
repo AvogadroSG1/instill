@@ -309,6 +309,10 @@ func cliRemotePluginRunner(t *testing.T, repo, sha string, files map[string]stri
 				return []byte(strconv.Itoa(len(content)) + "\n"), nil
 			}
 			return nil, errors.New("not found")
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, nil
+		case strings.Contains(command, " fetch --deepen "):
+			return nil, nil
 		case strings.Contains(command, " rev-list --count "):
 			return []byte("1\n"), nil
 		case strings.Contains(command, " log --format="):
@@ -440,6 +444,12 @@ func cliMarketplaceRunner(t *testing.T, sha string, files map[string]string) ins
 		switch {
 		case command == "git ls-remote --symref https://github.com/owner/repo.git HEAD":
 			return []byte(sha + "\tHEAD\n"), nil
+		case command == "git ls-remote https://github.com/owner/repo.git":
+			return []byte(sha + "\trefs/heads/main\n"), nil
+		case strings.Contains(command, " fetch --depth ") && strings.Contains(command, "+refs/heads/*"):
+			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, nil
 		case strings.HasPrefix(command, "git init "):
 			return nil, nil
 		case strings.Contains(command, " remote add origin https://github.com/owner/repo.git"):

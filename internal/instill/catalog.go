@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 type LibraryType string
@@ -941,7 +942,7 @@ func validateCatalogEntry(root string, entry CatalogEntry) error {
 	if strings.TrimSpace(entry.Name) == "" {
 		return NewExitError(ExitGeneral, "error: malformed catalog: name is required")
 	}
-	if entry.RefTracking != "" && entry.RefTracking != "fixed" && entry.RefTracking != "branch" {
+	if entry.RefTracking != "" && entry.RefTracking != "fixed" && entry.RefTracking != "branch" && !validBranchTracking(entry.RefTracking) {
 		return NewExitError(ExitGeneral, "error: malformed catalog: invalid ref_tracking: "+entry.RefTracking)
 	}
 	if entry.Type == LibraryTypeSkill || (entry.Type == LibraryTypePlugin && entry.Source != pluginMarketplaceSource) {
@@ -1033,6 +1034,29 @@ func validateCatalogEntry(root string, entry CatalogEntry) error {
 	}
 
 	return nil
+}
+
+// validBranchTracking reports whether tracking is "branch:<name>" for a
+// well-formed refs/heads/<name> component.
+func validBranchTracking(tracking string) bool {
+	name, ok := strings.CutPrefix(tracking, "branch:")
+	if !ok || name == "" || name == "." || name == ".." || strings.Contains(name, "..") ||
+		strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") ||
+		strings.HasSuffix(name, ".lock") || strings.Contains(name, "//") || strings.Contains(name, "/.") ||
+		strings.Contains(name, "@{") {
+		return false
+	}
+	for _, component := range strings.Split(name, "/") {
+		if component == "" || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".") || strings.HasSuffix(component, ".lock") {
+			return false
+		}
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
+	return true
 }
 
 func formatCatalogRow(entry CatalogEntry) []string {

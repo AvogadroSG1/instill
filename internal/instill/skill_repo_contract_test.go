@@ -2,6 +2,8 @@ package instill
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -272,12 +274,20 @@ func TestContractSkillRepoUnreachableSHARejected(t *testing.T) {
 	url := "https://github.com/owner/dangling.git"
 	runner := func(name string, args ...string) ([]byte, error) {
 		command := name + " " + strings.Join(args, " ")
-		switch command {
-		case "git ls-remote --symref " + url + " HEAD":
+		switch {
+		case command == "git ls-remote --symref "+url+" HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + ahq7SHA + "\tHEAD\n"), nil
-		case "git ls-remote " + url:
+		case command == "git ls-remote "+url:
 			// HEAD SHA is not reachable from any branch or tag.
 			return []byte("9999999999999999999999999999999999999999\trefs/heads/main\n"), nil
+		case strings.HasPrefix(command, "git init "),
+			strings.Contains(command, " remote add origin "+url),
+			strings.Contains(command, " fetch --depth 1 origin "+ahq7SHA):
+			return nil, nil
+		case strings.Contains(command, " fetch --depth ") && strings.Contains(command, "+refs/heads/*"):
+			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, errors.New("not an ancestor")
 		default:
 			t.Fatalf("unexpected command: %s", command)
 			return nil, nil
@@ -347,5 +357,39 @@ func TestContractSkillRepoReAddIsIdempotent(t *testing.T) {
 		if entry.Ref != ahq7SHA {
 			t.Fatalf("entry %q Ref = %q, want shared %q", entry.Name, entry.Ref, ahq7SHA)
 		}
+	}
+}
+
+func TestLoadSkillRepoSidecarNormalizesLegacyAzureKeys(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := map[string][]skillRepoScanRecord{
+		"dev.azure.com/Org/Project/_git/Repo":                      {{Repository: "dev.azure.com/Org/Project/_git/Repo", Prefix: "skills", SHA: ahq7SHA}},
+		"ssh.dev.azure.com/v3/Org/Project/Repo":                    {{Repository: "ssh.dev.azure.com/v3/Org/Project/Repo", Prefix: "skills", SHA: ahq7SHA}},
+		"Org.visualstudio.com/DefaultCollection/Project/_git/Repo": {{Repository: "Org.visualstudio.com/DefaultCollection/Project/_git/Repo", Prefix: "skills", SHA: ahq7SHA}},
+		"Org.visualstudio.com/Project/_git/Repo":                   {{Repository: "Org.visualstudio.com/Project/_git/Repo", Prefix: "skills", SHA: ahq7SHA}},
+		"github.com/owner/repo":                                    {{Repository: "github.com/owner/repo", Prefix: "skills", SHA: ahq7SHA}},
+	}
+	data, err := json.Marshal(skillRepoSidecar{Repositories: legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillRepoSidecarPath(root), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadSkillRepoSidecar(root)
+	if err != nil {
+		t.Fatalf("loadSkillRepoSidecar error = %v", err)
+	}
+	if len(loaded) != 2 {
+		t.Fatalf("loaded keys = %v, want canonical Azure key merged plus GitHub key", loaded)
+	}
+	if got := len(loaded["dev.azure.com/org/project/repo"]); got != 4 {
+		t.Fatalf("canonical Azure records = %d, want all 4 legacy forms merged", got)
+	}
+	if got := len(loaded["github.com/owner/repo"]); got != 1 {
+		t.Fatalf("GitHub records = %d, want 1 untouched", got)
 	}
 }

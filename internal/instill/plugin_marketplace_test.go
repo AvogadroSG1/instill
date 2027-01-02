@@ -26,6 +26,12 @@ func marketplaceRunner(t *testing.T, sha string, files map[string]string) Comman
 		switch {
 		case command == "git ls-remote --symref https://github.com/owner/repo.git HEAD":
 			return []byte(sha + "\tHEAD\n"), nil
+		case command == "git ls-remote https://github.com/owner/repo.git":
+			return []byte(sha + "\trefs/heads/main\n"), nil
+		case strings.Contains(command, " fetch --depth ") && strings.Contains(command, "+refs/heads/*"):
+			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, nil
 		case strings.Contains(command, " init "),
 			strings.Contains(command, " remote add origin "),
 			strings.HasSuffix(command, " fetch --depth 1 origin "+sha):
@@ -47,6 +53,40 @@ func marketplaceRunner(t *testing.T, sha string, files map[string]string) Comman
 			t.Fatalf("unexpected command: %s", command)
 			return nil, nil
 		}
+	}
+}
+
+func TestDownloadPluginMarketplaceRejectsUnreachableSHARef(t *testing.T) {
+	const unreachableSHA = "0123456789abcdef0123456789abcdef01234567"
+	const tipSHA = "9999999999999999999999999999999999999999"
+	runner := func(name string, args ...string) ([]byte, error) {
+		command := name + " " + strings.Join(args, " ")
+		switch {
+		case command == "git ls-remote --symref https://github.com/owner/repo.git HEAD":
+			return []byte("ref: refs/heads/main\tHEAD\n" + tipSHA + "\tHEAD\n"), nil
+		case command == "git ls-remote https://github.com/owner/repo.git":
+			// The pin is not advertised as any branch/tag tip.
+			return []byte(tipSHA + "\trefs/heads/main\n"), nil
+		case strings.HasPrefix(command, "git init "),
+			strings.Contains(command, " remote add origin https://github.com/owner/repo.git"),
+			strings.Contains(command, " fetch --depth ") && strings.Contains(command, "+refs/heads/*"):
+			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, errors.New("not an ancestor")
+		default:
+			t.Fatalf("unexpected command: %s", command)
+			return nil, nil
+		}
+	}
+	_, err := downloadPluginMarketplace(context.Background(), pluginMarketplaceSourceRef{
+		repository: "https://github.com/owner/repo.git",
+		ref:        unreachableSHA,
+	}, runner)
+	if err == nil {
+		t.Fatal("downloadPluginMarketplace error = nil, want unreachable SHA rejection")
+	}
+	if !strings.Contains(err.Error(), "not reachable") {
+		t.Fatalf("downloadPluginMarketplace error = %v, want not reachable", err)
 	}
 }
 

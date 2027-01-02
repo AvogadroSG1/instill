@@ -2,6 +2,7 @@ package instill
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -155,6 +156,10 @@ func TestContractUnreachableSHARejected(t *testing.T) {
 			return []byte("100644 blob abc\tskills/dangling/SKILL.md\n"), nil
 		case strings.Contains(command, " show "+ahq6SHA+":skills/dangling/SKILL.md"):
 			return []byte("# dangling"), nil
+		case strings.Contains(command, " fetch --depth ") && strings.Contains(command, "+refs/heads/*"):
+			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, errors.New("not an ancestor")
 		default:
 			t.Fatalf("unexpected command: %s", command)
 			return nil, nil
@@ -224,6 +229,12 @@ func TestContractMarketplaceAddCreatesNoDiskMirror(t *testing.T) {
 		switch {
 		case command == "git ls-remote --symref "+url+" HEAD":
 			return []byte("ref: refs/heads/main\tHEAD\n" + ahq6SHA + "\tHEAD\n"), nil
+		case command == "git ls-remote "+url:
+			return []byte(ahq6SHA + "\trefs/heads/main\n"), nil
+		case strings.Contains(command, " fetch --depth ") && strings.Contains(command, "+refs/heads/*"):
+			return nil, nil
+		case strings.Contains(command, " merge-base --is-ancestor "):
+			return nil, nil
 		case strings.HasPrefix(command, "git init "),
 			strings.Contains(command, " remote add origin "+url),
 			strings.Contains(command, " fetch --depth 1 origin "+ahq6SHA):
