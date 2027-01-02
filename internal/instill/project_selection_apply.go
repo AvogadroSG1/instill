@@ -62,6 +62,45 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err != nil {
 		return err
 	}
+	// Capture the native target projection before any reset planning:
+	// reset planning maps pi/omp to agent-skills for namespace purposes
+	// only, and that mapping must never reach apm.yml.
+	beforeTargets := normalizeStringSlice(manifest.Targets)
+	var beforeInstill []string
+	if manifest.XInstill != nil {
+		beforeInstill = normalizeStringSlice(manifest.XInstill.Targets)
+	}
+	if !creating && len(beforeTargets) == 0 && len(beforeInstill) == 0 {
+		// Detect with the same audited detection execution uses
+		// (resolveOverwriteTargets with no declared targets): it
+		// maps .github -> copilot, .pi -> agent-skills, and falls
+		// back to pi when only .pi is present. DetectHarnessTargets
+		// alone misses .github/.vscode/.grok.
+		detected, detectErr := resolveOverwriteTargets(opts.Project.Root, nil)
+		if detectErr == nil && len(detected) > 0 {
+			// resolveOverwriteTargets collapses pi/omp to
+			// agent-skills; recover the native names for the
+			// manifest projection.
+			native := nativeDetectedTargets(opts.Project.Root, detected)
+			proj := projectTargets(native)
+			beforeTargets, beforeInstill = proj.apm, proj.instill
+			// Persist the detected native targets BEFORE reset
+			// planning so prepareProjectOverwrite and the
+			// hook-conflict check see the exact active targets,
+			// just like the preview does. The manifest passed to
+			// planning must carry them too.
+			if err := document.setTargets(beforeTargets, false); err != nil {
+				return err
+			}
+			if err := document.setXInstillTargets(beforeInstill); err != nil {
+				return err
+			}
+			document.refreshProjection()
+			manifest = document.projection
+			manifest.Dependencies.APM = normalizeAPMDependencies(document.rawAPMDependencies())
+			manifest.Dependencies.MCP = selection.MCP
+		}
+	}
 	if err := document.replaceAPM(selection.APM, relocations); err != nil {
 		return err
 	}
@@ -73,8 +112,15 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err != nil {
 		return err
 	}
-	manifest.Targets = reset.resolvedTargets
-	if err := document.setTargets(manifest.Targets, false); err != nil {
+	// Persist the native projection: pi stays in targets:, omp stays
+	// under x-instill.targets. reset.resolvedTargets is reset-namespace
+	// only (pi/omp collapsed to agent-skills) and is not written here.
+	// Targetless manifests already had their detected native targets
+	// persisted above, before reset planning.
+	if err := document.setTargets(beforeTargets, false); err != nil {
+		return err
+	}
+	if err := document.setXInstillTargets(beforeInstill); err != nil {
 		return err
 	}
 	if err := removeLegacyOverwriteTarget(document); err != nil {
@@ -151,10 +197,16 @@ func applyProjectSelectionLocked(ctx context.Context, held *heldLocks, opts Proj
 	if err := PiMCPDiagnostics(root, diagManifest, opts.Stdout); err != nil {
 		return err
 	}
-	if err := reconcileExtensions(extensionReconcileOptions{Root: root, Manifest: diagManifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY}); err != nil {
+	if err := reconcileExtensions(extensionReconcileOptions{Root: root, Manifest: diagManifest, Stdout: opts.Stdout, Stderr: opts.Stderr, Stdin: opts.Stdin, IsTTY: opts.IsTTY, PreserveInactiveHarnesses: true}); err != nil {
 		return err
 	}
-	report, err := RunAPMAudit(opts.Runner, root)
+	if err := VerifyOMPMCP(root, published); err != nil {
+		return err
+	}
+	if err := verifyExtensionsFrozenMode(root, diagManifest, opts.Stdout, true); err != nil {
+		return err
+	}
+	report, err := RunAPMAuditWithDrift(opts.Runner, root)
 	if err != nil {
 		return err
 	}
@@ -295,4 +347,25 @@ func ensureOverwriteTargetRoots(root string, targets []string) error {
 		}
 	}
 	return nil
+}
+
+// nativeDetectedTargets maps reset-namespace detection results back to
+// native manifest target names: a detected .pi directory restores "pi"
+// (not agent-skills) and a detected .omp directory restores "omp" under
+// x-instill.targets. All other detected targets are already native.
+func nativeDetectedTargets(root string, detected []string) []string {
+	native := make([]string, 0, len(detected)+1)
+	for _, target := range detected {
+		if target == "agent-skills" {
+			if projectHasPi(root) {
+				native = append(native, "pi")
+			}
+			if info, err := os.Stat(filepath.Join(root, ".omp")); err == nil && info.IsDir() {
+				native = append(native, "omp")
+			}
+			continue
+		}
+		native = append(native, target)
+	}
+	return normalizeStringSlice(native)
 }

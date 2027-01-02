@@ -458,13 +458,22 @@ func restoreContentSnapshot(ctx context.Context, held *heldLocks, root string, s
 // identity and resolved targets a first pick needs. repairIdentity and
 // prepareAPMProjectTargets fill in the rest before publication.
 func seedImplicitManifestTargets(document *manifestDocument, root string, targets []string) error {
-	if err := document.setTargets(targets, false); err != nil {
+	projection := projectTargets(targets)
+	if err := document.setTargets(projection.apm, false); err != nil {
 		return err
 	}
-	if err := document.setXInstillTargets(projectTargets(targets).instill); err != nil {
+	if err := document.setXInstillTargets(projection.instill); err != nil {
 		return err
 	}
-	return document.repairIdentity(root, false)
+	if err := document.repairIdentity(root, false); err != nil {
+		return err
+	}
+	// setTargets/setXInstillTargets edit YAML nodes without refreshing
+	// the cached projection; refresh so callers reading
+	// document.projection (e.g. applyProjectSelectionLocked) see the
+	// seeded targets instead of the stale empty projection.
+	document.refreshProjection()
+	return nil
 }
 
 type firstPickSnapshot struct {

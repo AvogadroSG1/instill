@@ -20,6 +20,11 @@ type extensionReconcileOptions struct {
 	Stderr   io.Writer
 	Stdin    *os.File
 	IsTTY    func(*os.File) bool
+	// PreserveInactiveHarnesses leaves inactive harnesses' ledgers and
+	// managed paths untouched. Overwrite resets only touch active
+	// harnesses, so a stale inactive ledger must survive the post-reset
+	// reconcile instead of being pruned.
+	PreserveInactiveHarnesses bool
 }
 
 // extDesired is one managed destination computed from discovery.
@@ -943,6 +948,12 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 	oldLedgers := map[string]map[string]bool{}
 	ledgerEntries := map[string][]extensionLedgerEntry{}
 	for _, harness := range []string{"pi", "omp"} {
+		if !harnessActive(opts.Manifest, harness) && opts.PreserveInactiveHarnesses {
+			// Inactive harnesses are preserved completely: do not read,
+			// parse, or containment-check their ledgers at all.
+			oldLedgers[harness] = map[string]bool{}
+			continue
+		}
 		if !harnessActive(opts.Manifest, harness) {
 			if err := validateHarnessContainment(root, harness); err != nil {
 				return err
@@ -1000,6 +1011,16 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 				continue
 			}
 			if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); err == nil {
+				if opts.PreserveInactiveHarnesses {
+					// Overwrite preserves a user-owned unledgered hook
+					// index (preflight rejects inspectable conflicts;
+					// a brand-new uncached Git package may only be
+					// discovered here). Preserve it and skip writing
+					// the generated index for this harness rather
+					// than failing after destructive writes.
+					plan.hookIndexOK = false
+					break
+				}
 				collisions = append(collisions, rel)
 			} else if !os.IsNotExist(err) {
 				return filesystemError("error: cannot inspect "+rel, err)
@@ -1045,9 +1066,13 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 		}
 	}
 	// Prune stale managed paths for active harnesses, preserving generated
-	// instill-sync entries; prune ALL ledger paths for inactive harnesses.
+	// instill-sync entries; prune ALL ledger paths for inactive harnesses
+	// unless PreserveInactiveHarnesses is set (overwrite path).
 	removedByHarness := map[string][]string{}
 	for _, harness := range []string{"pi", "omp"} {
+		if !harnessActive(opts.Manifest, harness) && opts.PreserveInactiveHarnesses {
+			continue
+		}
 		for _, entry := range ledgerEntries[harness] {
 			path := entry.Path
 			if harnessActive(opts.Manifest, harness) {
@@ -1079,10 +1104,14 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 			}
 		}
 	}
-	// Rewrite ledgers for active harnesses only; delete inactive ledgers.
+	// Rewrite ledgers for active harnesses only; delete inactive ledgers
+	// unless PreserveInactiveHarnesses is set (overwrite path).
 	for _, harness := range []string{"pi", "omp"} {
 		path := ledgerPath(root, harness)
 		if !harnessActive(opts.Manifest, harness) {
+			if opts.PreserveInactiveHarnesses {
+				continue
+			}
 			if err := os.Remove(path); err == nil { //nolint:gosec // Ledger inside the project.
 				removedByHarness[harness] = append(removedByHarness[harness], "."+harness+"/.instill-extensions.json")
 			} else if !os.IsNotExist(err) {
@@ -1117,7 +1146,19 @@ func reconcileExtensions(opts extensionReconcileOptions) error {
 // verifyExtensionsFrozen recomputes desired state and compares it against
 // the project tree without writing anything.
 func verifyExtensionsFrozen(root string, manifest APMManifest, stdout io.Writer) error {
+	return verifyExtensionsFrozenMode(root, manifest, stdout, false)
+}
+
+// verifyExtensionsFrozenMode is verifyExtensionsFrozen with an overwrite
+// mode that tolerates stale inactive-harness ledgers (preserved by the
+// overwrite reconcile). The frozen sync path keeps the strict check.
+func verifyExtensionsFrozenMode(root string, manifest APMManifest, stdout io.Writer, overwrite bool) error {
 	for _, harness := range []string{"pi", "omp"} {
+		if !harnessActive(manifest, harness) && overwrite {
+			// Overwrite preserves inactive harnesses entirely; skip
+			// containment checks on their (possibly stale) trees.
+			continue
+		}
 		if err := validateHarnessContainment(root, harness); err != nil {
 			return err
 		}
@@ -1146,8 +1187,31 @@ func verifyExtensionsFrozen(root string, manifest APMManifest, stdout io.Writer)
 	for _, harness := range []string{"pi", "omp"} {
 		ledgerRel := filepath.ToSlash(filepath.Join("."+harness, ".instill-extensions.json"))
 		if !harnessActive(manifest, harness) {
+			if overwrite {
+				// Overwrite preserves inactive harnesses entirely; a
+				// stale ledger is expected and not drift.
+				continue
+			}
 			if _, err := os.Lstat(ledgerPath(root, harness)); err == nil {
-				return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected ledger "+ledgerRel)
+				// An inactive ledger holding only preserved generated
+				// instill-sync entries is not drift: overwrite (and
+				// add-hooks) intentionally leave those behind when a
+				// harness drops out of targets. Any other entry is a
+				// stale managed ledger and still fails closed.
+				ledger, loadErr := loadLedger(ledgerPath(root, harness))
+				if loadErr != nil {
+					return loadErr
+				}
+				onlyGenerated := len(ledger.Entries) > 0
+				for _, entry := range ledger.Entries {
+					if _, generated := isGeneratedLedgerEntry(entry); !generated {
+						onlyGenerated = false
+						break
+					}
+				}
+				if !onlyGenerated {
+					return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected ledger "+ledgerRel)
+				}
 			} else if !os.IsNotExist(err) {
 				return filesystemError("error: cannot inspect "+ledgerPath(root, harness), err)
 			}
@@ -1203,7 +1267,32 @@ func verifyExtensionsFrozen(root string, manifest APMManifest, stdout io.Writer)
 	}
 	for _, harness := range activeHarnesses(manifest) {
 		path := indexPath(root, harness)
+		// An unledgered .instill-hooks.json is user-owned and never
+		// overwritten (reconcileExtensions preserves it, setting
+		// hookIndexOK=false). Respect that in both modes: when the
+		// index exists on disk but is not claimed by the extension
+		// ledger, do not demand the ledger claim ownership of it.
+		ledger, err := loadLedger(ledgerPath(root, harness))
+		if err != nil {
+			return err
+		}
+		tracked := false
+		for _, entry := range ledger.Entries {
+			if entry.Path == "."+harness+"/.instill-hooks.json" {
+				tracked = true
+				break
+			}
+		}
+		if !tracked {
+			if _, err := os.Lstat(path); err == nil {
+				continue
+			} else if !os.IsNotExist(err) {
+				return filesystemError("error: cannot inspect "+path, err)
+			}
+		}
 		if !plan.hookIndexOK {
+			// A ledger-tracked index that reconcile would not write
+			// must not exist.
 			if _, err := os.Lstat(path); err == nil {
 				return NewExitError(ExitGeneral, "error: frozen verification failed: unexpected hook index "+filepath.ToSlash(filepath.Join("."+harness, ".instill-hooks.json")))
 			} else if !os.IsNotExist(err) {

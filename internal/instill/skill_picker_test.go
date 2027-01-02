@@ -1607,3 +1607,114 @@ func TestPickBadgesPortabilityParity(t *testing.T) {
 		t.Fatalf("remote badged: %v", mcpBadges)
 	}
 }
+
+func TestPickPickerRefreshOverwritePreviewOnReview(t *testing.T) {
+	t.Parallel()
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"skill-a", "skill-b"}, selected: []string{"skill-a", "skill-b"}},
+		{typ: LibraryTypePlugin, available: []string{"plugin-a"}, selected: []string{"plugin-a"}},
+		{typ: LibraryTypeMCP, available: []string{"server-a"}},
+		{typ: LibraryTypeInstruction, available: []string{"instruction-a"}},
+	}, LibraryTypeSkill, true, "")
+	model.previewBuilder = func(states []pickTypeState) ([]string, error) {
+		var lines []string
+		for _, s := range states {
+			for _, sel := range s.selected {
+				lines = append(lines, string(s.typ)+":"+sel)
+			}
+		}
+		return lines, nil
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	model = updated.(pickPickerModel)
+	if !model.review {
+		t.Fatal("review not entered")
+	}
+	view := model.View()
+	if !strings.Contains(view, "skill:skill-a") || !strings.Contains(view, "skill:skill-b") {
+		t.Fatalf("preview not refreshed from staged selections:\n%s", view)
+	}
+	// Deselect skill-b in the staged state and re-enter review.
+	model.review = false
+	model.types[0].selected = []string{"skill-a"}
+	model.items = model.itemModel()
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	model = updated.(pickPickerModel)
+	view = model.View()
+	if strings.Contains(view, "  skill:skill-b") {
+		t.Fatalf("preview still lists deselected skill:\n%s", view)
+	}
+	if !strings.Contains(view, "skill:skill-a") {
+		t.Fatalf("preview lost retained skill:\n%s", view)
+	}
+}
+
+func TestPickPickerTypeListReviewDoesNotCorruptMCP(t *testing.T) {
+	t.Parallel()
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"skill-a"}, selected: []string{"skill-a"}},
+		{typ: LibraryTypeMCP, available: []string{"server-a"}, selected: []string{"server-a"}},
+	}, LibraryTypeSkill, true, "")
+	model.previewBuilder = func(states []pickTypeState) ([]string, error) {
+		var lines []string
+		for _, s := range states {
+			for _, sel := range s.selected {
+				lines = append(lines, string(s.typ)+":"+sel)
+			}
+		}
+		return lines, nil
+	}
+	// Enter the Skills item pane, then leave it via Tab (saving skills).
+	// The pane starts with skill-a selected; deselect it so the cached
+	// item model differs from the staged MCP selection.
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(pickPickerModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
+	model = updated.(pickPickerModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model = updated.(pickPickerModel)
+	if len(model.types[0].selected) != 0 {
+		t.Fatalf("skills not deselected: %v", model.types[0].selected)
+	}
+	// Move highlight to MCP (two rows down: plugin in between) without
+	// entering the pane, then press a.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(pickPickerModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(pickPickerModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	model = updated.(pickPickerModel)
+	if !model.review {
+		t.Fatal("review not entered")
+	}
+	if !slices.Equal(model.types[2].selected, []string{"server-a"}) {
+		t.Fatalf("MCP selection corrupted by stale item model: %v", model.types[1].selected)
+	}
+	view := model.View()
+	if !strings.Contains(view, "mcp:server-a") || strings.Contains(view, "  mcp:skill-a") {
+		t.Fatalf("preview built from corrupted state:\n%s", view)
+	}
+}
+
+func TestPickPickerIncrementalReviewSavesItemToggle(t *testing.T) {
+	t.Parallel()
+	model := newPickPickerModel([]pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"skill-a"}, selected: []string{}},
+		{typ: LibraryTypeMCP, available: []string{"server-a"}, selected: []string{}},
+	}, LibraryTypeSkill, false, "")
+	// Enter the Skills item pane and toggle skill-a on.
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(pickPickerModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
+	model = updated.(pickPickerModel)
+	// Pressing a from the item pane must save the toggle into the
+	// staged state before Review renders, even in incremental pick.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	model = updated.(pickPickerModel)
+	if !model.review {
+		t.Fatal("review not entered")
+	}
+	if !slices.Equal(model.types[0].selected, []string{"skill-a"}) {
+		t.Fatalf("incremental pick toggle not saved before Review: %v", model.types[0].selected)
+	}
+}

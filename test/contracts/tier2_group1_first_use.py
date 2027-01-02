@@ -10,6 +10,7 @@ behavior they pin is already implemented by pieces .1-.13. The contract goes
 green once the CI wiring (APM 1.0.2 pin + `mise run contracts`) lands.
 """
 
+import json
 import os
 import pathlib
 import shutil
@@ -144,6 +145,110 @@ def check_overwrite_pty(binary: str, base: pathlib.Path, apm_bin: str, failures:
     expect(not managed.exists(), "overwrite wipes files inside managed wipe paths", failures)
 
 
+def check_overwrite_pi_omp_preservation(binary: str, base: pathlib.Path, apm_bin: str, failures: list[str]) -> None:
+    from _common import PtySession
+
+    # 1. Claude-only overwrite must never touch undeclared .omp/mcp.json or .pi/mcp.json
+    ws_claude = make_workspace(base, "overwrite-claude-isolated", apm_bin)
+    seed_four_type_library(ws_claude.lib)
+    expect(scan_library(ws_claude, binary).returncode == 0, "claude-iso scan succeeds", failures)
+    expect(
+        ws_claude.run(binary, "pick", "--targets", "claude", "skill:docker").returncode == 0,
+        "claude-iso initial pick succeeds",
+        failures,
+    )
+    write_text(ws_claude.proj / ".omp" / "mcp.json", '{"mcpServers":{"hand":{"command":"echo"}}}\n')
+    write_text(ws_claude.proj / ".pi" / "mcp.json", '{"mcpServers":{"hand-pi":{"command":"echo"}}}\n')
+    sess_c = PtySession([binary, "pick", "--overwrite"], ws_claude.proj, ws_claude.env(), timeout=60)
+    expect(sess_c.wait_for("Pick library type"), "claude-iso overwrite opens menu", failures)
+    sess_c.send(b"a")
+    expect(sess_c.wait_for("Type overwrite and press Enter to apply"), "claude-iso overwrite shows review", failures)
+    sess_c.send(b"overwrite\r")
+    rc_c, text_c = sess_c.finish()
+    expect(rc_c == 0, f"claude-iso overwrite applies (rc={rc_c}: {text_c})", failures)
+    expect(
+        (ws_claude.proj / ".omp" / "mcp.json").is_file(),
+        "claude-only overwrite preserves undeclared .omp/mcp.json",
+        failures,
+    )
+    expect(
+        (ws_claude.proj / ".pi" / "mcp.json").is_file(),
+        "claude-only overwrite preserves undeclared .pi/mcp.json",
+        failures,
+    )
+
+    # 2. Mixed [omp, pi] overwrite preserves native pi target, hand-managed .omp/mcp.json keys/servers,
+    #    legacy .pi/mcp-adapter.json, unledgered .omp/.instill-hooks.json, and add-hooks instill-sync.ts
+    #    (passing subsequent sync --frozen), while rendering dropped unmanaged apm.yml deps in preview.
+    ws = make_workspace(base, "overwrite-pi-omp", apm_bin)
+    seed_four_type_library(ws.lib)
+    expect(scan_library(ws, binary).returncode == 0, "pi-omp scan succeeds", failures)
+    expect(ws.run(binary, "init", "--targets", "omp,pi").returncode == 0, "pi-omp init succeeds", failures)
+    init_res = ws.run(binary, "pick", "skill:docker", "mcp:local-db")
+    expect(init_res.returncode == 0, f"pi-omp initial pick succeeds: {init_res.stdout}{init_res.stderr}", failures)
+
+    # Add managed add-hooks extensions via PTY
+    ah_sess = PtySession([binary, "add-hooks"], ws.proj, ws.env(), timeout=30)
+    ah_rc, ah_text = ah_sess.finish()
+    expect(ah_rc == 0, f"pi-omp add-hooks succeeds (rc={ah_rc}: {ah_text})", failures)
+
+    # Add hand-managed server + top-level keys to .omp/mcp.json, unledgered hook index, and legacy .pi/mcp-adapter.json
+    omp_mcp_path = ws.proj / ".omp" / "mcp.json"
+    omp_mcp_data = json.loads(omp_mcp_path.read_text())
+    omp_mcp_data["$schema"] = "https://example.invalid/omp-mcp.schema.json"
+    omp_mcp_data["disabledServers"] = ["keep-disabled"]
+    omp_mcp_data.setdefault("mcpServers", {})["hand-server"] = {"command": "echo", "args": ["hi"]}
+    write_text(omp_mcp_path, json.dumps(omp_mcp_data, indent=2) + "\n")
+    write_text(ws.proj / ".pi" / "mcp-adapter.json", '{"legacy":true}\n')
+    write_text(ws.proj / ".omp" / ".instill-hooks.json", '{"unledgered":true}\n')
+
+    # Add an unmanaged local skill inside project to apm.yml so overwrite drops it and previews that drop
+    write_text(ws.proj / "local-unmanaged" / "SKILL.md", "---\nname: local-unmanaged\ndescription: Unmanaged\n---\n")
+    manifest_text = (ws.proj / "apm.yml").read_text()
+    manifest_text = manifest_text.replace("  apm:\n", "  apm:\n    - ./local-unmanaged\n", 1)
+    write_text(ws.proj / "apm.yml", manifest_text)
+
+    sess = PtySession([binary, "pick", "--overwrite"], ws.proj, ws.env(), timeout=60)
+    expect(sess.wait_for("Pick library type"), "pi-omp overwrite opens menu", failures)
+    sess.send(b"a")
+    expect(sess.wait_for("Type overwrite and press Enter to apply"), "pi-omp overwrite shows review", failures)
+    preview_text = sess.text()
+    expect(
+        "./local-unmanaged" in preview_text,
+        f"overwrite preview lists dropped unmanaged apm.yml entry (got:\n{preview_text})",
+        failures,
+    )
+    sess.send(b"overwrite\r")
+    rc, text = sess.finish()
+    expect(rc == 0, f"pi-omp overwrite applies (rc={rc}: {text})", failures)
+
+    after_manifest = (ws.proj / "apm.yml").read_text()
+    expect("- pi" in after_manifest, f"native pi target survives overwrite in apm.yml (got:\n{after_manifest})", failures)
+    expect("- omp" in after_manifest, f"omp x-instill target survives overwrite in apm.yml (got:\n{after_manifest})", failures)
+
+    after_omp_mcp = json.loads(omp_mcp_path.read_text()) if omp_mcp_path.is_file() else {}
+    expect(
+        "hand-server" in after_omp_mcp.get("mcpServers", {}),
+        f"hand-managed .omp/mcp.json server survives overwrite (got {after_omp_mcp!r})",
+        failures,
+    )
+    expect(
+        after_omp_mcp.get("disabledServers") == ["keep-disabled"],
+        f"hand-managed .omp/mcp.json top-level keys survive overwrite (got {after_omp_mcp!r})",
+        failures,
+    )
+    expect((ws.proj / ".pi" / "mcp-adapter.json").is_file(), "legacy .pi/mcp-adapter.json survives overwrite", failures)
+    expect((ws.proj / ".omp" / ".instill-hooks.json").is_file(), "unledgered .omp/.instill-hooks.json survives overwrite", failures)
+    expect((ws.proj / ".pi" / "extensions" / "instill-sync.ts").is_file(), "pi instill-sync.ts survives overwrite", failures)
+    expect((ws.proj / ".omp" / "extensions" / "instill-sync.ts").is_file(), "omp instill-sync.ts survives overwrite", failures)
+
+    frozen = ws.run(binary, "sync", "--frozen")
+    expect(
+        frozen.returncode == 0,
+        f"sync --frozen passes after pi+omp overwrite (got {frozen.returncode}: {frozen.stdout}{frozen.stderr})",
+        failures,
+    )
+
 def check_incremental_alias_pty(binary: str, base: pathlib.Path, apm_bin: str, failures: list[str]) -> None:
     from _common import PtySession
 
@@ -248,6 +353,7 @@ def main() -> None:
         check_no_library(binary, base, apm_bin, failures)
         check_named_pick_four_types(binary, base, apm_bin, failures)
         check_overwrite_pty(binary, base, apm_bin, failures)
+        check_overwrite_pi_omp_preservation(binary, base, apm_bin, failures)
         check_incremental_alias_pty(binary, base, apm_bin, failures)
         check_first_pick_rollback(binary, base, apm_bin, failures)
         check_portable_gate(binary, base, apm_bin, failures)

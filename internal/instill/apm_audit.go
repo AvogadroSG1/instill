@@ -40,12 +40,27 @@ type APMAuditSummary struct {
 	NotRun int `json:"not_run"`
 }
 
-// RunAPMAudit runs `apm audit` in root and parses its JSON report. APM exits
-// non-zero when checks fail but still writes the JSON report to stdout, so a
-// well-formed failing report is returned as a report, not an error. Only
-// non-JSON or malformed output is an error.
+// RunAPMAudit runs `apm audit --no-drift` in root (preflight/status).
+// Overwrite postflight uses RunAPMAuditWithDrift instead.
+// APM exits non-zero when checks fail but still writes the JSON report
+// to stdout, so a well-formed failing report is returned as a report,
+// not an error. Only non-JSON or malformed output is an error.
 func RunAPMAudit(runner CommandRunner, root string) (APMAuditReport, error) {
-	args := []string{"audit", "--ci", "--no-policy", "--no-drift", "--no-fail-fast", "-f", "json"}
+	return runAPMAudit(runner, root, true)
+}
+
+// RunAPMAuditWithDrift runs `apm audit` without --no-drift, for the
+// overwrite postflight where drift must be caught.
+func RunAPMAuditWithDrift(runner CommandRunner, root string) (APMAuditReport, error) {
+	return runAPMAudit(runner, root, false)
+}
+
+func runAPMAudit(runner CommandRunner, root string, noDrift bool) (APMAuditReport, error) {
+	args := []string{"audit", "--ci", "--no-policy"}
+	if noDrift {
+		args = append(args, "--no-drift")
+	}
+	args = append(args, "--no-fail-fast", "-f", "json")
 	var out []byte
 	var err error
 	if runner == nil {

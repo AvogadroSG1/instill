@@ -667,3 +667,390 @@ func TestApplyProjectSelectionCreatingInstallFailureRollsBack(t *testing.T) {
 		t.Fatalf("failure printed output %q, want empty", output.String())
 	}
 }
+
+func TestApplyProjectSelectionPreservesNativePiAndOMP(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeMCP, Name: "chosen-server", Transport: "stdio", Command: "/usr/bin/true", Args: []string{"chosen"}},
+	})
+	project := overwriteTestProject(t, []byte(`name: pi-omp-overwrite
+version: 0.1.0
+targets: [pi]
+x-instill:
+  targets: [omp]
+dependencies:
+  apm: []
+  mcp:
+    - name: old-server
+      transport: stdio
+      command: /old
+`))
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{MCPs: []string{"chosen-server"}},
+		Runner:    runner.Run, Stdout: &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v", err)
+	}
+	raw, err := os.ReadFile(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "pi") {
+		t.Fatalf("apm.yml lost native pi target:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "omp") {
+		t.Fatalf("apm.yml lost omp x-instill target:\n%s", raw)
+	}
+	manifest, err := ReadAPMManifest(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(manifest.Targets, "pi") {
+		t.Fatalf("manifest targets = %v, want pi", manifest.Targets)
+	}
+	if manifest.XInstill == nil || !slices.Contains(manifest.XInstill.Targets, "omp") {
+		t.Fatalf("x-instill targets = %+v, want omp", manifest.XInstill)
+	}
+}
+
+func TestSeedImplicitManifestTargetsProjectsOMP(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		targets     []string
+		wantAPM     []string
+		wantInstill []string
+	}{
+		{name: "omp only", targets: []string{"omp"}, wantAPM: []string{"agent-skills"}, wantInstill: []string{"omp"}},
+		{name: "omp and pi", targets: []string{"omp", "pi"}, wantAPM: []string{"pi"}, wantInstill: []string{"omp"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			manifestPath := filepath.Join(root, "apm.yml")
+			document, err := loadManifestDocument(manifestPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := seedImplicitManifestTargets(document, root, tc.targets); err != nil {
+				t.Fatal(err)
+			}
+			if err := document.write(); err != nil {
+				t.Fatal(err)
+			}
+			manifest, err := ReadAPMManifest(manifestPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(manifest.Targets, tc.wantAPM) {
+				t.Fatalf("targets = %v, want %v", manifest.Targets, tc.wantAPM)
+			}
+			var gotInstill []string
+			if manifest.XInstill != nil {
+				gotInstill = manifest.XInstill.Targets
+			}
+			if !slices.Equal(gotInstill, tc.wantInstill) {
+				t.Fatalf("x-instill targets = %v, want %v", gotInstill, tc.wantInstill)
+			}
+		})
+	}
+}
+
+func TestApplyProjectSelectionPreservesInactivePiLedger(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeMCP, Name: "chosen-server", Transport: "stdio", Command: "/usr/bin/true", Args: []string{"chosen"}},
+	})
+	project := overwriteTestProject(t, []byte(`name: claude-only
+version: 0.1.0
+targets: [claude]
+dependencies: {apm: [], mcp: []}
+`))
+	// Stale inactive Pi ledger tracking a managed-looking file.
+	writeOverwriteJSON(t, filepath.Join(project.Root, ".pi", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{{"path": ".pi/extensions/instill-sync.ts", "target": ".agents/skills/x/instill-sync.ts"}},
+	})
+	writeOverwriteFile(t, filepath.Join(project.Root, ".pi", "extensions", "instill-sync.ts"), []byte("// stale pi\n"), 0644)
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{MCPs: []string{"chosen-server"}},
+		Runner:    runner.Run, Stdout: &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(project.Root, ".pi", ".instill-extensions.json")); err != nil {
+		t.Fatalf("inactive Pi ledger deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(project.Root, ".pi", "extensions", "instill-sync.ts")); err != nil {
+		t.Fatalf("inactive Pi file deleted: %v", err)
+	}
+}
+
+func TestApplyProjectSelectionRejectsUnledgeredHookIndexBeforeWrites(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "hook-skill", Path: "hook-skill/SKILL.md", Description: "hooky"},
+	})
+	// Give the materialized skill declarative hooks.
+	requireNoError(t, os.MkdirAll(filepath.Join(library, "skills", "hook-skill", "hooks"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(library, "skills", "hook-skill", "hooks", "hooks.json"), []byte(`{"hooks":{"Stop":[{"type":"command","command":"echo stop"}]}}`), 0o644))
+	project := overwriteTestProject(t, []byte(`name: hook-conflict
+version: 0.1.0
+targets: [pi]
+dependencies: {apm: [], mcp: []}
+`))
+	before, err := os.ReadFile(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOverwriteJSON(t, filepath.Join(project.Root, ".pi", ".instill-hooks.json"), map[string]any{"hand": "authored"})
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	err = ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{Skills: []string{"hook-skill"}},
+		Runner:    runner.Run, Stdout: &output,
+	})
+	if err == nil || !strings.Contains(err.Error(), ".pi/.instill-hooks.json") {
+		t.Fatalf("ApplyProjectSelection() error = %v, want unledgered hook index rejection", err)
+	}
+	after, err := os.ReadFile(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("manifest mutated before rejection:\nbefore=%s\nafter=%s", before, after)
+	}
+	if _, err := os.Stat(filepath.Join(project.Root, ".agents", "skills")); !os.IsNotExist(err) {
+		t.Fatalf("reset applied before rejection: stat err = %v", err)
+	}
+}
+
+func TestApplyProjectSelectionPostflightAuditUsesDrift(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	project := overwriteTestProject(t, []byte(`name: drift-postflight
+version: 0.1.0
+targets: [claude]
+dependencies: {apm: [], mcp: []}
+`))
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{Skills: []string{"chosen-skill"}},
+		Runner:    runner.Run, Stdout: &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v", err)
+	}
+	// newOverwriteStatefulRunner does not record calls; assert via a
+	// recording wrapper instead by re-running the audit helper contract:
+	// RunAPMAuditWithDrift must omit --no-drift while RunAPMAudit keeps it.
+	var calls [][]string
+	recording := func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{name}, args...))
+		return []byte(`{"passed":true,"complete":true,"checks":[],"summary":{"total":0,"passed":0,"failed":0,"warned":0,"not_run":0}}`), nil
+	}
+	if _, err := RunAPMAudit(recording, project.Root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunAPMAuditWithDrift(recording, project.Root); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("audit calls = %v", calls)
+	}
+	if !slices.Contains(calls[0], "--no-drift") {
+		t.Fatalf("preflight audit = %v, want --no-drift", calls[0])
+	}
+	if slices.Contains(calls[1], "--no-drift") {
+		t.Fatalf("postflight audit = %v, want no --no-drift", calls[1])
+	}
+	if !slices.Contains(calls[1], "--ci") || !slices.Contains(calls[1], "--no-policy") {
+		t.Fatalf("postflight audit = %v, want --ci --no-policy", calls[1])
+	}
+}
+
+func TestApplyProjectSelectionFirstUseOMP(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	root := t.TempDir()
+	project := Project{Root: root, ManifestPath: ProjectAPMPath(root)}
+	var output bytes.Buffer
+	runner := newOverwriteStatefulRunner(t, root, library)
+	err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{Skills: []string{"chosen-skill"}},
+		Targets:   []string{"omp"}, TargetsSet: true,
+		Runner: runner.Run, Stdout: &output,
+	})
+	if err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v", err)
+	}
+	manifest, err := ReadAPMManifest(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(manifest.Targets, []string{"agent-skills"}) {
+		t.Fatalf("targets = %v, want [agent-skills]", manifest.Targets)
+	}
+	if manifest.XInstill == nil || !slices.Equal(manifest.XInstill.Targets, []string{"omp"}) {
+		t.Fatalf("x-instill targets = %+v, want [omp]", manifest.XInstill)
+	}
+}
+
+func TestApplyProjectSelectionRejectsInactiveInvalidLedger(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeMCP, Name: "chosen-server", Transport: "stdio", Command: "/usr/bin/true", Args: []string{"chosen"}},
+	})
+	project := overwriteTestProject(t, []byte("name: claude-only\nversion: 0.1.0\ntargets: [claude]\ndependencies: {apm: [], mcp: []}\n"))
+	requireNoError(t, os.MkdirAll(filepath.Join(project.Root, ".pi"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(project.Root, ".pi", ".instill-extensions.json"), []byte("{not json"), 0o644))
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{MCPs: []string{"chosen-server"}},
+		Runner:    runner.Run, Stdout: &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v, want inactive invalid ledger ignored", err)
+	}
+}
+
+func TestVerifyExtensionsFrozenAcceptsGeneratedOnlyInactiveLedger(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{{"path": ".pi/extensions/instill-sync.ts", "target": ""}},
+	})
+	manifest := APMManifest{Targets: []string{"claude"}}
+	var stdout bytes.Buffer
+	if err := verifyExtensionsFrozen(root, manifest, &stdout); err != nil {
+		t.Fatalf("verifyExtensionsFrozen() error = %v, want generated-only inactive ledger accepted", err)
+	}
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{{"path": ".pi/extensions/stale.ts", "target": ".agents/skills/x/stale.ts"}},
+	})
+	if err := verifyExtensionsFrozen(root, manifest, &stdout); err == nil {
+		t.Fatal("verifyExtensionsFrozen accepted stale non-generated inactive ledger")
+	}
+}
+
+func TestApplyProjectSelectionTargetlessManifestPersistsDetected(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	project := overwriteTestProject(t, []byte("name: targetless\nversion: 0.1.0\ndependencies: {apm: [], mcp: []}\n"))
+	requireNoError(t, os.MkdirAll(filepath.Join(project.Root, ".github"), 0o755))
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{Skills: []string{"chosen-skill"}},
+		Runner:    runner.Run, Stdout: &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v", err)
+	}
+	manifest, err := ReadAPMManifest(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(manifest.Targets, []string{"copilot"}) {
+		t.Fatalf("targets = %v, want [copilot]", manifest.Targets)
+	}
+}
+
+func TestOverwritePreviewLinesSeedsOMPFirstUse(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	root := t.TempDir()
+	lines, err := overwritePreviewLines(PickTUIOptions{
+		Project:     Project{Root: root, ManifestPath: ProjectAPMPath(root)},
+		LibraryPath: library, Overwrite: true,
+		Targets: []string{"omp"}, TargetsSet: true,
+	}, []pickTypeState{
+		{typ: LibraryTypeSkill, available: []string{"chosen-skill"}, selected: []string{"chosen-skill"}},
+		{typ: LibraryTypeMCP, available: []string{}, selected: []string{}},
+	})
+	if err != nil {
+		t.Fatalf("overwritePreviewLines() error = %v, want seeded first-use preview", err)
+	}
+	if len(lines) == 0 {
+		t.Fatal("preview returned no lines")
+	}
+}
+
+func TestVerifyExtensionsFrozenPreservesUnledgeredHookIndex(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", ".instill-hooks.json"), map[string]any{"hand": "authored"})
+	manifest := APMManifest{Targets: []string{"pi"}}
+	var stdout bytes.Buffer
+	if err := verifyExtensionsFrozen(root, manifest, &stdout); err != nil {
+		t.Fatalf("verifyExtensionsFrozen() error = %v, want unledgered hook index preserved", err)
+	}
+}
+
+func TestApplyProjectSelectionTargetlessManifestWithOMP(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	project := overwriteTestProject(t, []byte("name: targetless-omp\nversion: 0.1.0\ndependencies: {apm: [], mcp: []}\n"))
+	requireNoError(t, os.MkdirAll(filepath.Join(project.Root, ".omp"), 0o755))
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{Skills: []string{"chosen-skill"}},
+		Runner:    runner.Run, Stdout: &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v", err)
+	}
+	manifest, err := ReadAPMManifest(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(manifest.Targets, []string{"agent-skills"}) {
+		t.Fatalf("targets = %v, want [agent-skills]", manifest.Targets)
+	}
+	if manifest.XInstill == nil || !slices.Equal(manifest.XInstill.Targets, []string{"omp"}) {
+		t.Fatalf("x-instill targets = %+v, want [omp]", manifest.XInstill)
+	}
+}
+
+func TestApplyProjectSelectionTargetlessManifestWithPi(t *testing.T) {
+	t.Parallel()
+	library := overwriteTestLibrary(t, []CatalogEntry{
+		{Type: LibraryTypeSkill, Name: "chosen-skill", Path: "chosen-skill/SKILL.md", Description: "selected"},
+	})
+	project := overwriteTestProject(t, []byte("name: targetless-pi\nversion: 0.1.0\ndependencies: {apm: [], mcp: []}\n"))
+	requireNoError(t, os.MkdirAll(filepath.Join(project.Root, ".pi"), 0o755))
+	runner := newOverwriteStatefulRunner(t, project.Root, library)
+	var output bytes.Buffer
+	if err := ApplyProjectSelection(ProjectSelectionOptions{
+		Project: project, LibraryPath: library,
+		Selection: ProjectSelection{Skills: []string{"chosen-skill"}},
+		Runner:    runner.Run, Stdout: &output,
+	}); err != nil {
+		t.Fatalf("ApplyProjectSelection() error = %v", err)
+	}
+	manifest, err := ReadAPMManifest(project.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(manifest.Targets, []string{"pi"}) {
+		t.Fatalf("targets = %v, want [pi]", manifest.Targets)
+	}
+}

@@ -298,16 +298,31 @@ func ReconcileOMPMCP(root string, manifest APMManifest, stdout io.Writer) error 
 
 	if len(servers) == 0 {
 		if existed {
-			// Instill-added $schema is not a user top-level key: strip
-			// it (and mcpServers) before deciding whether anything
-			// user-owned remains.
-			delete(doc, "mcpServers")
-			if schema, ok := doc["$schema"].(string); ok && schema == ompMCPSchema {
-				delete(doc, "$schema")
+			// Delete the file only when nothing user-owned remains:
+			// no other top-level keys besides mcpServers, and any
+			// $schema is absent or the generated ompMCPSchema URL.
+			// A user-authored custom $schema must survive, as must
+			// hand-managed servers or other top-level keys.
+			remaining := 0
+			for key := range doc {
+				if key != "mcpServers" && key != "$schema" {
+					remaining++
+				}
 			}
-			if len(doc) == 0 {
-				if err := removeOMPMCPFile(mcpPath); err != nil {
-					return err
+			schema, hasSchema := doc["$schema"].(string)
+			customSchema := hasSchema && schema != ompMCPSchema
+			delete(doc, "mcpServers")
+			if remaining == 0 && !customSchema {
+				delete(doc, "$schema")
+				if len(doc) == 0 {
+					if err := removeOMPMCPFile(mcpPath); err != nil {
+						return err
+					}
+				} else {
+					doc["mcpServers"] = map[string]any{}
+					if err := writeOMPMCPFile(mcpPath, doc); err != nil {
+						return err
+					}
 				}
 			} else {
 				doc["mcpServers"] = map[string]any{}

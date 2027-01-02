@@ -139,6 +139,14 @@ func loadManifestDocumentObserved(path string, metrics *manifestIOMetrics) (*man
 	return d, nil
 }
 
+// refreshProjection recomputes the cached projection from the current
+// YAML document. Mutators that edit target nodes (setTargets,
+// setXInstillTargets) do not refresh it, so callers that read
+// document.projection after seeding must refresh first.
+func (d *manifestDocument) refreshProjection() {
+	d.projection = projectManifest(d.document, d.dir(), false)
+}
+
 func (d *manifestDocument) dir() string {
 	if d.path == "" {
 		return ""

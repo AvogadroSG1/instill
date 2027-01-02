@@ -80,19 +80,13 @@ func RunPickTUI(opts PickTUIOptions) error {
 	if !opts.Overwrite {
 		originalStates = normalizePickTypeStates(states)
 	}
-	var wipePaths []string
+	var previewBuilder func([]pickTypeState) ([]string, error)
 	if opts.Overwrite {
-		manifest, err := ReadAPMManifest(opts.Project.ManifestPath)
-		if err != nil {
-			if _, statErr := os.Stat(opts.Project.ManifestPath); statErr != nil && os.IsNotExist(statErr) {
-				manifest = APMManifest{}
-			} else {
-				return err
-			}
+		previewBuilder = func(staged []pickTypeState) ([]string, error) {
+			return overwritePreviewLines(opts, staged)
 		}
-		wipePaths = overwriteWipePaths(opts.Project.Root, manifest)
 	}
-	states, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Project.Root, wipePaths, opts.Stdin, output)
+	states, confirmed, err := runPickPickerProgram(states, opts.InitialType, opts.Overwrite, opts.Project.Root, previewBuilder, opts.Stdin, output)
 	if err != nil {
 		return NewExitError(ExitGeneral, "error: pick TUI failed: "+err.Error())
 	}
@@ -262,10 +256,43 @@ type pickPickerModel struct {
 	ctrlCOnce      bool
 	overwrite      bool
 	wipePaths      []string
+	// previewBuilder recomputes the overwrite destruction preview from
+	// the current staged selections when Review opens. It is set only
+	// by RunPickTUI; tests that drive the model directly leave it nil
+	// and keep the static wipe set.
+	previewBuilder func(states []pickTypeState) ([]string, error)
+	previewErr     error
 	items          skillPickerModel
 	confirmed      bool
 	cancelled      bool
 	confirmBuffer  string
+}
+
+// refreshOverwritePreview recomputes m.wipePaths from the staged
+// selections at Review-entry time, so deselecting an installed entry
+// is reflected in the destruction plan. On error the static wipe set
+// is kept and the error is recorded for the View. fromItems must be
+// true only when entering Review from an active item pane: the cached
+// m.items belongs to the pane's type, and saving it into the
+// highlighted type when already in the type list would corrupt that
+// type's staged selection with another type's names.
+func (m *pickPickerModel) refreshOverwritePreview(fromItems bool) {
+	// Save staged item toggles before anything else: incremental
+	// (non-overwrite) pick must persist them before Review renders,
+	// even though no preview is built in that mode.
+	if fromItems {
+		m.saveCurrentItems()
+	}
+	if !m.overwrite || m.previewBuilder == nil {
+		return
+	}
+	lines, err := m.previewBuilder(m.types)
+	if err != nil {
+		m.previewErr = err
+		return
+	}
+	m.previewErr = nil
+	m.wipePaths = lines
 }
 
 // overwriteWipePaths computes the concrete project paths an overwrite reset
@@ -274,6 +301,81 @@ type pickPickerModel struct {
 // ledger-tracked extension/hook entries, and the declarative hook indexes.
 // It is best-effort: unreadable ledgers or unresolvable targets fall back
 // to the always-managed Pi/OMP paths so the review never hides a wipe.
+// overwritePreviewLines builds the overwrite confirmation preview from
+// the current pick states (the staged selection) and the on-disk
+// manifest, using the real MCP catalog and the exact selection
+// construction buildProjectSelectionPlan uses. Errors are returned so
+// the caller can surface them instead of silently substituting an
+// approximate static wipe list.
+func overwritePreviewLines(opts PickTUIOptions, states []pickTypeState) ([]string, error) {
+	document, err := loadManifestDocument(opts.Project.ManifestPath)
+	if err != nil {
+		if _, statErr := os.Stat(opts.Project.ManifestPath); statErr != nil && os.IsNotExist(statErr) {
+			// Fresh project: seed the in-memory document with the
+			// effective targets exactly as execution does, so the
+			// preview validates the same targets Apply will use
+			// instead of reporting missing targets.
+			targets, targetErr := ResolveProjectTargets(opts.Project.Root, opts.Targets, opts.TargetsSet)
+			if targetErr != nil {
+				return nil, targetErr
+			}
+			if seedErr := seedImplicitManifestTargets(document, opts.Project.Root, targets); seedErr != nil {
+				return nil, seedErr
+			}
+		} else {
+			return nil, err
+		}
+	}
+	// An existing but targetless manifest gets the same effective
+	// target seeding before the preview is built.
+	if len(document.projection.Targets) == 0 && (document.projection.XInstill == nil || len(document.projection.XInstill.Targets) == 0) {
+		targets, targetErr := ResolveProjectTargets(opts.Project.Root, opts.Targets, opts.TargetsSet)
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		if seedErr := seedImplicitManifestTargets(document, opts.Project.Root, targets); seedErr != nil {
+			return nil, seedErr
+		}
+	}
+	skills, plugins, err := loadTypedPackageCatalogs(opts.LibraryPath)
+	if err != nil {
+		return nil, err
+	}
+	mcps, err := LoadCatalog(opts.LibraryPath, LibraryTypeMCP)
+	if err != nil {
+		return nil, err
+	}
+	skillState, _ := pickStateByType(states, LibraryTypeSkill)
+	pluginState, _ := pickStateByType(states, LibraryTypePlugin)
+	mcpState, _ := pickStateByType(states, LibraryTypeMCP)
+	instructionState, _ := pickStateByType(states, LibraryTypeInstruction)
+	desired, err := applySkillPick(nil, opts.LibraryPath, catalogEntriesByName(skills), skillState.selected, nil)
+	if err != nil {
+		return nil, err
+	}
+	pluginDesired, err := applyPluginPick(nil, opts.LibraryPath, catalogEntriesByName(plugins), pluginState.selected, nil)
+	if err != nil {
+		return nil, err
+	}
+	desired = normalizeAPMDependencies(append(desired, pluginDesired...))
+	selectedMCP, err := applyMCPPick(nil, catalogEntriesByName(mcps), mcpState.selected, nil)
+	if err != nil {
+		return nil, err
+	}
+	relocations := apmDependencyRelocations(document.projection.Dependencies.APM, opts.LibraryPath, skills, plugins)
+	selection := ProjectSelection{
+		Skills:       skillState.selected,
+		Plugins:      pluginState.selected,
+		MCPs:         mcpState.selected,
+		Instructions: instructionState.selected,
+	}
+	plan, err := computeOverwritePreviewPlan(ProjectSelectionOptions{Project: opts.Project, LibraryPath: opts.LibraryPath}, document, desired, relocations, mcps, selectedMCP, selection)
+	if err != nil {
+		return nil, err
+	}
+	return plan.lines(), nil
+}
+
 func overwriteWipePaths(root string, manifest APMManifest) []string {
 	set := map[string]struct{}{}
 	add := func(rel string) {
@@ -339,9 +441,11 @@ func runSkillPickerProgram(available []string, selected []string, stdin *os.File
 	return model.selectedSkills(), true, nil
 }
 
-func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, root string, wipePaths []string, stdin *os.File, output io.Writer) ([]pickTypeState, bool, error) {
+func runPickPickerProgram(states []pickTypeState, initialType LibraryType, overwrite bool, root string, previewBuilder func([]pickTypeState) ([]string, error), stdin *os.File, output io.Writer) ([]pickTypeState, bool, error) {
+	model := newPickPickerModel(states, initialType, overwrite, root)
+	model.previewBuilder = previewBuilder
 	program := tea.NewProgram(
-		newPickPickerModel(states, initialType, overwrite, root).withWipePaths(wipePaths),
+		model,
 		tea.WithOutput(output),
 	)
 	finalModel, err := program.Run()
@@ -831,15 +935,6 @@ func newPickPickerModel(states []pickTypeState, initialType LibraryType, overwri
 	return model
 }
 
-// withWipePaths replaces the computed default wipe set with a manifest-aware
-// one; a nil set keeps the default.
-func (m pickPickerModel) withWipePaths(wipePaths []string) pickPickerModel {
-	if wipePaths != nil {
-		m.wipePaths = wipePaths
-	}
-	return m
-}
-
 func clonePickTypeStates(states []pickTypeState) []pickTypeState {
 	cloned := make([]pickTypeState, len(states))
 	for i, state := range states {
@@ -950,9 +1045,9 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case tea.KeyRunes:
 			if !m.items.searchMode && key.String() == "a" {
-				m.saveCurrentItems()
 				m.review = true
 				m.confirmBuffer = ""
+				m.refreshOverwritePreview(true)
 				return m, nil
 			}
 		}
@@ -1009,6 +1104,7 @@ func (m pickPickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "a", "r":
 			m.review = true
 			m.confirmBuffer = ""
+			m.refreshOverwritePreview(false)
 		case "j":
 			m.moveType(1)
 		case "k":
@@ -1118,9 +1214,12 @@ func (m pickPickerModel) View() string {
 			}
 		}
 		if m.overwrite {
+			if m.previewErr != nil {
+				builder.WriteString("overwrite preview unavailable: " + m.previewErr.Error() + "\n")
+			}
 			builder.WriteString("overwrite will wipe managed project content:\n")
-			for _, path := range m.wipePaths {
-				builder.WriteString("  " + path + "\n")
+			for _, line := range m.wipePaths {
+				builder.WriteString("  " + line + "\n")
 			}
 			builder.WriteString("Type overwrite and press Enter to apply, Esc returns to editing\n")
 			builder.WriteString("Confirmation: " + m.confirmBuffer + "\n")

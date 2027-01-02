@@ -812,3 +812,38 @@ func TestKXN6_ReviewHardeningProbes(t *testing.T) {
 		}
 	})
 }
+
+func TestKXN1_ReconcileOMPMCPKeepsSchemaWhenOtherKeysRemain(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	ahq9Write(t, root, ".omp/mcp.json", `{"$schema":"`+ahq9Schema+`","disabledServers":["hand"],"mcpServers":{"managed":{"type":"stdio","command":"/old"}}}`)
+	ahq9Write(t, root, ".omp/.instill-mcp.json", `{"servers":["managed"]}`)
+	var stdout bytes.Buffer
+	requireNoError(t, ReconcileOMPMCP(root, ahq9Manifest([]string{"agent-skills"}, []string{"omp"}, nil), &stdout))
+	doc := ahq9OMPMCP(t, root)
+	if doc["$schema"] != ahq9Schema {
+		t.Fatalf("$schema stripped when other keys remain: %v", doc)
+	}
+	if doc["disabledServers"] == nil {
+		t.Fatalf("disabledServers dropped: %v", doc)
+	}
+	if _, ok := doc["mcpServers"].(map[string]any); !ok {
+		t.Fatalf("mcpServers missing: %v", doc)
+	}
+}
+
+func TestKXN1_ReconcileOMPMCPKeepsCustomSchemaWhenLastManagedRemoved(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	ahq9Write(t, root, ".omp/mcp.json", `{"$schema":"https://example.invalid/custom.schema.json","mcpServers":{"managed":{"type":"stdio","command":"/old"}}}`)
+	ahq9Write(t, root, ".omp/.instill-mcp.json", `{"servers":["managed"]}`)
+	var stdout bytes.Buffer
+	requireNoError(t, ReconcileOMPMCP(root, ahq9Manifest([]string{"agent-skills"}, []string{"omp"}, nil), &stdout))
+	doc := ahq9OMPMCP(t, root)
+	if doc["$schema"] != "https://example.invalid/custom.schema.json" {
+		t.Fatalf("custom $schema lost: %v", doc)
+	}
+	if _, ok := doc["mcpServers"].(map[string]any); !ok {
+		t.Fatalf("mcpServers missing: %v", doc)
+	}
+}

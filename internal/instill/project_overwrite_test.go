@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -509,7 +510,7 @@ func TestPrepareConfigResetsRejectsMalformedNamespaces(t *testing.T) {
 			if err := os.WriteFile(path, []byte(test.contents), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := (&projectOverwritePlan{root: root}).prepareConfigResets(); err == nil {
+			if err := (&projectOverwritePlan{root: root}).prepareConfigResets(ProjectSelectionOptions{}, APMManifest{}); err == nil {
 				t.Fatal("prepareConfigResets succeeded for malformed namespace")
 			}
 		})
@@ -527,7 +528,7 @@ func TestPrepareConfigResetsCopilotEnabledPluginsAsObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := &projectOverwritePlan{root: root}
-	if err := plan.prepareConfigResets(); err != nil {
+	if err := plan.prepareConfigResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(plan.files) != 1 {
@@ -598,7 +599,7 @@ func TestPrepareConfigResetsUsesPiExclusiveModeSemantics(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, ".pi"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	err := (&projectOverwritePlan{root: root}).prepareConfigResets()
+	err := (&projectOverwritePlan{root: root}).prepareConfigResets(ProjectSelectionOptions{}, APMManifest{})
 	if err == nil || !strings.Contains(err.Error(), "requires Pi project MCP configuration") {
 		t.Fatalf("exclusive mode error = %v", err)
 	}
@@ -754,5 +755,547 @@ dependencies:
 				t.Errorf("overwrite error = %v, want APM install to run after SSE preflight", err)
 			}
 		})
+	}
+}
+
+func TestOverwriteAPMTargetsKeepsResetMappingSeparate(t *testing.T) {
+	if got := strings.Join(overwriteAPMTargets([]string{"pi", "claude"}), ","); got != "agent-skills,claude" {
+		t.Fatalf("overwriteAPMTargets = %v", got)
+	}
+	if got := strings.Join(overwriteAPMTargets([]string{"omp", "pi"}), ","); got != "agent-skills" {
+		t.Fatalf("overwriteAPMTargets omp/pi = %v", got)
+	}
+}
+
+func TestPrepareProjectOverwritePreservesPiAndOMPActiveFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		manifest string
+		pi, omp  bool
+	}{
+		{name: "pi only", manifest: "name: p\nversion: 1.0.0\ntargets: [pi]\ndependencies: {apm: [], mcp: []}\n", pi: true},
+		{name: "omp and pi", manifest: "name: p\nversion: 1.0.0\ntargets: [pi]\nx-instill:\n  targets: [omp]\ndependencies: {apm: [], mcp: []}\n", pi: true, omp: true},
+		{name: "claude only", manifest: "name: p\nversion: 1.0.0\ntargets: [claude]\ndependencies: {apm: [], mcp: []}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			manifestPath := filepath.Join(root, "apm.yml")
+			if err := os.WriteFile(manifestPath, []byte(tc.manifest), 0600); err != nil {
+				t.Fatal(err)
+			}
+			document, err := loadManifestDocument(manifestPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := prepareProjectOverwrite(ProjectSelectionOptions{Project: Project{Root: root, ManifestPath: manifestPath}}, document.projection, nil, document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.piActive != tc.pi || plan.ompActive != tc.omp {
+				t.Fatalf("piActive=%v ompActive=%v, want %v/%v", plan.piActive, plan.ompActive, tc.pi, tc.omp)
+			}
+			if !slices.Contains(plan.resolvedTargets, "agent-skills") && (tc.pi || tc.omp) {
+				t.Fatalf("resolvedTargets = %v, want agent-skills reset namespace", plan.resolvedTargets)
+			}
+		})
+	}
+}
+
+func TestPreparePiOMPResetsClaudeOnlyIsolation(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", "mcp.json"), map[string]any{"mcpServers": map[string]any{"hand-pi": map[string]any{"command": "echo"}}})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", "mcp.json"), map[string]any{"mcpServers": map[string]any{"hand": map[string]any{"command": "echo"}}})
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", "mcp-adapter.json"), map[string]any{"legacy": true})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-hooks.json"), map[string]any{"unledgered": true})
+	plan := &projectOverwritePlan{root: root}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.files) != 0 {
+		t.Fatalf("Claude-only plan touched %d files, want 0: %+v", len(plan.files), plan.files)
+	}
+}
+
+func TestPrepareOMPMCPResetPreservesHandManaged(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", "mcp.json"), map[string]any{
+		"$schema":         "https://example.invalid/omp-mcp.schema.json",
+		"disabledServers": []string{"keep-disabled"},
+		"mcpServers": map[string]any{
+			"hand-server": map[string]any{"command": "echo", "args": []string{"hi"}},
+			"managed":     map[string]any{"command": "/old"},
+		},
+	})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-mcp.json"), map[string]any{"servers": []string{"managed"}})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	var mcpFile, ledgerFile *overwriteFile
+	for i := range plan.files {
+		if strings.HasSuffix(plan.files[i].path, ".omp/mcp.json") || strings.HasSuffix(plan.files[i].path, ".omp"+string(filepath.Separator)+"mcp.json") {
+			mcpFile = &plan.files[i]
+		}
+		if strings.HasSuffix(plan.files[i].path, ".instill-mcp.json") {
+			ledgerFile = &plan.files[i]
+		}
+	}
+	if mcpFile == nil || mcpFile.remove {
+		t.Fatalf("mcp file = %+v, want rewritten preserving hand-managed", mcpFile)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(mcpFile.after, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["disabledServers"] == nil || doc["$schema"] == nil {
+		t.Fatalf("top-level keys lost: %s", mcpFile.after)
+	}
+	servers, _ := doc["mcpServers"].(map[string]any)
+	if _, ok := servers["hand-server"]; !ok {
+		t.Fatalf("hand-server lost: %s", mcpFile.after)
+	}
+	if _, ok := servers["managed"]; ok {
+		t.Fatalf("managed server not reset: %s", mcpFile.after)
+	}
+	if ledgerFile == nil || !ledgerFile.remove {
+		t.Fatalf("ledger file = %+v, want removal", ledgerFile)
+	}
+}
+
+func TestPrepareOMPMCPResetRemovesFileWhenEmpty(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", "mcp.json"), map[string]any{"mcpServers": map[string]any{"managed": map[string]any{"command": "/old"}}})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-mcp.json"), map[string]any{"servers": []string{"managed"}})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range plan.files {
+		if strings.HasSuffix(f.path, "mcp.json") && !strings.HasSuffix(f.path, ".instill-mcp.json") && f.remove {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("plan = %+v, want .omp/mcp.json removal when empty", plan.files)
+	}
+}
+
+func TestPrepareOMPMCPResetValidatesBeforeReset(t *testing.T) {
+	for _, tc := range []struct{ name, data string }{
+		{"malformed", "{"},
+		{"non-object servers", `{"mcpServers": []}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			requireNoError(t, os.MkdirAll(filepath.Join(root, ".omp"), 0o755))
+			requireNoError(t, os.WriteFile(filepath.Join(root, ".omp", "mcp.json"), []byte(tc.data), 0o644))
+			plan := &projectOverwritePlan{root: root, ompActive: true}
+			if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err == nil {
+				t.Fatalf("preparePiOMPResets() = nil, want validation error for %s", tc.data)
+			}
+		})
+	}
+}
+
+func TestPrepareOMPMCPResetKeepsSchemaWhenOnlyKeyRemains(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", "mcp.json"), map[string]any{
+		"$schema":    ompMCPSchema,
+		"mcpServers": map[string]any{"managed": map[string]any{"command": "/old"}},
+	})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-mcp.json"), map[string]any{"servers": []string{"managed"}})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range plan.files {
+		if strings.HasSuffix(f.path, ".omp"+string(filepath.Separator)+"mcp.json") {
+			// Only the generated $schema remains: removal matches
+			// ReconcileOMPMCP, which deletes the file in this case.
+			if !f.remove {
+				t.Fatalf("mcp file kept, want removal when only generated $schema remains: %+v", f)
+			}
+			return
+		}
+	}
+	t.Fatalf("no .omp/mcp.json reset planned: %+v", plan.files)
+}
+
+func TestPrepareOMPMCPResetKeepsCustomSchemaWhenOnlyKeyRemains(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", "mcp.json"), map[string]any{
+		"$schema":    "https://example.invalid/custom.schema.json",
+		"mcpServers": map[string]any{"managed": map[string]any{"command": "/old"}},
+	})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-mcp.json"), map[string]any{"servers": []string{"managed"}})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range plan.files {
+		if strings.HasSuffix(f.path, ".omp"+string(filepath.Separator)+"mcp.json") {
+			if f.remove {
+				t.Fatalf("mcp file removal planned, want custom $schema preserved: %+v", f)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(f.after, &doc); err != nil {
+				t.Fatal(err)
+			}
+			if doc["$schema"] != "https://example.invalid/custom.schema.json" {
+				t.Fatalf("custom $schema lost: %s", f.after)
+			}
+			return
+		}
+	}
+	t.Fatalf("no .omp/mcp.json reset planned: %+v", plan.files)
+}
+
+func TestPrepareExtensionLedgerResetsPreservesGeneratedAndUnledgered(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteFile(t, filepath.Join(root, ".pi", "extensions", "instill-sync.ts"), []byte("generated"), 0644)
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", ".instill-hooks.json"), map[string]any{"unledgered": true})
+	writeOverwriteJSON(t, filepath.Join(root, ".pi", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{{"path": ".pi/extensions/instill-sync.ts", "target": ""}},
+	})
+	plan := &projectOverwritePlan{root: root, piActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range plan.files {
+		if strings.Contains(f.path, "instill-sync") || strings.Contains(f.path, ".instill-hooks") {
+			t.Fatalf("preserved file scheduled for reset: %s", f.path)
+		}
+	}
+}
+
+func TestComputeOverwritePreviewPlanIncludesDroppedDepsAndCodex(t *testing.T) {
+	root := t.TempDir()
+	// Files execution would actually reset; nonexistent paths must not
+	// appear in the 1:1 preview.
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".codex"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".codex", "config.toml"), []byte("[mcp_servers]\n"), 0o644))
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".pi"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".pi", "mcp.json"), []byte("{}\n"), 0o644))
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".omp"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".omp", "mcp.json"), []byte("{\"mcpServers\":{\"managed\":{\"command\":\"/old\"}}}\n"), 0o644))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".omp", ".instill-mcp.json"), []byte("{\"servers\":[\"managed\"]}\n"), 0o644))
+	manifestPath := filepath.Join(root, "apm.yml")
+	writeAPMManifestForTest(t, manifestPath, APMManifest{
+		Targets:      []string{"pi"},
+		Dependencies: APMDependencies{APM: []APMDependency{{Local: "./local-unmanaged"}, {Local: "$LIBRARY/skills/docker"}}},
+		XInstill:     &XInstillManifest{Targets: []string{"omp"}},
+	})
+	document, err := loadManifestDocument(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Final selection keeps only the Library-backed dep; the unmanaged
+	// local is dropped, the retained dep is not.
+	desired := []APMDependency{{Local: "$LIBRARY/skills/docker"}}
+	plan, err := computeOverwritePreviewPlan(ProjectSelectionOptions{Project: Project{Root: root, ManifestPath: manifestPath}, LibraryPath: filepath.Join(root, "library")}, document, desired, nil, nil, nil, ProjectSelection{Skills: []string{"docker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join(plan.lines(), "\n")
+	for _, want := range []string{"./local-unmanaged", ".codex/config.toml", "pi -> agent-skills", "omp -> agent-skills", ".omp/mcp.json", ".pi/mcp.json"} {
+		if !strings.Contains(lines, want) {
+			t.Fatalf("preview missing %q:\n%s", want, lines)
+		}
+	}
+	if strings.Contains(lines, "$LIBRARY") {
+		t.Fatalf("preview wrongly drops retained dep:\n%s", lines)
+	}
+}
+
+func TestComputeOverwritePreviewPlanDroppedDepsMirrorReplaceAPM(t *testing.T) {
+	root := t.TempDir()
+	manifestPath := filepath.Join(root, "apm.yml")
+	requireNoError(t, os.WriteFile(manifestPath, []byte(`name: preview
+targets: [claude]
+dependencies:
+  apm:
+    - git: https://github.com/example/kept.git
+      path: plugins/kept
+    - git: https://github.com/example/dropped.git
+      path: plugins/dropped
+    - id: example
+`), 0o644))
+	document, err := loadManifestDocument(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired := []APMDependency{{Git: &GitDependency{Repository: "https://github.com/example/kept.git", Path: "plugins/kept"}}}
+	plan, err := computeOverwritePreviewPlan(ProjectSelectionOptions{Project: Project{Root: root, ManifestPath: manifestPath}}, document, desired, nil, nil, nil, ProjectSelection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"https://github.com/example/dropped.git", "example"} {
+		if !strings.Contains(strings.Join(plan.lines(), "\n"), want) {
+			t.Fatalf("preview missing dropped %q:\n%s", want, plan.lines())
+		}
+	}
+	if strings.Contains(strings.Join(plan.lines(), "\n"), "https://github.com/example/kept.git") {
+		t.Fatalf("preview wrongly drops retained Git dep:\n%s", plan.lines())
+	}
+}
+
+func TestComputeOverwritePreviewPlanIncludesInstructionRemovals(t *testing.T) {
+	root := t.TempDir()
+	manifestPath := filepath.Join(root, "apm.yml")
+	writeAPMManifestForTest(t, manifestPath, APMManifest{Targets: []string{"claude"}, Dependencies: APMDependencies{APM: []APMDependency{}}})
+	document, err := loadManifestDocument(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOverwriteFile(t, filepath.Join(root, ".apm", "instructions", "stale.instructions.md"), []byte("stale"), 0644)
+	writeOverwriteFile(t, filepath.Join(root, ".apm", "instructions", "kept.instructions.md"), []byte("kept"), 0644)
+	plan, err := computeOverwritePreviewPlan(ProjectSelectionOptions{Project: Project{Root: root, ManifestPath: manifestPath}}, document, nil, nil, nil, nil, ProjectSelection{Instructions: []string{"kept"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join(plan.lines(), "\n")
+	if !strings.Contains(lines, ".apm/instructions/stale.instructions.md") {
+		t.Fatalf("preview missing deselected instruction removal:\n%s", lines)
+	}
+	if strings.Contains(lines, ".apm/instructions/kept.instructions.md") {
+		t.Fatalf("preview wrongly lists retained instruction:\n%s", lines)
+	}
+}
+
+func TestComputeOverwritePreviewPlanDuplicateScalarDropped(t *testing.T) {
+	root := t.TempDir()
+	manifestPath := filepath.Join(root, "apm.yml")
+	requireNoError(t, os.WriteFile(manifestPath, []byte("name: dup\ntargets: [claude]\ndependencies:\n  apm:\n    - $LIBRARY/skills/docker\n    - $LIBRARY/skills/docker\n"), 0o644))
+	document, err := loadManifestDocument(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := computeOverwritePreviewPlan(ProjectSelectionOptions{Project: Project{Root: root, ManifestPath: manifestPath}}, document, []APMDependency{{Local: "$LIBRARY/skills/docker"}}, nil, nil, nil, ProjectSelection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.DroppedDeps) != 1 || plan.DroppedDeps[0] != "$LIBRARY/skills/docker" {
+		t.Fatalf("DroppedDeps = %v, want exactly one duplicate scalar", plan.DroppedDeps)
+	}
+}
+
+func TestComputeOverwritePreviewPlanSurfacesError(t *testing.T) {
+	root := t.TempDir()
+	manifestPath := filepath.Join(root, "apm.yml")
+	requireNoError(t, os.WriteFile(manifestPath, []byte("name: bad\ntargets: [intellij]\ndependencies: {apm: []}\n"), 0o644))
+	document, err := loadManifestDocument(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := computeOverwritePreviewPlan(ProjectSelectionOptions{Project: Project{Root: root, ManifestPath: manifestPath}}, document, nil, nil, nil, nil, ProjectSelection{}); err == nil {
+		t.Fatal("preview succeeded for unsupported target, want error surfaced")
+	}
+}
+
+func TestPreparePiOMPResetsIncludesStaleLedgerRemoval(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteFile(t, filepath.Join(root, ".omp", "extensions", "stale.ts"), []byte("stale"), 0644)
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-extensions.json"), map[string]any{
+		"entries": []map[string]any{{"path": ".omp/extensions/stale.ts", "target": ".agents/skills/x/stale.ts"}},
+	})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range plan.files {
+		if strings.HasSuffix(f.path, ".instill-extensions.json") && f.remove {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("plan missing stale ledger removal: %+v", plan.files)
+	}
+}
+
+func TestPreparePiOMPResetsRejectsRetainedOMPCollision(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", "mcp.json"), map[string]any{
+		"mcpServers": map[string]any{"chosen-server": false},
+	})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	manifest := APMManifest{
+		Targets:  []string{"agent-skills"},
+		XInstill: &XInstillManifest{Targets: []string{"omp"}},
+		Dependencies: APMDependencies{MCP: []MCPDependency{{
+			Name: "chosen-server", Transport: "stdio", Command: "/usr/bin/true",
+			Registry: false,
+		}}},
+	}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, manifest); err == nil {
+		t.Fatal("preparePiOMPResets succeeded for non-object retained collision")
+	}
+}
+
+func TestHookConflictCheckEmptyHooksNotConflict(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, "pkg")
+	requireNoError(t, os.MkdirAll(filepath.Join(pkg, "hooks"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(pkg, "hooks", "hooks.json"), []byte(`{"hooks":{}}`), 0o644))
+	if packageProducesDeclarativeHooks(pkg) {
+		t.Fatal("empty hooks object reported as declarative hooks")
+	}
+}
+
+func TestHookConflictCheckNativeExtensionSuppresses(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, "pkg")
+	requireNoError(t, os.MkdirAll(filepath.Join(pkg, "extensions"), 0o755))
+	requireNoError(t, os.MkdirAll(filepath.Join(pkg, "hooks"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(pkg, "hooks", "hooks.json"), []byte(`{"hooks":{"Stop":[{"type":"command","command":"echo stop"}]}}`), 0o644))
+	requireNoError(t, os.WriteFile(filepath.Join(pkg, "extensions", "native.ts"), []byte("// native"), 0o644))
+	if packageProducesDeclarativeHooks(pkg) {
+		t.Fatal("native extension should suppress declarative hooks")
+	}
+}
+
+func TestHookConflictCheckGitInstalledBundle(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, "apm_modules", "owner", "repo", "pkg")
+	requireNoError(t, os.MkdirAll(filepath.Join(pkg, "hooks"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(pkg, "hooks", "hooks.json"), []byte(`{"hooks":{"Stop":[{"type":"command","command":"echo stop"}]}}`), 0o644))
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".pi"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".pi", ".instill-hooks.json"), []byte(`{"hand":true}`), 0o644))
+	manifest := APMManifest{Targets: []string{"pi"}, Dependencies: APMDependencies{APM: []APMDependency{{Git: &GitDependency{Repository: "https://github.com/owner/repo.git", Path: "pkg"}}}}}
+	if err := checkUnledgeredHookIndexConflicts(ProjectSelectionOptions{Project: Project{Root: root}, LibraryPath: t.TempDir()}, manifest, true, false, nil); err == nil {
+		t.Fatal("installed Git bundle hook conflict not detected")
+	}
+}
+
+func TestPrepareOMPMCPResetSkipsCollisionWhenFileRemoved(t *testing.T) {
+	root := t.TempDir()
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", "mcp.json"), map[string]any{
+		"mcpServers": map[string]any{"chosen-server": false},
+	})
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-mcp.json"), map[string]any{"servers": []string{"chosen-server"}})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	manifest := APMManifest{
+		Targets:  []string{"agent-skills"},
+		XInstill: &XInstillManifest{Targets: []string{"omp"}},
+		Dependencies: APMDependencies{MCP: []MCPDependency{{
+			Name: "chosen-server", Transport: "stdio", Command: "/usr/bin/true",
+		}}},
+	}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, manifest); err != nil {
+		t.Fatalf("preparePiOMPResets() error = %v, want removal to skip collision check", err)
+	}
+	found := false
+	for _, f := range plan.files {
+		if strings.HasSuffix(f.path, ".omp"+string(filepath.Separator)+"mcp.json") && f.remove {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("plan missing .omp/mcp.json removal: %+v", plan.files)
+	}
+}
+
+func TestPrepareOMPMCPResetRejectsBOMBeforeWrites(t *testing.T) {
+	root := t.TempDir()
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".omp"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".omp", "mcp.json"), []byte("\xef\xbb\xbf"+`{"mcpServers":{"hand":{"command":"echo"}}}`), 0o644))
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err == nil {
+		t.Fatal("preparePiOMPResets accepted BOM-prefixed .omp/mcp.json, want hujson rejection before writes")
+	}
+}
+
+func TestGitPackageCandidateDirsOnlySelected(t *testing.T) {
+	root := t.TempDir()
+	selected := filepath.Join(root, "apm_modules", "owner", "repo", "pkg")
+	requireNoError(t, os.MkdirAll(filepath.Join(selected, "hooks"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(selected, "hooks", "hooks.json"), []byte(`{"hooks":{"Stop":[{"type":"command","command":"echo stop"}]}}`), 0o644))
+	unrelated := filepath.Join(root, "apm_modules", "other", "repo", "pkg")
+	requireNoError(t, os.MkdirAll(filepath.Join(unrelated, "hooks"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(unrelated, "hooks", "hooks.json"), []byte(`{"hooks":{"Stop":[{"type":"command","command":"echo stop"}]}}`), 0o644))
+	git := &GitDependency{Repository: "https://github.com/owner/repo.git", Path: "pkg", Ref: "v1"}
+	dirs := gitPackageCandidateDirs(root, "", git)
+	if len(dirs) != 1 || dirs[0] != selected {
+		t.Fatalf("gitPackageCandidateDirs = %v, want only [%s]", dirs, selected)
+	}
+	other := &GitDependency{Repository: "https://github.com/other/repo.git", Path: "pkg", Ref: "v1"}
+	if dirs := gitPackageCandidateDirs(root, "", other); len(dirs) != 1 || dirs[0] != unrelated {
+		t.Fatalf("gitPackageCandidateDirs(other) = %v, want only [%s]", dirs, unrelated)
+	}
+}
+
+func TestComputeOverwritePreviewPlanUsesReplacementAPM(t *testing.T) {
+	root := t.TempDir()
+	// A real on-disk package declaring an SSE MCP server: SSE preflight
+	// only fires when the selected package actually exists.
+	pkg := filepath.Join(root, "plugins", "sse-plugin")
+	requireNoError(t, os.MkdirAll(pkg, 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(pkg, "apm.yml"), []byte("name: sse-plugin\nversion: 0.1.0\ndependencies:\n  mcp:\n    - name: sse-server\n      transport: sse\n      url: https://example.invalid/mcp\n"), 0o644))
+	manifestPath := filepath.Join(root, "apm.yml")
+	requireNoError(t, os.WriteFile(manifestPath, []byte("name: sse-preview\ntargets: [codex]\ndependencies:\n  apm:\n    - ./plugins/sse-plugin\n  mcp: []\n"), 0o644))
+	document, err := loadManifestDocument(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ProjectSelectionOptions{Project: Project{Root: root, ManifestPath: manifestPath}}
+	// Deselecting the SSE plugin must clear the SSE preflight error.
+	if _, err := computeOverwritePreviewPlan(opts, document, nil, nil, nil, nil, ProjectSelection{}); err != nil {
+		t.Fatalf("preview with SSE plugin deselected error = %v, want success", err)
+	}
+	// Selecting it must surface the SSE preflight error.
+	if _, err := computeOverwritePreviewPlan(opts, document, []APMDependency{{Local: "./plugins/sse-plugin"}}, nil, nil, nil, ProjectSelection{}); err == nil {
+		t.Fatal("preview with SSE plugin selected succeeded, want SSE preflight error")
+	}
+}
+
+func TestPrepareOMPMCPResetAcceptsWhitespaceOnly(t *testing.T) {
+	root := t.TempDir()
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".omp"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".omp", "mcp.json"), []byte("  \n\t "), 0o644))
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatalf("preparePiOMPResets() error = %v, want whitespace-only file treated as {}", err)
+	}
+}
+
+func TestPrepareOMPMCPResetAcceptsBOMWhenSoleOwnedServerRemoved(t *testing.T) {
+	root := t.TempDir()
+	requireNoError(t, os.MkdirAll(filepath.Join(root, ".omp"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(root, ".omp", "mcp.json"), []byte("\xef\xbb\xbf"+`{"mcpServers":{"managed":{"command":"/old"}}}`), 0o644))
+	writeOverwriteJSON(t, filepath.Join(root, ".omp", ".instill-mcp.json"), map[string]any{"servers": []string{"managed"}})
+	plan := &projectOverwritePlan{root: root, ompActive: true}
+	if err := plan.preparePiOMPResets(ProjectSelectionOptions{}, APMManifest{}); err != nil {
+		t.Fatalf("preparePiOMPResets() error = %v, want BOM file scheduled for removal without raw parity rejection", err)
+	}
+	found := false
+	for _, f := range plan.files {
+		if strings.HasSuffix(f.path, ".omp"+string(filepath.Separator)+"mcp.json") && f.remove {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("plan missing .omp/mcp.json removal: %+v", plan.files)
+	}
+}
+
+func TestGitPackageCandidateDirsRootLevelIgnoresLibraryRoot(t *testing.T) {
+	root := t.TempDir()
+	library := t.TempDir()
+	// Hook-bearing hooks/hooks.json at the Library root itself.
+	requireNoError(t, os.MkdirAll(filepath.Join(library, "hooks"), 0o755))
+	requireNoError(t, os.WriteFile(filepath.Join(library, "hooks", "hooks.json"), []byte(`{"hooks":{"Stop":[{"type":"command","command":"echo stop"}]}}`), 0o644))
+	// A hook-free installed copy of the selected root-level Git plugin.
+	installed := filepath.Join(root, "apm_modules", "owner", "repo")
+	requireNoError(t, os.MkdirAll(installed, 0o755))
+	git := &GitDependency{Repository: "https://github.com/owner/repo.git", Path: ".", Ref: "v1"}
+	dirs := gitPackageCandidateDirs(root, library, git)
+	if len(dirs) != 1 || dirs[0] != installed {
+		t.Fatalf("gitPackageCandidateDirs = %v, want only [%s] (Library root must not be a candidate)", dirs, installed)
+	}
+	for _, dir := range dirs {
+		if packageProducesDeclarativeHooks(dir) {
+			t.Fatalf("candidate %s falsely reports declarative hooks", dir)
+		}
 	}
 }
